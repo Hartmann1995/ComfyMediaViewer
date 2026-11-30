@@ -37,10 +37,27 @@ a = Analysis(
     #    想回到 1B（小包）就在这里加回 excludes=['onnxruntime', 'numpy']，
     #    但必须同步改 models/nsfw/README.md 与 nsfw.py 的 unavailable_reason() 文案
     #    —— 三处口径不一致会让「界面说的话」和「包里有什么」对不上。
-    excludes=[],
+    #
+    # 瘦身 A 档（2026-11-30）：只删「代码里根本不存在的支持」，不动 NSFW 决策。
+    #   实测依据（对 V2.13.6 sidecar 解包 168 个条目）：
+    #     · PIL._avif 未压缩 7.53 MB（压缩后 4.12）—— IMAGE_EXTS 不含 avif，
+    #       全文 0 处引用；Pillow 缺此插件时会静默跳过，Image.init() 不报错。
+    #     · sqlite3 **不能删**：lora_links.py:11 直接 import sqlite3 存 LoRA 关系，
+    #       删掉会在启动阶段 ModuleNotFoundError（2026-11-30 实测踩过）。
+    #     · unittest / pydoc 合计不到 0.2 MB，收益太小不值得担运行期风险，一并保留。
+    #   想恢复 AVIF 能力：从本列表删掉 'PIL.AvifImagePlugin' 即可，不需要改业务代码。
+    excludes=['PIL.AvifImagePlugin'],
     noarchive=False,
     optimize=0,
 )
+# 双保险：excludes 只拦「import 分析」，而 Pillow 的插件是按目录扫描加载的，
+# 扩展模块可能仍被 hook 以 binary 形态收进来。按目标名再过滤一次，确定性最高。
+_avif_before = len(a.binaries) + len(a.datas)
+a.binaries = [x for x in a.binaries if '_avif' not in str(x[0]).lower()]
+a.datas = [x for x in a.datas if '_avif' not in str(x[0]).lower()]
+print('[spec] AVIF 过滤：移除 %d 项（binaries+datas）'
+      % (_avif_before - len(a.binaries) - len(a.datas)))
+
 pyz = PYZ(a.pure)
 
 exe = EXE(
