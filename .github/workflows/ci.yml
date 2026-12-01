@@ -21,6 +21,9 @@ jobs:
           python -m py_compile
           server.py nsfw.py lora_links.py ws_client.py build_manual.py make_icon.py
 
+      - name: 行为回归测试
+        run: python -m unittest discover -s tests -p "test_cmv_*.py" -v
+
       - name: 前端脚本语法
         shell: bash
         run: |

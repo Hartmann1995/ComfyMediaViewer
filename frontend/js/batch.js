@@ -185,6 +185,7 @@ $("#bDel").onclick=()=>{
        （几百张，含系统回收站 COM 调用）好几秒没有任何迹象，用户会再点一次。 */
     setBotState("busy", `正在删除 ${paths.length} 个文件…`, null, true);
     let ok=0, fb=0; const failed=new Set(); let dropped=0;
+    let details="";
     try{
       const j=await api("/api/delete",{method:"POST",headers:{"Content-Type":"application/json"},
         body:JSON.stringify({paths})});          // 单请求批量，避免 N 次往返
@@ -192,8 +193,12 @@ $("#bDel").onclick=()=>{
       fb=j.fallback||0;                          // 系统回收站不可用、退回应用内回收站的个数
       dropped=j.dropped||0;                      // P1-1：服务端因超上限而未处理的条数
       for(const p of (j.failed||[])) failed.add(normPath(p));   // 归一化后再比对
+      details=(j.failed_details||[]).map(f=>f.path+"\n  → "+f.error).join("\n\n");
       noteDeleteMeta(j);                       // §6.1：元数据没写回要说出来
-    }catch(e){ for(const p of paths) failed.add(normPath(p)); }
+    }catch(e){
+      for(const p of paths) failed.add(normPath(p));
+      details=e.message||String(e);
+    }
     /* ⚠️ P1-1：删除成功的集合必须以**服务端回报的 deleted 数量**为界，不能按
        「全部路径 − failed」推断 —— 服务端若因超限丢弃了尾部路径，它们不在 failed 里，
        推断法会把还在磁盘上的文件从列表里抹掉（界面显示删了、文件其实还在）。 */
@@ -224,7 +229,8 @@ $("#bDel").onclick=()=>{
     else if(donePaths.length){ setBotState(left?"err":"ok", left?"部分未删除":"删除完成", null, false); toastAction(msg, "撤销", ()=>undoDelete(donePaths), left?"err":"ok"); }
     /* 一个都没删掉（全部失败）：没有可撤销的对象。挂一个点了必然报「回收站里找不到」
        的撤销按钮，等于把用户往第二个错误上引 —— 同 P0-17 那条纪律。 */
-    else { setBotState("err","删除失败",null,false); toast(msg,"err"); }
+    else { setBotState("err","删除失败",null,false); if(!details) toast(msg,"err"); }
+    if(details) toastErr(msg, details);
     } finally {
       BATCH_DEL_BUSY=false;
       updateBatchBar();        // 按当前剩余选中重新算 disabled（失败项仍保留勾选，可直接重试）

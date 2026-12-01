@@ -1231,6 +1231,7 @@ const HX_MAX_PIXELS=32*1024*1024;
 const HX_MAX_BYTES=56<<20;      // 后端上限 60MB，留余量，别等它 413 才报错
 
 let _hxSaveWorker=null;
+let _hxRequestId=0;
 function hxWorker(){
   if(!_hxSaveWorker) _hxSaveWorker=new Worker("/js/scramble-worker.js");
   return _hxSaveWorker;
@@ -1243,8 +1244,14 @@ function hxTransform(url, w, h, reverse){
   return new Promise((res, rej)=>{
     let wk;
     try{ wk=hxWorker(); }catch(e){ rej(new Error(e.message||"无法启动图片处理模块")); return; }
+    const requestId=++_hxRequestId;
     const done=()=>{ wk.removeEventListener("message", onMsg); wk.removeEventListener("error", onErr); };
-    const onMsg=({data})=>{ done(); (data && data.error) ? rej(new Error(data.error)) : res(data.blob); };
+    const onMsg=({data})=>{
+      if(data?.requestId!==requestId) return;
+      done();
+      if(data.error) rej(new Error(data.error));
+      else res(data.blob);
+    };
     const onErr=()=>{
       done();
       try{ wk.terminate(); }catch(e){}
@@ -1253,7 +1260,12 @@ function hxTransform(url, w, h, reverse){
     };
     wk.addEventListener("message", onMsg);
     wk.addEventListener("error", onErr);
-    wk.postMessage({url, width:w, height:h, reverse});
+    try{
+      wk.postMessage({requestId, url, width:w, height:h, reverse});
+    }catch(error){
+      done();
+      rej(error);
+    }
   });
 }
 

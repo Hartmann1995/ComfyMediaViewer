@@ -100,7 +100,7 @@ async function hasAnimation(blob){
   return false;
 }
 
-self.onmessage = async ({data: {url, width, height, reverse}}) => {
+self.onmessage = async ({data: {requestId, url, width, height, reverse}}) => {
   try{
     const response = await fetch(url);
     if(!response.ok) throw new Error("读取当前图片失败");
@@ -121,8 +121,8 @@ self.onmessage = async ({data: {url, width, height, reverse}}) => {
     scramblePixels(new Uint32Array(source.data.buffer), new Uint32Array(result.data.buffer),
                    width, height, reverse);
     ctx.putImageData(result, 0, 0);
-    self.postMessage({blob: await canvas.convertToBlob({type: "image/png"})});
+    self.postMessage({requestId, blob: await canvas.convertToBlob({type: "image/png"})});
   }catch(error){
-    self.postMessage({error: error.message || "处理失败"});
+    self.postMessage({requestId, error: error.message || "处理失败"});
   }
 };
