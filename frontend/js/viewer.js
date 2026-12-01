@@ -972,7 +972,7 @@ function metaModelBox(list, hash){
    只有真的不一致（hires 两段 1216×832 → 1824×1248）才加第 6 列 —— 实测 6 列时
    种子必须给到 80px、采样器列只剩 ~92px（`dpmpp_2m/karras` 刚好卡满），为少数图
    让所有图都挤成 6 列不划算。缺失值一律 —（不猜、不拿第 1 段的值顶）。 */
-function metaSampTable(list){
+function metaSampTable(list, ambiguous){
   const sizes=list.map(o=>(o.w&&o.h)?(o.w+"×"+o.h):"");
   const sizeCol=new Set(sizes).size>1;
   const cell=v=>(v==null||v==="")?"—":String(v);
@@ -1000,7 +1000,8 @@ function metaSampTable(list){
   const note = _dns.length
     ? '<div class="sgnote">'+_dns.map(o=>'第 '+o.i+' 段 重绘 '+esc(String(o.v))).join(' · ')+'</div>'
     : "";
-  return '<div class="sgtab'+(sizeCol?" v1":"")+'"><div class="lh"><span>采样链路</span></div>'
+  return '<div class="sgtab'+(sizeCol?" v1":"")+'"><div class="lh"><span>'
+    +(ambiguous?"采样节点（顺序未确定）":"采样链路")+'</span></div>'
     +head+body+'</div>'+note;
 }
 
@@ -1163,7 +1164,7 @@ function renderMeta(j,it){
     /* 模型区块 / 采样表排在字段之后、提示词之前 —— 与定稿时的实物一致
        （出图尺寸在上，模型与采样链路两块相邻，靠段号上下对应）。 */
     if(STAGES) body += metaModelBox(STAGES, P.model_hash);
-    if(STAGES && needTable) body += metaSampTable(STAGES);
+    if(STAGES && needTable) body += metaSampTable(STAGES, P._sampler_order_ambiguous);
     /* 2026-11-07：正向为空但链路是打标/反推节点 ⇒ 换成「为什么读不到」的说明块
        （有缓存则附一块明确标注的缓存）；两者都没有时 metaRuntimePrompt 返回空串，
        与旧行为完全一致。
