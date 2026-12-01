@@ -4821,7 +4821,7 @@ def parse_comfy_prompt(obj: dict) -> dict:
     if s.get("models") and _lat_ref and _sizes_nid and sizes:
         try:
             _st_sz = _latent_stage_sizes(
-                obj, _sizes_nid[0], sizes[0][0], sizes[0][1], _is_sampler_node,
+                obj, _sizes_nid[0], sizes[0][0], sizes[0][1], _prompt_sampler,
                 lambda v: resolve_num(v, ("scale_by", "value", "float", "int")))
         except Exception:
             _st_sz = {}                          # 尺寸是附加信息，读不到不能拖垮整条解析
