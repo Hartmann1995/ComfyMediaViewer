@@ -7,6 +7,8 @@
 build/
 dist/
 dist-desktop/
+# 编号测试包（testNN）与清单：本地交付物，不进仓库
+dist-tests/
 _artifacts/
 _review/
 *.bak
