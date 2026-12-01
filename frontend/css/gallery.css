@@ -184,10 +184,15 @@ body.cardinfo:not(.list-view) #grid .card .cap{opacity:1;transition:none}
 /* 设置里的「滚动时显示：关」—— 必须排在上面那条之后（同特异性，靠顺序取胜），
    `:not(.cardinfo)` 保证「常显」开关永远优先：两个键同时为真时以常显为准。 */
 body.cardinfo-noscroll:not(.cardinfo):not(.list-view) #grid .card .cap{opacity:0}
-/* 标签 + 下载/打开/更多：右下角，悬停浮现。UI-03 起上移一个文件名条高度，
-   否则与贴底条叠在一起（文件名被标签盖住一半）。 */
+/* 标签 + 下载/打开/更多：右下角，悬停浮现。
+   UI-03 曾把 bottom 抬到一个文件名条高度（6px + --cap-h），为的是不压住贴底的 .cap。
+   2026-12-01 改回贴底：主人实测反馈「小卡片上按钮浮在偏中位置，点缩略图容易误触」。
+   取舍依据 —— .cap 是**非常态显示**（默认 opacity:0，只在悬停 / 滚动 / cardinfo 时出现），
+   按钮同样只在悬停 / 聚焦时出现，两者重叠的代价只是「按钮压在文件名尾巴上」，
+   而贴底换来的是按钮落在卡片真正的角落（占卡高比从 13~19% 降到 2~4%），误触大幅减少。
+   层级 --z-chip(3) > --z-cap(2)，按钮永远在文件名条之上，不会被盖。 */
 body:not(.list-view) #grid .card .crdtags{position:absolute;right:calc(6px*var(--fsx));
-  bottom:calc(6px*var(--fsx) + var(--cap-h));
+  bottom:calc(6px*var(--fsx));
   left:auto;z-index:var(--z-chip);display:flex;align-items:center;gap:var(--sp-1);margin:0;padding:0;flex-wrap:nowrap;
   opacity:0;pointer-events:none;transition:opacity var(--dur-fast) var(--ease-std)}
 body:not(.list-view) #grid .card:hover .crdtags,
@@ -271,6 +276,28 @@ body:not(.list-view) #grid .card .snip{display:none}
 body.batch .card .starcat,
 body.batch .card .qacts,
 body.batch .card .star{display:none}
+
+/* ---------- 触屏兜底：hover 根本不存在的设备（2026-12-01） ----------
+   卡片上有四个入口默认是 `opacity:0; pointer-events:none`，只由 `:hover` /
+   `:focus-within` 解锁：收藏星标 .star、分类下拉 .starcat、标签行 .crdtags、
+   行内「下载 / 打开」.qacts（.qacts 嵌在 .crdtags 里，但它自己还有一层
+   opacity:0，只放行 .crdtags 是不够的 —— 两个都得放）。
+   触屏设备不产生 hover；而 `pointer-events:none` 又让元素收不到任何点击，
+   所以连「点一下拿到 :focus-within」这条退路也被堵死 ⇒ 这四个入口在纯触屏上
+   不是「要点两下」，是**永远不存在**。
+   判据用 `hover:none`（主输入设备不会悬停）或 `pointer:coarse`（手指 / 粗笔尖）：
+   取「或」是为了兜住上报不一致的混合设备（部分 Android 平板同时报 hover:hover，
+   但触摸才是主输入）。桌面鼠标环境两个条件都不成立，规则完全不生效。
+   代价：按钮常显在缩略图上。.42 底色 + --ovl-tx-sh-str 描影已能压住亮图；
+   要更干净只能改成「点选后出现」，那需要 JS 加 .sel 态，留作后手。
+   ⚠️ 刻意不含 .cap（文件名）：常显会改变整个网格的观感，而且已有
+      「卡片信息常显」（body.cardinfo）开关可以覆盖这个需求。 */
+@media (hover:none),(pointer:coarse){
+  body:not(.list-view) #grid .card .crdtags,
+  body:not(.list-view) #grid .card .qacts,
+  #grid .card .star,
+  #grid .card .starcat{opacity:1;pointer-events:auto}
+}
 .card .bsel{position:absolute;top:var(--sp-1);right:var(--sp-1);width:calc(24px*var(--fsx));
   height:calc(24px*var(--fsx));border-radius:var(--r-sm);
   background:rgba(var(--ovl-rgb),.55);border:2px solid color-mix(in srgb,var(--ovl-tx) 65%,transparent);display:none;z-index:var(--z-sel);
