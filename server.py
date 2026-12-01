@@ -9973,57 +9973,8 @@ def save_trash(idx: dict):
 
 
 def trash_move(p: Path):
-    """移入应用内回收站。成功返回 (None, key)，失败返回 (错误信息, None)。"""
-    if not p.is_file():
-        return "文件不存在或已被删除", None
-    if not inside_root(p):
-        return "文件在根目录之外，拒绝删除", None
-    moved = None                     # 提前占位：失败分支要清残留，不能引 NameError
-    try:
-        st = p.stat()
-        key = f"{int(time.time() * 1000)}_{os.urandom(3).hex()}"
-        TRASH_DIR.mkdir(parents=True, exist_ok=True)
-        moved = TRASH_DIR / (key + p.suffix)
-        shutil.move(str(p), str(moved))
-    except OSError as ex:
-        # B6-1（2026-10-09 全代码审计）：图库在外接盘、DATA_DIR 在系统盘（跨卷）时
-        # `shutil.move` 走「复制 + 删源」两段，**每一段都可能失败**：
-        #   ① 复制写一半抛错（目标盘空间不足 / 中断）⇒ 回收站里留下半截文件；
-        #   ② 复制成功但删源失败（源被占用 / 只读）⇒ 留下完整副本。
-        # 实测两种情形**原文件都完好留在原地**（不会两处丢失），但回收站里会多出
-        # 一个不在 index.json 里的文件：UI 看不见、`trash_gc` 管不着（只遍历索引）、
-        # `trash_purge` 也清不掉（只 glob 索引里的 key）⇒ 数据盘被静默持续占用；
-        # 用户看到「删除失败」会重试，每次重试再泄漏一份，直到系统盘被吃满，
-        # 然后 save_trash / save_favs 也开始失败，故障向外扩散。
-        # ⇒ 失败分支必须把残留清掉（清不掉也要如实说明）。
-        left = ""
-        try:
-            if moved is not None and moved.exists():
-                moved.unlink()
-        except OSError as ex2:
-            left = f"（回收站里残留 {moved.name} 未能清除：{ex2}）"
-            log(f"[error] 移入回收站失败且残留未清：{moved}：{ex2}")
-        return f"移入回收站失败: {ex}{left}", None
-    with _store_lock(TRASH_LOCK, "回收站"):
-        idx = load_trash()
-        idx[key] = {"name": p.name, "orig": str(p), "t": int(time.time()),
-                    "size": st.st_size,
-                    # B6-3：把真实落盘名记进索引 —— 无扩展名的文件（README / a.）
-                    # 落盘名里**不含点**，靠 glob(key+".*") 反查永远匹配不到它。
-                    "stored": moved.name}
-        if not save_trash(idx):
-            # §6.1：索引没落盘 ⇒ 这个 key 不存在于下次 load_trash() 的结果里，
-            # 文件就成了「在回收站目录里、但谁也看不见」的孤儿（也不受自动清理管辖）。
-            # 光「说一句失败了」不够 —— 必须**把文件退回去**（回滚），别留孤儿。
-            try:
-                _dest = _rollback_move(moved, p)
-            except OSError as ex2:
-                log(f"[error] 回收站索引写入失败且回滚失败：文件仍在 {moved}，原路径 {p}：{ex2}")
-                return (f"移入回收站失败：索引与回滚均失败，文件暂存在 {moved}（详见日志）", None)
-            _where = "原位置" if _dest == p else f"旁边的「{_dest.name}」（原文件名已被占用）"
-            log(f"[warn] 回收站索引写入失败，已把 {p.name} 退回到{_where}")
-            return f"移入回收站失败：索引写入失败（磁盘可能已满），文件已退回到{_where}", None
-    return None, key
+    """移入应用内回收站，返回 (错误信息, key)。"""
+    return trash_move_many([p])[str(p)]
 
 
 def _rollback_move(moved: Path, p: Path) -> Path:
@@ -10063,27 +10014,27 @@ def _trash_rollback(p: Path, moved: Path) -> str:
 
 
 def trash_move_many(paths) -> dict:
-    """批量移入应用内回收站：**一把锁、按块落盘**，语义与逐条 `trash_move` 完全一致。
-
-    返回 `{原路径字符串: (错误信息|None, key|None)}`（与原路径同序无关，调用方按路径取）。
-
-    为什么需要它（O3）：`/api/delete` 原来逐条调 `trash_move`，而每条都要
-    `load_trash()`（整份 index.json 解析）+ `save_trash()`（整份序列化 + tmp.replace），
-    全程反复争同一把 `TRASH_LOCK`。实测单次 load+save：500 条 1.75ms /
-    2000 条 3.87ms / 10000 条 15.36ms ⇒ 回收站已有 1 万条时删 500 个约 **7.5s**，
-    界面一直转圈、请求还可能被前端超时掐断。
-
-    落盘为什么按块：块内条目一起写；某块 `save_trash` 失败就只回滚**这一块**的文件，
-    前面的块照常算已删。整批一起落盘会让「磁盘满」把几百个已经搬走的文件全退回去
-    （用户白删一次）；而完全不回滚又会留下「文件在回收站、索引里没有」的孤儿
-    （`trash_gc` 只遍历索引 ⇒ 永远清不掉）。
-    """
+    """分块持锁移动并登记，返回 {原路径: (错误信息, key)}。"""
+    paths = list(dict.fromkeys(Path(raw) for raw in paths))
+    chunk = max(1, int(TRASH_BATCH_CHUNK))
     out = {}
-    staged = []          # [(Path, key, moved, entry)]
-    used = set()         # 同批内 key 去重（同一毫秒搬 200 个，3 字节随机虽够用但没必要赌）
-    for raw in paths:
-        p = Path(raw)
-        # 与单条路径同一套前置校验（顺序也一致：先「不存在」再「根外」）
+    for start in range(0, len(paths), chunk):
+        try:
+            with _store_lock(TRASH_LOCK, "回收站"):
+                out.update(_trash_move_chunk(paths[start:start + chunk]))
+        except DataLockTimeout as ex:
+            if not out:
+                raise
+            # 已落盘的前几块仍然成功。后续块没有移动，保留逐文件回执。
+            out.update({str(p): (str(ex), None) for p in paths[start:]})
+            break
+    return out
+
+
+def _trash_move_chunk(paths) -> dict:
+    idx = load_trash()
+    out, staged = {}, []
+    for p in paths:
         if not p.is_file():
             out[str(p)] = ("文件不存在或已被删除", None)
             continue
@@ -10093,45 +10044,38 @@ def trash_move_many(paths) -> dict:
         moved = None
         try:
             st = p.stat()
-            key = f"{int(time.time() * 1000)}_{os.urandom(3).hex()}"
-            while key in used:
-                key = f"{int(time.time() * 1000)}_{os.urandom(3).hex()}"
-            used.add(key)
             TRASH_DIR.mkdir(parents=True, exist_ok=True)
-            moved = TRASH_DIR / (key + p.suffix)
+            while True:
+                key = f"{int(time.time() * 1000)}_{os.urandom(3).hex()}"
+                dest = TRASH_DIR / (key + p.suffix)
+                if key not in idx and not os.path.lexists(dest):
+                    break
+            moved = dest
             shutil.move(str(p), str(moved))
         except OSError as ex:
-            # 与 B6-1 同款：跨卷 move 的「复制成功、删源失败」会在回收站留下残片
+            # 跨卷移动失败可能留下半成品。源文件已经不在时，保留唯一可能的副本。
             left = ""
-            try:
-                if moved is not None and moved.exists():
-                    moved.unlink()
-            except OSError as ex2:
-                left = f"（回收站里残留 {moved.name} 未能清除：{ex2}）"
-                log(f"[error] 移入回收站失败且残留未清：{moved}：{ex2}")
+            if moved is not None and moved.exists():
+                try:
+                    if p.is_file():
+                        moved.unlink()
+                    else:
+                        left = f"（请检查回收站中的文件：{moved}）"
+                except OSError as cleanup_error:
+                    left = f"（回收站里残留 {moved} 未能清除：{cleanup_error}）"
+                    log(f"[error] 移入回收站失败且残留未清：{moved}：{cleanup_error}")
             out[str(p)] = (f"移入回收站失败: {ex}{left}", None)
             continue
-        staged.append((p, key, moved, {"name": p.name, "orig": str(p),
-                                       "t": int(time.time()), "size": st.st_size,
-                                       "stored": moved.name}))
+        idx[key] = {"name": p.name, "orig": str(p), "t": int(time.time()),
+                    "size": st.st_size, "stored": moved.name}
+        staged.append((p, key, moved))
 
     if not staged:
         return out
-    chunk = max(1, int(TRASH_BATCH_CHUNK))
-    with _store_lock(TRASH_LOCK, "回收站"):
-        idx = load_trash()                       # 整批只读一次（后续块在内存里累加）
-        for i in range(0, len(staged), chunk):
-            batch = staged[i:i + chunk]
-            for _p, key, _m, entry in batch:
-                idx[key] = entry
-            if save_trash(idx):
-                for _p, key, _m, _e in batch:
-                    out[str(_p)] = (None, key)
-                continue
-            # 这一块没落盘 ⇒ 索引里查不到它们 ⇒ 文件必须退回原处，否则就是孤儿
-            for _p, key, moved, _e in batch:
-                idx.pop(key, None)
-                out[str(_p)] = (_trash_rollback(_p, moved), None)
+    if save_trash(idx):
+        out.update({str(p): (None, key) for p, key, _m in staged})
+    else:
+        out.update({str(p): (_trash_rollback(p, moved), None) for p, _k, moved in staged})
     return out
 
 
@@ -14372,6 +14316,7 @@ c.focus();
                 if not mode:
                     mode = load_delete_mode()
                 deleted, failed = 0, []
+                failed_details = []
                 dead = []              # 删除成功的全部路径（计数 + 目录统计失效用）
                 purge_meta = []        # 需要清掉收藏/标签/标记的路径
                 keys = {}              # 应用内回收站 key（写快照 / 供撤销还原）
@@ -14404,12 +14349,18 @@ c.focus();
                     else:
                         to_trash.append((t, False))
                 if to_trash:
-                    # 一次锁、按块落盘；返回 {路径: (错误, key)}，语义与逐条 trash_move 一致
-                    moved = trash_move_many([t for t, _fb in to_trash])
+                    try:
+                        moved = trash_move_many([t for t, _fb in to_trash])
+                    except DataLockTimeout as ex:
+                        if not deleted:
+                            raise
+                        # 系统回收站已有成功项时，保留它们的回执。
+                        moved = {t: (str(ex), None) for t, _fb in to_trash}
                     for t, is_fb in to_trash:
                         err, _key = moved.get(t, ("移入回收站失败", None))
                         if err:
                             failed.append(t)
+                            failed_details.append({"path": t, "error": err})
                             continue
                         keys[t] = _key
                         purge_meta.append(t)
@@ -14421,72 +14372,78 @@ c.focus();
                             IDX["map"].pop(t, None)
                 meta_failed = []                         # §6.1：元数据清理失败要带回去，别让「已删除」独占说法
                 if purge_meta:                           # 收藏/标签/标记一次性批量清理，避免每文件全量读写
-                    # ① 只取快照，不动原表（2026-09-24 外审 P1-1：原顺序是「先清表、后写快照」，
-                    #    快照写盘失败时原表已清、回收站又没有快照 ⇒ 收藏/标签/标记真丢。
-                    #    现改为先把快照持久化进回收站条目，成功才清原表；快照写失败则原表原地保留）
-                    fav_snap, tag_snap, mark_snap = {}, {}, {}
-                    with _store_lock(FAV_LOCK, "删除清理"):
-                        favs = load_favs()
-                        for t in purge_meta:
-                            if t in favs:
-                                fav_snap[t] = favs[t].get("cat") or "默认"
-                    with _store_lock(TAGS_LOCK, "删除清理"):
-                        tgs = load_tags()
-                        for t in purge_meta:
-                            if t in tgs:
-                                tag_snap[t] = list(tgs[t])
-                    with _store_lock(MARKS_LOCK, "删除清理"):
-                        mk = load_marks()
-                        for t in purge_meta:
-                            if t in mk:
-                                mark_snap[t] = mk[t].get("state")
-                    snap_ok = True
-                    if fav_snap or tag_snap or mark_snap:  # ② 快照先落盘，供还原时恢复
-                        with _store_lock(TRASH_LOCK, "删除清理"):
-                            idx = load_trash()
-                            for t in purge_meta:
-                                k = keys.get(t)
-                                if not k or k not in idx:
-                                    continue
-                                if t in fav_snap:
-                                    idx[k]["fav"] = fav_snap[t]
-                                if t in tag_snap:
-                                    idx[k]["tags"] = tag_snap[t]
-                                if t in mark_snap:
-                                    idx[k]["mark"] = mark_snap[t]
-                            if not save_trash(idx):      # 快照没落盘 ⇒ 不清原表，元数据原地保留
-                                snap_ok = False
-                                meta_failed.append("回收站元数据快照")
-                    if snap_ok:                          # ③ 快照已持久化才清原表
+                    try:
+                        # ① 只取快照，不动原表（2026-09-24 外审 P1-1：原顺序是「先清表、后写快照」，
+                        #    快照写盘失败时原表已清、回收站又没有快照 ⇒ 收藏/标签/标记真丢。
+                        #    现改为先把快照持久化进回收站条目，成功才清原表；快照写失败则原表原地保留）
+                        fav_snap, tag_snap, mark_snap = {}, {}, {}
                         with _store_lock(FAV_LOCK, "删除清理"):
-                            if fav_snap:
-                                favs = load_favs()
-                                for t in fav_snap:
-                                    favs.pop(t, None)
-                                if not save_favs(favs):  # §6.1：文件已删、收藏没清干净 ⇒ 必须说出来
-                                    meta_failed.append("收藏")
+                            favs = load_favs()
+                            for t in purge_meta:
+                                if t in favs:
+                                    fav_snap[t] = favs[t].get("cat") or "默认"
                         with _store_lock(TAGS_LOCK, "删除清理"):
-                            if tag_snap:
-                                tgs = load_tags()
-                                for t in tag_snap:
-                                    tgs.pop(t, None)
-                                if not save_tags(tgs):
-                                    meta_failed.append("标签")
+                            tgs = load_tags()
+                            for t in purge_meta:
+                                if t in tgs:
+                                    tag_snap[t] = list(tgs[t])
                         with _store_lock(MARKS_LOCK, "删除清理"):
-                            if mark_snap:
-                                mk = load_marks()
-                                for t in mark_snap:
-                                    mk.pop(t, None)
-                                if not _save_json(MARKS_FILE, mk):
-                                    meta_failed.append("标记")
+                            mk = load_marks()
+                            for t in purge_meta:
+                                if t in mk:
+                                    mark_snap[t] = mk[t].get("state")
+                        snap_ok = True
+                        if fav_snap or tag_snap or mark_snap:  # ② 快照先落盘，供还原时恢复
+                            with _store_lock(TRASH_LOCK, "删除清理"):
+                                idx = load_trash()
+                                for t in purge_meta:
+                                    k = keys.get(t)
+                                    if not k or k not in idx:
+                                        continue
+                                    if t in fav_snap:
+                                        idx[k]["fav"] = fav_snap[t]
+                                    if t in tag_snap:
+                                        idx[k]["tags"] = tag_snap[t]
+                                    if t in mark_snap:
+                                        idx[k]["mark"] = mark_snap[t]
+                                if not save_trash(idx):      # 快照没落盘 ⇒ 不清原表，元数据原地保留
+                                    snap_ok = False
+                                    meta_failed.append("回收站元数据快照")
+                        if snap_ok:                          # ③ 快照已持久化才清原表
+                            with _store_lock(FAV_LOCK, "删除清理"):
+                                if fav_snap:
+                                    favs = load_favs()
+                                    for t in fav_snap:
+                                        favs.pop(t, None)
+                                    if not save_favs(favs):  # §6.1：文件已删、收藏没清干净 ⇒ 必须说出来
+                                        meta_failed.append("收藏")
+                            with _store_lock(TAGS_LOCK, "删除清理"):
+                                if tag_snap:
+                                    tgs = load_tags()
+                                    for t in tag_snap:
+                                        tgs.pop(t, None)
+                                    if not save_tags(tgs):
+                                        meta_failed.append("标签")
+                            with _store_lock(MARKS_LOCK, "删除清理"):
+                                if mark_snap:
+                                    mk = load_marks()
+                                    for t in mark_snap:
+                                        mk.pop(t, None)
+                                    if not _save_json(MARKS_FILE, mk):
+                                        meta_failed.append("标记")
+                    except DataLockTimeout:
+                        meta_failed.append("收藏、标签或标记（数据目录正被占用）")
                 if deleted:
                     census_invalidate()                  # 目录数量变了，下次统计重扫
                 failed = failed + dropped                # P1-1：被截断的路径如实计入未删除
                 if len(targets) == 1 and failed:         # 单删失败：保持旧响应语义
-                    return self._json({"ok": False, "error": failed[0]})
+                    return self._json({"ok": False, "error": failed_details[0]["error"]
+                                       if failed_details else failed[0]})
                 resp = {"ok": True, "deleted": deleted, "failed": failed,
                         "mode": mode, "fallback": len(fellback),
                         "dropped": len(dropped)}
+                if failed_details:
+                    resp["failed_details"] = failed_details
                 if meta_failed:                      # §6.1：文件删了、元数据没跟上 ⇒ 如实带回
                     resp["meta_failed"] = meta_failed
                     resp["warning"] = ("文件已删除，但 " + "、".join(meta_failed)
