@@ -137,6 +137,7 @@
 > | 说明书 | `dist\ComfyMediaViewer V2.13.7使用说明.docx` · 108,825 B（md 为唯一内容源，`build_manual.py` 整体生成；434 段 / 30 表） |
 > | 介绍页 | `ComfyMediaViewer V2.13.7 介绍.html` · 33,736 B（旧版移 `backup\intro-v2136\`） |
 > | 打包脚本 | `dev\pack_v2137_desktop.py`（`--build` 走全流程；`--verify` 只复跑取证） |
+> | GitHub Release | [`v2.13.7`](https://github.com/Hartmann1995/ComfyMediaViewer/releases/tag/v2.13.7) · 2026-12-01 21:17 UTC+8 · 附件 `ComfyMediaViewer-Desktop-V2.13.7.exe` + `ComfyMediaViewer-V2.13.7-Manual.docx` |
 >
 > **体积**：桌面版 56,053,248 → **51,732,480 B**（−4,320,768 B，−7.7%），瘦身 A 档生效。
 >
@@ -149,6 +150,13 @@
 > **运行期取证**（起 sidecar，不开窗口）：`Server: MediaViewer/2.13.7`、`<title>` V2.13.7、
 > `/css/tokens.css` 含 `--ovl-tx-soft`、`/css/gallery.css` 含 `pointer:coarse`、`/css/peek.css` 含 `.86`、
 > `/api/trash` 返回 200。
+>
+> **Release 附件校验**：两个 download URL 走 Range 请求回读（HTTP 206），`Content-Range` 总字节与本地一致
+> （51,732,480 / 108,825），文件头 `4d5a`（MZ）与 `504b0304`（zip）正确；页面渲染含两个附件名、`Latest` 标记与 md5。
+>
+> **坑（API 上传）**：附件名用中文（`…-使用说明.docx`）经 Releases API 上传会被 GitHub **静默剥成**
+> `ComfyMediaViewer-V2.13.7-.docx`，且不报错 —— 只得删掉重传 ASCII 名 `…-Manual.docx`。
+> 另注：`PATCH /releases/tags/<tag>` 返回 404，改 Release 正文必须用 `PATCH /releases/<id>`。
 
 ---
 
