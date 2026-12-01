@@ -101,12 +101,34 @@
 >
 > | 项 | 值 |
 > |---|---|
-> | 桌面版 | `dist-desktop\ComfyMediaViewer Desktop V2.13.8.exe` |
-> | 说明书 | `dist\ComfyMediaViewer V2.13.8使用说明.docx` |
-> | 介绍页 | `ComfyMediaViewer V2.13.8 介绍.html` |
-> | GitHub Release | [`v2.13.8`](https://github.com/Hartmann1995/ComfyMediaViewer/releases/tag/v2.13.8) |
+> | 桌面版 | `dist-desktop\ComfyMediaViewer Desktop V2.13.8.exe` · **51,741,184 B** · md5 `2a57097971c08ca9d2c2ae09fc6cc513` |
+> | 内嵌 sidecar | 43,697,910 B · md5 `0d7c809f1b8071df742fd9bd9f60d598` |
+> | 说明书 | `dist\ComfyMediaViewer V2.13.8使用说明.docx` · 112,543 B（md 为唯一内容源，`build_manual.py` 整体生成；34 表） |
+> | 介绍页 | `ComfyMediaViewer V2.13.8 介绍.html` · 33,790 B（旧版移 `backup\intro-v2137\`） |
+> | 打包脚本 | `dev\pack_v2138_desktop.py`（`--build` 走全流程；`--verify` 只复跑取证） |
+> | GitHub Release | [`v2.13.8`](https://github.com/Hartmann1995/ComfyMediaViewer/releases/tag/v2.13.8) · 2026-12-01 22:52 UTC+8 · 附件 `ComfyMediaViewer-Desktop-V2.13.8.exe` + `ComfyMediaViewer-V2.13.8-Manual.docx` |
 >
-> 详细体积、md5、四格反证与运行期取证见发版记录。
+> **体积**：桌面版 51,732,480 → **51,741,184 B**（+8,704 B）；sidecar 43,689,436 → **43,697,910 B**（+8,474 B）。
+> 增量来自新逻辑（连线追源、结构校验）与其测试，属于净增，没有回退瘦身成果。
+>
+> **四格反证**（首个差异偏移 `at=264`，取 512 B 窗口）：新窗口@新壳 = 6,043,201、旧窗口@新壳 = **-1**、
+> 新窗口@旧壳 = -1、旧窗口@旧壳 = 6,043,209。这次四格全部有效（旧壳就是 V2.13.7 正式包，内嵌的正是本轮基线），
+> 后两格从「不作判据」升级为直接判据。
+>
+> **时间线自检 PASS**：进包源码 mtime 全部早于新壳（无「先打包后改码」窗口）。
+>
+> **运行期取证**（起 sidecar，不开窗口，隔离 `LOCALAPPDATA` + 临时 root）：`Server: MediaViewer/2.13.8`、
+> `<title>` V2.13.8、`/css/tokens.css` 含 `--ovl-tx-soft`、`/css/gallery.css` 含 `pointer:coarse`、
+> `/css/peek.css` 含 `.86`、**`/api/templates` 200 且列出 58 个模板**（这一条走的是本版新收紧的
+> `_template_nodes` 与采样器新判据）、`/api/trash` 返回 200。
+>
+> **Release 附件校验**：两个 download URL 走 Range 请求回读（HTTP 206），`Content-Range` 总字节与本地一致
+> （`0-1023/51741184` / `0-1023/112543`），文件头 `4d5a9000`（MZ）与 `504b0304`（zip）正确；
+> 页面渲染含两个附件名、md5 与 `Latest` 标记。
+>
+> **坑（API 上传，本次新踩）**：上传附件必须走 `uploads.github.com/repos/.../releases/<id>/assets?name=…`，
+> 用 `api.github.com` 同一路径会返回 **404 Not Found**（不是 403，容易被误判成权限问题）。
+> 中文附件名仍会被静默剥掉，附件名一律 ASCII（沿用 V2.13.7 结论）。
 
 ---
 
