@@ -131,6 +131,51 @@ class TemplateBehavior(unittest.TestCase):
         self.assertEqual(self.sampler["widgets_values"][0], 321)
         self.assertIn("Seed", receipt["applied"])
 
+    def test_minimax_av_latent_sampler_keeps_its_stage_without_writable_widgets(self):
+        for kind in ("MiniMaxH3MultiRateSamplerEXPT8", "MiniMaxH3DualClockSamplerT8"):
+            with self.subTest(kind=kind):
+                first = dict(self.sampler, widgets_values=self.sampler["widgets_values"].copy())
+                last = dict(self.sampler, id=3, widgets_values=self.sampler["widgets_values"].copy())
+                minimax = {"id": 2, "type": kind,
+                           "inputs": [{"name": "model"}, {"name": "av_latent"}]}
+                sampler_object = {"id": 4, "type": "SamplerEulerAncestral",
+                                  "inputs": [{"name": "eta"}, {"name": "s_noise"}]}
+                template = {
+                    "nodes": [last, sampler_object, minimax, first],
+                    "links": [[1, 1, 0, 2, 1, "LATENT"], [2, 2, 0, 3, 1, "LATENT"]],
+                }
+                parsed = {"models": [{"seed": 111}, {"seed": 222}, {"seed": 333}]}
+
+                receipt = server._apply_parsed(template, parsed)
+
+                self.assertEqual(first["widgets_values"][0], 111)
+                self.assertEqual(last["widgets_values"][0], 333)
+                self.assertEqual(receipt["skipped"], [
+                    {"name": "第 2 段Seed", "why": "模板采样节点没有可写的对应参数位"},
+                ])
+
+    def test_output_size_follows_color_match_target_instead_of_reference(self):
+        def node(kind, **inputs):
+            return {"class_type": kind, "inputs": inputs}
+
+        nodes = {
+            "1": node("CheckpointLoaderSimple", ckpt_name="base.safetensors"),
+            "2": node("EmptyLatentImage", width=1080, height=1920),
+            "3": node("KSampler", model=["1", 0], latent_image=["2", 0], steps=20),
+            "4": node("LatentUpscaleBy", samples=["3", 0], scale_by=1.5),
+            "5": node("VAEDecode", samples=["4", 0], vae=["1", 2]),
+            "6": node("ImageScale", image=["5", 0], width=640, height=640),
+            "8": node("SaveImage", images=["7", 0]),
+        }
+        for kind in ("ColorMatchV2", "easy imageColorMatch"):
+            for alternate_input in ({}, {"image": ["6", 0]}):
+                with self.subTest(kind=kind, alternate_input=alternate_input):
+                    nodes["7"] = node(kind, image_target=["5", 0], image_ref=["6", 0],
+                                      **alternate_input)
+                    parsed = server.parse_comfy_prompt(nodes)
+                    self.assertEqual(parsed.get("size"), "1080 x 1920")
+                    self.assertEqual(parsed.get("size_out"), "1620 x 2880")
+
     def test_two_sampling_stages_each_keep_their_own_dimensions(self):
         def node(kind, **inputs):
             return {"class_type": kind, "inputs": inputs}

@@ -2828,7 +2828,7 @@ def _pixel_input_ref(node):
     elif selected := _switch_selected_input(node):
         keys = (selected,)
     else:
-        keys = ("destination", "samples_to", "latent_image", "latent", "samples",
+        keys = ("image_target", "destination", "samples_to", "latent_image", "latent", "samples",
                 "samples1", "pixels", "image", "images", "image1")
     return next((link[0] for key in keys if isinstance(link := inputs.get(key), list)
                  and len(link) == 2 and isinstance(link[0], str)), None)
@@ -5893,7 +5893,8 @@ def _template_samplers(tpl, nodes):
         if not _sampler_type(kind.casefold()):
             return False
         pins = {pin.get("name") for pin in (node.get("inputs") or []) if isinstance(pin, dict)}
-        return bool(pins & {"latent_image", "latent"} and pins & {"model", "guider"})
+        has_latent = any("latent" in (name or "").casefold() for name in pins)
+        return has_latent and bool(pins & {"model", "guider"})
 
     samplers = {
         str(n.get("id", f"@{i}")): n for i, n in enumerate(nodes)
