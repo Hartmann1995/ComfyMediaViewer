@@ -3804,8 +3804,23 @@ def _node_executes(node):
 
 
 def _sampler_type(name):
+    """类型名是否表示「一个真正的采样阶段」。
+
+    排除两类：
+    ① 交互 / 辅助节点（select / warmup / cache / preview）；
+    ② **参数配置节点** —— 典型是 rgthree 的 `KSampler Config`：名字里含
+       sampler，但它的输出是 STEPS / CFG / SAMPLER / SCHEDULER 这些标量，
+       本身不产出 LATENT，参数再通过连线喂给真正的 KSampler。
+       把它算成采样器会让模板侧凭空多出一个"阶段"，与真正的采样节点并列，
+       拓扑顺序被判不唯一 ⇒ 整组采样参数被误拒（实测 `Anima盘丝洞.json` 命中：
+       1330 Config + 113 KSamplerAdvanced 被判歧义，5 项参数一项没写）。
+    判据仍留在类型名上而不是"有没有 LATENT 输出"，因为 API prompt 侧
+    （`_prompt_sampler`）拿不到 outputs，两处必须共用同一口径。
+    """
+    name = str(name).casefold()
     return "sampler" in name and not any(
-        word in name for word in ("select", "warmup", "cache", "preview"))
+        word in name for word in ("select", "warmup", "cache", "preview",
+                                  "config", "settings", "params"))
 
 
 def _prompt_sampler(node):
