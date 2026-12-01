@@ -945,10 +945,10 @@ function metaFold(title, txt, showCount){
    数据：parsed.models = [{name, stage, sampler?, scheduler?, steps?, cfg?, seed?, w?, h?}]，
    后端只在 ≥2 段时才写 ⇒ 单模型图这里拿到 undefined，走原样分支。 */
 function metaStageHas(o){
-  return ["sampler","scheduler","steps","cfg","seed"].some(k=>o[k]!=null && o[k]!=="");
+  return ["sampler","scheduler","steps","cfg","seed","denoise"].some(k=>o[k]!=null && o[k]!=="");
 }
 function metaStageSig(o){
-  return ["sampler","scheduler","steps","cfg","seed"].map(k=>o[k]==null?"":o[k]).join("\u0001");
+  return ["sampler","scheduler","steps","cfg","seed","denoise"].map(k=>o[k]==null?"":o[k]).join("\u0001");
 }
 
 /* 模型区块：段号 + 全名（+ 第一段的 hash）。全名不再退化成短名 —— 一段一行放得下。 */
@@ -991,8 +991,17 @@ function metaSampTable(list){
       +'<span class="sd cpv" data-tip="点击复制" data-cp="'+esc(cell(o.seed))+'">'
         +esc(cell(o.seed))+'</span></div>';
   }).join("");
+  /* G2/G3（2026-12-01）：denoise **不进列**。面板内容宽约 300px，现在已经是
+     5~6 列（带尺寸时 6 列，采样器列只剩 ~92px），再加一列会把采样器名挤成省略号。
+     改成表下一行窄注，只列 denoise≠1 的段 —— hires 第二段 0.55 这类信息不丢，
+     而 t2i 图（全段 denoise=1）一个像素都不变。 */
+  const _dns = list.map((o,i)=>({i:i+1,v:o.denoise}))
+    .filter(o=>o.v!=null && o.v!=="" && Number(o.v)!==1);
+  const note = _dns.length
+    ? '<div class="sgnote">'+_dns.map(o=>'第 '+o.i+' 段 重绘 '+esc(String(o.v))).join(' · ')+'</div>'
+    : "";
   return '<div class="sgtab'+(sizeCol?" v1":"")+'"><div class="lh"><span>采样链路</span></div>'
-    +head+body+'</div>';
+    +head+body+'</div>'+note;
 }
 
 /* V47（2026-10-08）：LoRA 结构化区块 —— 一条一行 + 权重右锚徽章。
@@ -1121,7 +1130,14 @@ function renderMeta(j,it){
       if(P.steps!=null) rows.push(["步数",P.steps]);
       if(P.cfg!=null) rows.push(["CFG",P.cfg]);
       if(P.seed!=null) rows.push(["Seed",P.seed]);
+      /* G2（2026-12-01）：重绘幅度只在 i2i（≠1）时出现 —— t2i 恒为 1，显示出来
+         只是噪音；多段图这一段由表格下的窄注承载（各段各自的值），因为顶层的
+         P.denoise 只代表主采样器那一段。 */
+      if(P.denoise!=null && Number(P.denoise)!==1) rows.push(["重绘幅度",P.denoise]);
     }
+    /* Guidance 与 CLIP 跳层挂在条件链上、不按段变化，所以不受 needTable 影响。 */
+    if(P.guidance!=null) rows.push(["Guidance",P.guidance]);
+    if(P.clip_skip!=null) rows.push(["CLIP 跳层",P.clip_skip]);
     if(P.wfk) rows.push(["工作流",({t2i:"文生图",i2i:"图生图",cn:"ControlNet"}[P.wfk]||P.wfk)]);
     /* V47（2026-10-08）：LoRA **不再**拼成单行塞进字段表。
        原来把 loras 用逗号拼成一个字符串值 —— 实测 4 个 LoRA 拼出 179 字符，

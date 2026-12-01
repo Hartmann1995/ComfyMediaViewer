@@ -485,6 +485,11 @@ body.solo #btnRefresh{display:none !important}
   color:var(--tx3);font-size:calc(var(--fs-micro)*.9)}
 #meta .sgtab.v1 .sgr>.sd{padding-left:0}
 #meta .sgr.head>.n,#meta .sgr.head>.sd{text-align:right}
+/* G2/G3：采样表下的「重绘」窄注。只在有段 denoise≠1 时出现 —— 不占列宽，
+   否则带尺寸的 6 列再加一列会把采样器名挤成省略号。 */
+#meta .sgnote{margin-top:calc(3px*var(--fsx));font-size:calc(var(--fs-micro)*.92);
+  color:var(--tx3);font-family:var(--mono);font-variant-numeric:tabular-nums;
+  line-height:var(--lh-body);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 
 
 /* ---------- 合并（V2.12.x）后的补丁：大图顶栏在「大字号 + 1280 视口」下溢出 ----------

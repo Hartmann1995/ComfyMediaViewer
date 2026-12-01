@@ -2656,31 +2656,69 @@ def _strength_fmt(st):
     return None
 
 
+def _lora_array_in(obj: dict):
+    """从「把数组包了一层」的对象里取出槽位数组；取不到返回 None。
+
+    2026-12-01（主人样图 387F3E56…）：WWYLoraStack 把整张槽位表 dump 成
+    `{"loras":[{"name":…,"strength":…}, …]}` —— 顶层是**对象**不是数组。
+    旧判据要求字符串以 `[` 开头，于是整串被当成「不是槽位表」丢掉，
+    10 条 LoRA 一条都读不出来（节点明明在模型链上、字段名也含 lora）。
+
+    先按已知命名精确取（各家自定义节点叫法不同），再兜底「只有一个数组值」的形态 ——
+    兜底只在 `name` 是字符串的条目筛过之后才会被采用（见 _lora_entries_from_json 末尾），
+    所以一段普通文本里恰好带个 JSON 不会被误认成槽位表。
+    """
+    for k in ("loras", "lora_list", "lora_stack", "items", "slots", "list"):
+        v = obj.get(k)
+        if isinstance(v, list):
+            return v
+    arrs = [v for v in obj.values() if isinstance(v, list)]
+    if len(arrs) == 1:
+        return arrs[0]
+    return None
+
+
 def _lora_entries_from_json(v):
-    """槽位表被 JSON 塞进字符串（或本身就是数组）的形态 → 条目列表 / None。
+    """槽位表被 JSON 塞进字符串（或本身就是数组/对象）的形态 → 条目列表 / None。
 
     有些自定义 LoRA 加载器不允许把列表存成 widget，就把整张槽位表
-    `json.dumps` 进一个 STRING 输入（例：VisualLoRALoader 的 `lora_data`）。
-    这时 API prompt 里拿到的是**字符串**，不是数组 —— 常规三条分支
-    （`loras` / `lora_N` / `lora_name`）全落空，LoRA 一条都读不出来。
+    `json.dumps` 进一个 STRING 输入（例：VisualLoRALoader 的 `lora_data`、
+    WWYLoraStack 的 `lora_stack`）。这时 API prompt 里拿到的是**字符串**，不是数组 ——
+    常规三条分支（`loras` / `lora_N` / `lora_name`）全落空，LoRA 一条都读不出来。
     解出来仍是 `[{name, strength_model, enabled, …}]`，与 LoraManager 同构。
 
-    解不出、顶层不是数组、或数组里没有任何带字符串 `name` 的对象 ⇒ 返回 None：
+    接受的三种顶层形态（2026-12-01 补后两种）：
+      `[…]`               裸数组（VisualLoRALoader / WeiLinPromptUI 的 lora_str）
+      `{"loras":[…]}`     包一层对象（WWYLoraStack）—— 见 _lora_array_in
+      dict 本身            某些解析器直接把 widget 存成对象而不是 JSON 串
+
+    解不出、顶层类型不对、或数组里没有任何带字符串 `name` 的对象 ⇒ 返回 None：
     不能把一段普通文本（或提示词里的 JSON）当槽位表。
     """
-    if isinstance(v, list):
+    if isinstance(v, dict):
+        arr = _lora_array_in(v)
+    elif isinstance(v, list):
         arr = v
     elif isinstance(v, str):
         s = v.strip()
-        if not s.startswith("[") or len(s) > 200000:
+        if len(s) > 200000:
             return None
-        try:
-            arr = json.loads(s)
-        except (ValueError, RecursionError):
-            return None
-        if not isinstance(arr, list):
+        if s.startswith("["):
+            try:
+                arr = json.loads(s)
+            except (ValueError, RecursionError):
+                return None
+        elif s.startswith("{"):
+            try:
+                o = json.loads(s)
+            except (ValueError, RecursionError):
+                return None
+            arr = _lora_array_in(o) if isinstance(o, dict) else None
+        else:
             return None
     else:
+        return None
+    if not isinstance(arr, list):
         return None
     ents = [e for e in arr if isinstance(e, dict) and isinstance(e.get("name"), str)]
     return ents or None
@@ -3932,6 +3970,16 @@ def parse_comfy_prompt(obj: dict) -> dict:
     if seed is not None:
         s["seed"] = seed
 
+    # G2（2026-12-01）：**重绘幅度**。图片里一直有，但旧版只用它来判断「这是不是
+    # 真采样节点」（3803 / 4548 那两处），从不落到 `s` —— 于是 i2i 图看不出重绘强度，
+    # 回传时也补不回模板（_apply_parsed 的 wv[6]）。t2i 恒为 1，前端按「≠1 才显示」
+    # 处理，不占版面。
+    _dn = inp.get("denoise")
+    if _dn is not None:
+        _dn = resolve_num(_dn, ("denoise", "value"))
+        if isinstance(_dn, (int, float)) and not isinstance(_dn, bool):
+            s["denoise"] = round(float(_dn), 4)
+
     def ref(k):
         v = inp.get(k)
         return v[0] if isinstance(v, list) and v and isinstance(v[0], str) else None
@@ -4500,6 +4548,16 @@ def parse_comfy_prompt(obj: dict) -> dict:
         ct = _ct_key(n)
         if any(w in ct for w in ("select", "selector", "warmup", "cache", "preview")):
             return False
+        # 被静音（2）/ 旁路（4）的节点不在执行图里。旧实现按模型名去重，这种误判
+        # 会被「同模型合并」掩盖；改成按节点分段后（G3）它会直接多显示一段，
+        # 所以必须显式排掉。API 格式的 prompt 通常没有 mode 键，取不到就不判。
+        _mode = n.get("mode")
+        if _mode is not None:
+            try:
+                if int(_mode) in (2, 4):
+                    return False
+            except (TypeError, ValueError):
+                pass
         if "sampler" not in ct:
             return False
         i2 = _inp(n)
@@ -4554,37 +4612,55 @@ def parse_comfy_prompt(obj: dict) -> dict:
             _sd = resolve_num(_sd, ("seed", "noise_seed", "seed_value", "value"))
         if isinstance(_sd, (int, float)) and not isinstance(_sd, bool):
             o["seed"] = int(_sd)
+        # G2/G3（2026-12-01）：每段的**重绘幅度**。hires 第二段常态是 0.4~0.6，
+        # 只显示步数不显示 denoise，等于把「这一段改了多少」藏起来。
+        _dn2 = i2.get("denoise")
+        if _dn2 is not None:
+            _dn2 = resolve_num(_dn2, ("denoise", "value"))
+            if isinstance(_dn2, (int, float)) and not isinstance(_dn2, bool):
+                o["denoise"] = round(float(_dn2), 4)
+        # KSamplerAdvanced 没有 denoise，用「从第几步到第几步」表达同样的意思。
+        for _kk, _keys2 in (("start_at_step", ("start_at_step", "value")),
+                            ("end_at_step", ("end_at_step", "value"))):
+            _xx = i2.get(_kk)
+            if _xx is None:
+                continue
+            _xx = resolve_num(_xx, _keys2)
+            if isinstance(_xx, (int, float)) and not isinstance(_xx, bool):
+                o[_kk] = int(_xx)
         return o
 
     if s.get("model"):
-        _seq, _seen = [], set()
+        _seq, _seg_seen = [], set()
 
-        def _add_model(nm, node=None):
-            if not isinstance(nm, str) or not nm.strip():
+        def _add_seg(nm, node):
+            """按「采样段」收集，去重键是**采样器节点 id**，不再按模型文件名。
+
+            为什么改（2026-12-01，G3）：底模 + 同底模 hires 是重度用户最常见的
+            两段流，两段吃的是同一个权重文件 —— 按文件名去重必然合并成一段，
+            第二段的步数 / denoise / 尺寸 / 种子全丢，界面看着像「这图只跑了一遍」。
+            而「同一节点被扫两遍」才是真正要去掉的重复（负控 N2-a 咬的就是这个），
+            节点 id 恰好能同时表达这两件事。
+
+            nm 可能是 None（该段的模型链没读到 loader）：仍占一个段位，名字退回
+            主模型 —— 少一段会让 stage 编号与真实流水线错位，比名字不准更误导。
+            """
+            nid = _node_id_of(obj, node) if node is not None else ""
+            k = nid or (("obj:%d" % id(node)) if node is not None else "")
+            if not k or k in _seg_seen:
                 return
-            nm = nm.strip()
-            # 去重键 = **文件名**（保留扩展名、大小写不敏感，丢掉目录前缀）。
-            # 同一个权重在不同节点上常以「带子目录」和「裸名」两种写法出现
-            # （`krea2\turbo.safetensors` vs `turbo.safetensors`），按全路径比会把
-            # 同一段算成两段；按文件名比才认得是一个。不同目录下的同名底模极罕见，
-            # 真要撞了也只是少显示一行，不会污染 `model` 字段（它是第一段，写死来源）。
-            k = re.split(r"[\\/]", nm)[-1].lower()
-            if not k:
-                return
-            if k in _seen:
-                return
-            _seen.add(k)
+            _seg_seen.add(k)
             _seq.append((nm, node))
 
         # 第一段 = `s["model"]`（它就是主采样器那条链的 ckpt[0]，上面刚算过）。
         # ⚠️ 不要再单独加一次 `_sampler_model(ks)`：那是同一个值，去重后看不出差别，
         #    但负控一摘去重就会暴露成「同一模型占了两段」（N2-a 实测）。
-        _add_model(s["model"], ks)
+        _add_seg(s["model"], ks)
         for _n in obj.values():
             if not isinstance(_n, dict) or _n is ks:
                 continue
             if _is_sampler_node(_n):
-                _add_model(_sampler_model(_n), _n)
+                _add_seg(_sampler_model(_n) or s["model"], _n)
         if len(_seq) >= 2:
             _out = []
             for _i, (_nm, _nd) in enumerate(_seq):
@@ -4593,7 +4669,7 @@ def parse_comfy_prompt(obj: dict) -> dict:
                 if _nd is ks:
                     # 第一段补顶层那份：两条路取自同一个节点，这里只是防「_stage_params
                     # 的某条分支没覆盖到」时第一段反而比顶层更空（显示上会很怪）。
-                    for _k in ("sampler", "scheduler", "steps", "cfg", "seed"):
+                    for _k in ("sampler", "scheduler", "steps", "cfg", "seed", "denoise"):
                         if _k not in _p and s.get(_k) is not None:
                             _p[_k] = s[_k]
                 _e.update(_p)
@@ -4717,6 +4793,36 @@ def parse_comfy_prompt(obj: dict) -> dict:
             _wh = _st_sz.get(_node_id_of(obj, _nd)) if _nd is not None else None
             if _wh:
                 _e["w"], _e["h"] = int(_wh[0]), int(_wh[1])
+    # ---- G2（2026-12-01）：Flux guidance / CLIP 跳层 ----
+    # 两者都不在采样器节点上：guidance 挂在 positive 条件链上（FluxGuidance 直通条件），
+    # clip_skip 在 CLIPSetLastLayer.stop_at_clip_layer 上（负整数：-1 是最后一层，
+    # -2 表示再跳一层）。旧版对两者**零解析** —— Flux 用户最关心的两个数，界面上
+    # 一个都没有，只能回 ComfyUI 翻节点。
+    _cp_pos = cond_entry("positive")
+    if _cp_pos:
+        _gv = {}
+
+        def _visit_g(n2):
+            if "guidance" in _ct_key(n2) and "guidance" not in _gv:
+                _x = resolve_num(_inp(n2).get("guidance"), ("guidance", "value"))
+                if isinstance(_x, (int, float)) and not isinstance(_x, bool):
+                    _gv["guidance"] = round(float(_x), 4)
+
+        _walk_nodes(_cp_pos, obj, _visit_g)
+        if "guidance" in _gv:
+            s["guidance"] = _gv["guidance"]
+    # clip_skip 全图扫一遍就够：CLIPSetLastLayer 是专用节点，一张图通常只有一个，
+    # 正向/负向共用同一个 clip 源。沿条件链找反而要穿过编码器的 clip 输入，
+    # 中途遇到 ConditioningCombine / 各种中转节点就断链了。
+    for _n3 in obj.values():
+        if not isinstance(_n3, dict) or "lastlayer" not in _ct_key(_n3):
+            continue
+        _x = resolve_num(_inp(_n3).get("stop_at_clip_layer"),
+                         ("stop_at_clip_layer", "value"))
+        if isinstance(_x, (int, float)) and not isinstance(_x, bool):
+            s["clip_skip"] = int(_x)
+            break
+
     _k = _wf_kind(obj, ks)                       # 工作流类型（文生图/图生图/ControlNet）
     if _k:
         s["wfk"] = _k
@@ -5708,23 +5814,32 @@ def _apply_parsed(tpl: dict, parsed: dict) -> dict:
     seed = _num(parsed.get("seed"), as_int=True)
     steps = _num(parsed.get("steps"), as_int=True)
     cfg = _num(parsed.get("cfg"))
+    denoise = _num(parsed.get("denoise"))       # G2：有值就写回 wv[6]
     # B2-P2-3：有值但转不动（"20 步" / "7,5" / "N/A"）⇒ 模板原值会被保留，
     # 必须让用户知道那不是本图的参数。
     for _raw, _conv, _label in ((parsed.get("seed"), seed, "Seed"),
                                 (parsed.get("steps"), steps, "步数"),
-                                (parsed.get("cfg"), cfg, "CFG")):
+                                (parsed.get("cfg"), cfg, "CFG"),
+                                (parsed.get("denoise"), denoise, "重绘幅度")):
         if _raw is not None and _raw != "" and _conv is None:
             skip(_label, "数值无法识别：%s" % _raw)
 
-    sampler = sch_from_sampler = None
-    if parsed.get("sampler"):
-        sampler, sch_from_sampler = _a1111_sampler(str(parsed["sampler"]))
-    scheduler = parsed.get("scheduler")
-    if scheduler:
-        scheduler = _A1111_SCHEDULERS.get(str(scheduler).strip().lower(),
-                                          str(scheduler).strip().lower())
-    elif sch_from_sampler:
-        scheduler = sch_from_sampler          # "DPM++ 2M Karras" 这类名字自带的调度器
+    def _conv_names(sp, sh):
+        """采样器 / 调度器名字归一到 ComfyUI 写法（A1111 原名会被映射）。
+
+        G3 之后每段各有自己的名字，这段转换必须按段调用 —— 旧版只算一次顶层那份，
+        第二段就直接写原始名（"DPM++ 2M Karras" 这种 A1111 写法进 ComfyUI 会报错）。
+        """
+        sp2 = sch2 = None
+        if sp:
+            sp2, sch2 = _a1111_sampler(str(sp))
+        if sh:
+            sh2 = _A1111_SCHEDULERS.get(str(sh).strip().lower(), str(sh).strip().lower())
+        else:
+            sh2 = sch2            # "DPM++ 2M Karras" 这类名字自带的调度器
+        return sp2, sh2
+
+    sampler, scheduler = _conv_names(parsed.get("sampler"), parsed.get("scheduler"))
 
     _size = parsed.get("size")
     _wh = _parse_size(_size) if _size else None
@@ -5733,6 +5848,24 @@ def _apply_parsed(tpl: dict, parsed: dict) -> dict:
 
     pending_loras = list(parsed.get("loras") or [])
     done = set()
+    # G3（2026-12-01）：多段图的参数按「模板里采样节点的出现顺序」逐段写入。
+    # 两份工作流之间没有任何节点 id 关联，位置对齐是唯一可行的口径；段数不匹配时
+    # 多出来的模板节点**保持原值** —— 宁可不动，也不要把第一段的参数糊上去冒充第二段。
+    # 单段图（绝大多数）与旧行为完全一致：只有第 0 段拿得到值，后面的 continue 掉。
+    _stages = parsed.get("models") or []
+    _seg = 0
+
+    def _seg_vals(i):
+        """第 i 段（0 基）该写的 (seed, steps, cfg, sampler, scheduler, denoise)。"""
+        if _stages and i < len(_stages):
+            p = _stages[i] if isinstance(_stages[i], dict) else {}
+            _sp, _sh = _conv_names(p.get("sampler"), p.get("scheduler"))
+            return (_num(p.get("seed"), as_int=True), _num(p.get("steps"), as_int=True),
+                    _num(p.get("cfg")), _sp, _sh, _num(p.get("denoise")))
+        if i == 0:
+            return (seed, steps, cfg, sampler, scheduler, denoise)
+        return (None, None, None, None, None, None)
+
     for n in nodes:
         if not isinstance(n, dict):
             continue
@@ -5742,43 +5875,55 @@ def _apply_parsed(tpl: dict, parsed: dict) -> dict:
         if not isinstance(wv, list):
             continue
         if ty == "KSampler":        # [seed, ctrl, steps, cfg, sampler, scheduler, denoise]
-            if "sampler" in done:
-                continue
+            _sd, _st, _cf, _sp, _sh, _dn = _seg_vals(_seg)
+            _seg += 1
+            if all(v is None for v in (_sd, _st, _cf, _sp, _sh, _dn)):
+                continue            # 这一段没有数据（模板的采样节点比图片段数多）
             done.add("sampler")
-            if seed is not None and len(wv) > 0:
-                wv[0] = seed
+            if _sd is not None and len(wv) > 0:
+                wv[0] = _sd
                 ok("Seed")
-            if steps is not None and len(wv) > 2:
-                wv[2] = steps
+            if _st is not None and len(wv) > 2:
+                wv[2] = _st
                 ok("步数")
-            if cfg is not None and len(wv) > 3:
-                wv[3] = cfg
+            if _cf is not None and len(wv) > 3:
+                wv[3] = _cf
                 ok("CFG")
-            if sampler and len(wv) > 4:
-                wv[4] = sampler
+            if _sp and len(wv) > 4:
+                wv[4] = _sp
                 ok("采样器")
-            if scheduler and len(wv) > 5:
-                wv[5] = scheduler
+            if _sh and len(wv) > 5:
+                wv[5] = _sh
                 ok("调度器")
+            # G2：第 7 个槽位（wv[6]）就是 denoise。旧版注释里自己写着「wv[6] 是 denoise」
+            # 却从不写 —— i2i 图回传后 denoise 仍是模板作者的默认值，重跑效果与原图不符，
+            # 而回执里完全看不出来（applied 里根本没有这一项）。
+            if _dn is not None and len(wv) > 6:
+                wv[6] = _dn
+                ok("重绘幅度")
         elif ty == "KSamplerAdvanced":
             # [add_noise, noise_seed, ctrl, steps, cfg, sampler, scheduler, ...]
-            if "sampler" in done:
+            # 这个节点没有 denoise 槽位（用 start_at_step/end_at_step 表达同样的意思），
+            # 所以判空时不算 _dn，也不会写它。
+            _sd, _st, _cf, _sp, _sh, _dn = _seg_vals(_seg)
+            _seg += 1
+            if all(v is None for v in (_sd, _st, _cf, _sp, _sh)):
                 continue
             done.add("sampler")
-            if seed is not None and len(wv) > 1:
-                wv[1] = seed
+            if _sd is not None and len(wv) > 1:
+                wv[1] = _sd
                 ok("Seed")
-            if steps is not None and len(wv) > 3:
-                wv[3] = steps
+            if _st is not None and len(wv) > 3:
+                wv[3] = _st
                 ok("步数")
-            if cfg is not None and len(wv) > 4:
-                wv[4] = cfg
+            if _cf is not None and len(wv) > 4:
+                wv[4] = _cf
                 ok("CFG")
-            if sampler and len(wv) > 5:
-                wv[5] = sampler
+            if _sp and len(wv) > 5:
+                wv[5] = _sp
                 ok("采样器")
-            if scheduler and len(wv) > 6:
-                wv[6] = scheduler
+            if _sh and len(wv) > 6:
+                wv[6] = _sh
                 ok("调度器")
         elif "lora" in tyl and "trigger" not in tyl and pending_loras:
             first = pending_loras.pop(0)
@@ -5814,10 +5959,15 @@ def _apply_parsed(tpl: dict, parsed: dict) -> dict:
     # —— 循环后统一结算「本图有、但没写进去」的参数 ——
     if "sampler" not in done:
         for _k, _label in (("seed", "Seed"), ("steps", "步数"), ("cfg", "CFG"),
-                           ("sampler", "采样器"), ("scheduler", "调度器")):
+                           ("sampler", "采样器"), ("scheduler", "调度器"),
+                           ("denoise", "重绘幅度")):
             if parsed.get(_k) in (None, "") or recorded(_label):
                 continue
             skip(_label, "模板里没有可写入的采样节点")
+    # 多段图但模板采样节点不够：说清楚少的是哪几段，别让用户以为已经全写进去了。
+    if _stages and _seg < len(_stages):
+        skip("多段参数", "模板只有 %d 个采样节点，本图有 %d 段；后 %d 段未写入"
+             % (_seg, len(_stages), len(_stages) - _seg))
     if parsed.get("model") and "ckpt" not in done and not recorded("模型"):
         skip("模型", "模板里没有可写入的模型加载节点")
     if pending_loras:
@@ -7259,7 +7409,16 @@ def thumb_for(p: Path, size: int = 320):
 
 IDX_FILE = DATA_DIR / "prompt_index.json"
 IDX_IMG_EXTS = (".png", ".jpg", ".jpeg", ".webp")   # 参与提示词索引的格式
-PARSER_VER = 27         # 解析逻辑变更时 +1，使旧缓存整体失效重建
+PARSER_VER = 28         # 解析逻辑变更时 +1，使旧缓存整体失效重建
+                        # 28（2026-12-01）：G2 / G3 两处口径变更 ——
+                        #   ① **新增字段** denoise / guidance / clip_skip。denoise 此前只用来
+                        #      判「这是不是采样节点」（两处 any(k in i2 …)），从不落到结果里；
+                        #      guidance 与 clip_skip 全是零解析。
+                        #   ② **多段采样按采样器节点分段**，不再按模型文件名去重。同底模
+                        #      hires 是重度用户最常见的两段流，旧口径必然把两段并成一段
+                        #      （第二段的步数 / denoise / 尺寸 / 种子全丢，跨段 LoRA 也少收）。
+                        #   索引里存着 loras 与 sampler（顶层那份）⇒ 不升版的话，这两类结果
+                        #   在筛选 / 统计 / 搜索里会一直停在旧口径。
                         # 27（2026-11-27）：采样器名字不再「兜底跟随任意连线」。SamplerCustom*
                         #   的 sampler 指向的自定义采样器（MiniMaxH3MultiRateSamplerEXPT8）
                         #   没有 sampler_name，旧代码先跟 model 走空、再跟 av_latent →
