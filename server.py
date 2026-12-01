@@ -219,10 +219,23 @@ def _data_lock(timeout=DATA_LOCK_TIMEOUT):
             _DATA_DEPTH.n = depth
         return
 
+    with _file_lock(DATA_LOCK_FILE, timeout) as got:
+        if got:
+            _DATA_DEPTH.n = 1
+        try:
+            yield got
+        finally:
+            if got:
+                _DATA_DEPTH.n = 0
+
+
+@contextlib.contextmanager
+def _file_lock(path: Path, timeout: float):
+    """取得由系统在句柄关闭时释放的跨进程文件锁。"""
     fh = None
     got = False
     try:
-        DATA_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
         deadline = time.time() + max(0.1, timeout)
         wait = 0.01
         while True:
@@ -232,7 +245,7 @@ def _data_lock(timeout=DATA_LOCK_TIMEOUT):
             #    第一版只把 msvcrt.locking 包进重试 ⇒ 同进程第二个线程当场炸
             #    （实测：并发 tags_add_many 丢一批，报 Errno 13 .data.lock）。
             try:
-                fh = open(DATA_LOCK_FILE, "a+b")
+                fh = open(path, "a+b")
                 fh.seek(0, os.SEEK_END)
                 if fh.tell() == 0:
                     fh.write(b"x")
@@ -258,8 +271,6 @@ def _data_lock(timeout=DATA_LOCK_TIMEOUT):
                     break
                 time.sleep(min(wait, left))
                 wait = min(wait * 1.5, 0.1)
-        if got:
-            _DATA_DEPTH.n = 1
         yield got
     finally:
         if got:
@@ -273,7 +284,6 @@ def _data_lock(timeout=DATA_LOCK_TIMEOUT):
                     fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
             except OSError:
                 pass
-            _DATA_DEPTH.n = 0
         if fh is not None:
             try:
                 fh.close()
@@ -2785,115 +2795,100 @@ def _node_id_of(nodes: dict, node) -> str:
     return ""
 
 
-def _latent_scale_size(nodes: dict, origin_id: str, w: int, h: int, num=None):
-    """从潜变量源头沿**下游**累计缩放 → (w, h)；没经过缩放返回 None。
-
-    为什么必须往下游走：采样器的 `latent_image` 指向"喂给它的潜变量"，而放大节点
-    在采样器**输出侧**（KSampler → LatentUpscaleBy → 下一个采样阶段），沿上游回溯
-    永远看不到。而 `ks` 选中链上第一个采样器 —— 究竟是放大前还是放大后那个，
-    取决于节点在 JSON 里的顺序，不能依赖（实测这张图 ks 就是放大后的第二阶段）。
-
-    num(v) 负责把可能是连线引用的数值取出来；缺省只认字面量。
-    """
-    if not (isinstance(origin_id, str) and origin_id and isinstance(nodes, dict)):
+def _scaled_dimensions(node, size, num):
+    """读取有明确宽高规则的放大节点。"""
+    kind = _ct_key(node)
+    if kind not in _SCALE_ABS and kind not in _SCALE_BY:
         return None
-    if num is None:
-        num = _strength_fmt
 
-    def _n(v):
-        """先走调用方的解析器（能跟连线），再兜底字面量字符串（"2" 这种）。"""
-        r = num(v)
-        return _strength_fmt(v) if r is None else r
+    def read(value):
+        resolved = num(value)
+        return _strength_fmt(value) if resolved is None else resolved
 
-    down = {}
-    for nid, n in nodes.items():
-        if not isinstance(n, dict):
+    inputs = _inp(node)
+    if kind in _SCALE_ABS:
+        w, h = read(inputs.get("width")), read(inputs.get("height"))
+        if isinstance(w, (int, float)) and isinstance(h, (int, float)) and w > 0 and h > 0:
+            return int(round(w)), int(round(h))
+    elif kind in _SCALE_BY and size is not None:
+        scale = read(inputs.get("scale_by"))
+        if isinstance(scale, (int, float)) and 0 < scale <= 8:
+            w, h = size
+            return max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+    return None
+
+
+def _pixel_input_ref(node):
+    inputs = _inp(node)
+    kind = _ct_key(node)
+    if "controlnetapply" in kind or "applycontrolnet" in kind:
+        return None
+    if _sampler_type(kind):
+        keys = ("latent_image", "latent")
+    elif selected := _switch_selected_input(node):
+        keys = (selected,)
+    else:
+        keys = ("destination", "samples_to", "latent_image", "latent", "samples",
+                "samples1", "pixels", "image", "images", "image1")
+    return next((link[0] for key in keys if isinstance(link := inputs.get(key), list)
+                 and len(link) == 2 and isinstance(link[0], str)), None)
+
+
+def _pixel_path_sizes(nodes, targets, source_size, num):
+    """按图像或潜变量连线回溯画布尺寸。"""
+    resolved = {}
+    for target in targets:
+        path = {}
+        nid = target
+        while nid not in resolved and nid not in path:
+            node = nodes.get(nid)
+            if not isinstance(node, dict):
+                break
+            size = source_size(node)
+            if size is not None:
+                resolved[nid] = size
+                break
+            path[nid] = node
+            nid = _pixel_input_ref(node)
+        if nid in path:
             continue
-        for v in _inp(n).values():
-            if isinstance(v, list) and len(v) == 2 and isinstance(v[0], str):
-                down.setdefault(v[0], []).append(nid)
-    seen, stack, out = set(), [(origin_id, w, h)], None
-    while stack:
-        nid, cw, ch = stack.pop()
-        if nid in seen:
+        size = resolved.get(nid)
+        for upstream_id, node in reversed(path.items()):
+            size = _scaled_dimensions(node, size, num) or size
+            resolved[upstream_id] = size
+    return resolved
+
+
+def _latent_scale_size(nodes, last_sampler_id, source_size, num):
+    """优先用保存节点的尺寸。没有保存节点时，查看最后一个采样器的图像输出链。"""
+    downstream, outputs = {}, []
+    for nid, node in nodes.items():
+        if not isinstance(node, dict) or not _node_executes(node):
             continue
-        seen.add(nid)
-        n = nodes.get(nid)
-        if not isinstance(n, dict):
+        parent = _pixel_input_ref(node)
+        if parent is None:
             continue
-        ct = _ct_key(n)
-        i2 = _inp(n)
-        if ct in _SCALE_BY:
-            s = _n(i2.get("scale_by"))
-            if isinstance(s, (int, float)) and 0 < s <= 8:
-                cw, ch = max(1, int(round(cw * s))), max(1, int(round(ch * s)))
-                out = (cw, ch)
-        elif ct in _SCALE_ABS:
-            nw, nh = _n(i2.get("width")), _n(i2.get("height"))
-            if isinstance(nw, (int, float)) and isinstance(nh, (int, float)) \
-                    and nw > 0 and nh > 0:
-                cw, ch = int(round(nw)), int(round(nh))
-                out = (cw, ch)
-        for d in down.get(nid, ()):
-            stack.append((d, cw, ch))
-    return out
+        downstream.setdefault(parent, []).append(nid)
+        kind = _ct_key(node)
+        if "save" in kind or kind == "vhsvideocombine":
+            outputs.append(nid)
 
+    if not outputs and last_sampler_id:
+        seen, stack = set(), [last_sampler_id]
+        while stack:
+            nid = stack.pop()
+            if nid in seen:
+                continue
+            seen.add(nid)
+            children = downstream.get(nid)
+            if children:
+                stack.extend(children)
+            else:
+                outputs.append(nid)
 
-def _latent_stage_sizes(nodes: dict, origin_id: str, w: int, h: int, is_sampler, num=None):
-    """从潜变量源头沿**下游**走，记下**每个采样器节点**当时的 latent 尺寸 → {节点id: (w,h)}。
-
-    与 `_latent_scale_size` 的区别：那个只回「最后一个缩放结果」（= 成品尺寸），
-    而多段流要的是「每一段采样时用的尺寸」—— 两段 hires 流里第一段 1216×832、
-    第二段 1824×1248 是**各自独立**的，不能用一个数代表全图。
-
-    为什么从源头往下走而不是从采样器往上回溯：放大节点挂在采样器**输出侧**
-    （KSampler → LatentUpscaleBy → 下一个采样阶段），往上永远看不到。
-    走法与 `_latent_scale_size` 完全一致（只认白名单里的等比/绝对缩放节点），
-    差别只是「路过采样器时记一笔」，而不是最后统一返回一个值。
-
-    num(v) 负责把可能是连线引用的数值取出来；缺省只认字面量。
-    """
-    if not (isinstance(origin_id, str) and origin_id and isinstance(nodes, dict)):
-        return {}
-    if num is None:
-        num = _strength_fmt
-
-    def _n(v):
-        r = num(v)
-        return _strength_fmt(v) if r is None else r
-
-    down = {}
-    for nid, n in nodes.items():
-        if not isinstance(n, dict):
-            continue
-        for v in _inp(n).values():
-            if isinstance(v, list) and len(v) == 2 and isinstance(v[0], str):
-                down.setdefault(v[0], []).append(nid)
-    out, seen, stack = {}, set(), [(origin_id, w, h)]
-    while stack:
-        nid, cw, ch = stack.pop()
-        if nid in seen:
-            continue
-        seen.add(nid)
-        n = nodes.get(nid)
-        if not isinstance(n, dict):
-            continue
-        ct = _ct_key(n)
-        i2 = _inp(n)
-        if is_sampler(n):
-            out[nid] = (cw, ch)
-        elif ct in _SCALE_BY:
-            s = _n(i2.get("scale_by"))
-            if isinstance(s, (int, float)) and 0 < s <= 8:
-                cw, ch = max(1, int(round(cw * s))), max(1, int(round(ch * s)))
-        elif ct in _SCALE_ABS:
-            nw, nh = _n(i2.get("width")), _n(i2.get("height"))
-            if isinstance(nw, (int, float)) and isinstance(nh, (int, float)) \
-                    and nw > 0 and nh > 0:
-                cw, ch = int(round(nw)), int(round(nh))
-        for d in down.get(nid, ()):
-            stack.append((d, cw, ch))
-    return out
+    sizes = _pixel_path_sizes(nodes, outputs, source_size, num)
+    known = {sizes.get(nid) for nid in outputs}
+    return next(iter(known)) if len(known) == 1 else None
 
 
 def _entry_active(e: dict) -> bool:
@@ -4793,36 +4788,36 @@ def parse_comfy_prompt(obj: dict) -> dict:
     elif _names != list(s.get("loras") or []):
         s["loras"] = _names
 
+    def latent_source_size(node):
+        kind = _ct_key(node)
+        if "latent" not in kind:
+            return None
+        inputs = _inp(node)
+        resolution = _size_from_resolution(inputs.get("resolution"))
+        if "empty" not in kind and resolution is None:
+            return None
+        w = resolve_num(inputs.get("width"), ("width", "value"))
+        h = resolve_num(inputs.get("height"), ("height", "value"))
+        return (w, h) if isinstance(w, int) and isinstance(h, int) else resolution
+
+    def resize_number(value):
+        return resolve_num(value, ("scale_by", "value", "float", "int"))
+
     _lat_ref = ref("latent_image") or ref("latent")   # 后者：自定义采样器的字段名
     if _lat_ref:
-        sizes, _sizes_nid = [], []
+        sizes = []
+
         def visit_l(n):
-            ctl = _ct_key(n)
-            i2 = _inp(n)
-            # 「分辨率」字符串形态（ZImageLatent 的 resolution）只在 latent 类节点上认，
-            # 避免把某个 UI 节点的说明文本当尺寸。
-            _res = _size_from_resolution(i2.get("resolution")) if "latent" in ctl else None
-            if ("empty" in ctl and "latent" in ctl) or _res:   # EmptyLatent / ZImageLatent 等
-                # 宽高也可能不是字面量（XB_ImageParamsMaster 这类节点把 800×1424
-                # 算成一组参数再连线给 EmptyLatentImage）⇒ 沿连线取值，别只认 int。
-                _w = i2.get("width")
-                _h = i2.get("height")
-                if not (isinstance(_w, int) and isinstance(_h, int)):
-                    _w = resolve_num(_w, ("width", "value"))
-                    _h = resolve_num(_h, ("height", "value"))
-                if not (isinstance(_w, int) and isinstance(_h, int)) and _res:
-                    _w, _h = _res          # 没有 width/height ⇒ 用分辨率字符串
-                if isinstance(_w, int) and isinstance(_h, int):
-                    sizes.append((_w, _h))
-                    _sizes_nid.append(_node_id_of(obj, n))
+            size = latent_source_size(n)
+            if size is not None:
+                sizes.append(size)
+
         _walk_nodes(_lat_ref, obj, visit_l)
         if sizes:
             _w0, _h0 = sizes[0]
             s["size"] = f"{_w0} x {_h0}"
-            # 下游放大链：成品尺寸另立一键（见 _latent_scale_size 的注释）
-            _out = _latent_scale_size(
-                obj, _sizes_nid[0], _w0, _h0,
-                lambda v: resolve_num(v, ("scale_by", "value", "float", "int")))
+            last_sampler = (ordered_ids[-1] if ordered_ids else _node_id_of(obj, ks)) if unique_order else None
+            _out = _latent_scale_size(obj, last_sampler, latent_source_size, resize_number)
             if _out and _out != (_w0, _h0):
                 s["size_out"] = f"{_out[0]} x {_out[1]}"
     if not s.get("size"):                        # 兜底：节点直接给了宽高（可能是连线引用）
@@ -4830,18 +4825,14 @@ def parse_comfy_prompt(obj: dict) -> dict:
         _h = resolve_num(inp.get("height"), ("height", "value"))
         if isinstance(_w, int) and isinstance(_h, int):
             s["size"] = f"{_w} x {_h}"
-    # 多段流的**每段尺寸**：必须等上面的潜变量源头（`_sizes_nid[0]`）算完才能补 ——
-    # 从源头沿下游走，路过每个采样器时记下当时的尺寸。取不到就整条不写（前端显示 —），
-    # 绝不拿顶层 `size` 兜底：那正是「两段明明不同却被显示成一样」的来源。
-    if s.get("models") and _lat_ref and _sizes_nid and sizes:
+    if s.get("models"):
+        stage_ids = [_node_id_of(obj, node) for _, node in _seq]
         try:
-            _st_sz = _latent_stage_sizes(
-                obj, _sizes_nid[0], sizes[0][0], sizes[0][1], _prompt_sampler,
-                lambda v: resolve_num(v, ("scale_by", "value", "float", "int")))
+            _st_sz = _pixel_path_sizes(obj, stage_ids, latent_source_size, resize_number)
         except Exception:
             _st_sz = {}                          # 尺寸是附加信息，读不到不能拖垮整条解析
-        for _e, (_nm, _nd) in zip(s["models"], _seq):
-            _wh = _st_sz.get(_node_id_of(obj, _nd)) if _nd is not None else None
+        for _e, stage_id in zip(s["models"], stage_ids):
+            _wh = _st_sz.get(stage_id)
             if _wh:
                 _e["w"], _e["h"] = int(_wh[0]), int(_wh[1])
     # ---- G2（2026-12-01）：Flux guidance / CLIP 跳层 ----
@@ -5731,6 +5722,24 @@ def _tpl_dir_key(d: Path):
     return tuple(parts)
 
 
+def _template_nodes(tpl):
+    """取可用的 UI 节点。旧模板可以省略 links，或将其设为 null。"""
+    if not isinstance(tpl, dict) or not isinstance(tpl.get("nodes"), list):
+        return None
+    links = tpl.get("links")
+    if links is not None and not isinstance(links, list):
+        return None
+    nodes = [node for node in tpl["nodes"] if isinstance(node, dict) and _node_executes(node)]
+    for node in nodes:
+        if any(node.get(key) is not None and not isinstance(node[key], kind)
+               for key, kind in (("type", str), ("title", str), ("inputs", list))):
+            return None
+        if any(isinstance(pin, dict) and pin.get("name") is not None
+               and not isinstance(pin["name"], str) for pin in (node.get("inputs") or [])):
+            return None
+    return nodes
+
+
 def list_templates() -> list:
     """ComfyUI 已保存的 UI 工作流模板 [{id, name, compatible}]，按名称排序。
 
@@ -5749,22 +5758,13 @@ def list_templates() -> list:
         return []
     out = []
     for f in files:
-        has_s = has_e = False
         try:
             obj = json.loads(f.read_text("utf-8"))
         except (OSError, ValueError):
             obj = None
-        # B2-P1-2：模板目录是用户可写的，里面什么 .json 都可能有 —— 手工丢进去的
-        # 配置文件、别的工具导出的元数据、null、顶层数组、"nodes" 是对象/数字…
-        # 旧代码直接 obj.get("nodes") 再对每个元素 n.get("type")：撞上 list / int 就抛
-        # AttributeError（不在 except 里）⇒ 整个 /api/templates 500，**一个坏文件拖垮
-        # 全部模板**。现在结构不对就当「不兼容」，只影响它自己那一条。
-        nodes = obj.get("nodes") if isinstance(obj, dict) else None
-        if isinstance(nodes, list):
-            has_s = any(isinstance(n, dict) and _node_executes(n)
-                        and n.get("type") in ("KSampler", "KSamplerAdvanced") for n in nodes)
-            has_e = any(isinstance(n, dict) and _node_executes(n) and n.get("type") == "CLIPTextEncode"
-                        for n in nodes)
+        nodes = _template_nodes(obj) or []
+        has_s = any(n.get("type") in ("KSampler", "KSamplerAdvanced") for n in nodes)
+        has_e = any(n.get("type") == "CLIPTextEncode" for n in nodes)
         out.append({"id": f.name, "name": f.stem, "compatible": has_s and has_e})
     if key is not None:
         with _TPL_LOCK:
@@ -5886,10 +5886,18 @@ def _resolve_link_source(nodes_by_id: dict, links: dict, node: dict, input_name:
 
 
 def _template_samplers(tpl, nodes):
+    def executes_sampling(node):
+        kind = node.get("type") or ""
+        if kind in _SAMPLER_WIDGETS:
+            return True
+        if not _sampler_type(kind.casefold()):
+            return False
+        pins = {pin.get("name") for pin in (node.get("inputs") or []) if isinstance(pin, dict)}
+        return bool(pins & {"latent_image", "latent"} and pins & {"model", "guider"})
+
     samplers = {
         str(n.get("id", f"@{i}")): n for i, n in enumerate(nodes)
-        if isinstance(n, dict) and _node_executes(n)
-        and _sampler_type(str(n.get("type") or "").casefold())
+        if executes_sampling(n)
     }
     upstream = {}
     for link in tpl.get("links") or []:
@@ -5928,9 +5936,10 @@ def _apply_parsed(tpl: dict, parsed: dict) -> dict:
     def recorded(name):
         return name in rep["applied"] or any(s["name"] == name for s in rep["skipped"])
 
-    nodes = tpl.get("nodes") or []
-    clipse = [n for n in nodes if isinstance(n, dict) and _node_executes(n)
-              and n.get("type") == "CLIPTextEncode"]
+    nodes = _template_nodes(tpl)
+    if nodes is None:
+        raise ValueError("模板的节点或连线格式无效")
+    clipse = [n for n in nodes if n.get("type") == "CLIPTextEncode"]
     pos_n = neg_n = None
     for n in clipse:
         t = (n.get("title") or "").lower()
@@ -6072,8 +6081,6 @@ def _apply_parsed(tpl: dict, parsed: dict) -> dict:
     pending_loras = list(parsed.get("loras") or [])
     done = set()
     for n in nodes:
-        if not isinstance(n, dict) or not _node_executes(n):
-            continue
         ty = n.get("type") or ""
         tyl = ty.lower()
         wv = n.get("widgets_values")
@@ -6144,7 +6151,7 @@ def _ask_save_path(suggested_name: str, initial_dir: str = "", filter_pairs=None
     """
     if str(os.environ.get("CMV_NO_SAVE_DIALOG") or "").strip() not in ("", "0"):
         # 测试 / 无 GUI 环境：跳过对话框，让调用方走「自动落盘回落」分支
-        # （回落 = 写到原图所在目录 + _unique_path 去重，调用方仍如实回传路径）
+        # 回落时调用方独占创建文件，并返回实际保存路径。
         return None
     if os.name != "nt":
         return None
@@ -6418,9 +6425,9 @@ def export_workflow(path: Path, template_id: str = None) -> dict:
         tpl = json.loads(tpl_path.read_text("utf-8"))
     except (OSError, ValueError) as ex:
         return {"ok": False, "error": f"模板读取失败: {ex}"}
-    if not isinstance(tpl, dict) or not tpl.get("nodes"):
-        return {"ok": False, "error": "模板不是合法的 UI 工作流"}
-    nodes = [n for n in (tpl.get("nodes") or []) if isinstance(n, dict) and _node_executes(n)]
+    nodes = _template_nodes(tpl)
+    if nodes is None or not tpl["nodes"]:
+        return {"ok": False, "error": "模板不是合法的 UI 工作流：节点或连线格式无效"}
     has_sampler = any(n.get("type") in ("KSampler", "KSamplerAdvanced") for n in nodes)
     if not has_sampler:
         return {"ok": False,
@@ -10126,23 +10133,11 @@ def strip_meta_checked(ext: str, data: bytes) -> tuple:
     return out, True, ""
 
 
-def _unique_path(p: Path) -> Path:
-    """目标已存在时依次加 _1/_2/… 后缀，保持原名优先。"""
-    if not p.exists():
-        return p
-    stem, suf = p.stem, p.suffix
-    for i in range(1, 1000):
-        q = p.with_name(f"{stem}_{i}{suf}")
-        if not q.exists():
-            return q
-    return p.with_name(f"{stem}_{int(time.time())}{suf}")
-
-
 def _open_exclusive(dest_dir: Path, name: str):
-    """在 dest_dir 下**独占创建** name（重名顺延 _1/_2/…，规则同 `_unique_path`）。
+    """在 dest_dir 下独占创建 name，重名顺延 _1/_2/…。
     返回 (实际路径, 已打开的文件对象)，写什么由调用方决定。
 
-    B5-P2-5（2026-10-17）：`_unique_path` 是「先 exists() 判断、再 write_bytes」
+    B5-P2-5（2026-10-17）：先 exists() 判断、再 write_bytes 要分成
     两趟，中间没有原子性 —— 两次并发导出（连点两下、两个窗口、桥接脚本与界面
     同时跑）算出同一个目标路径，后到的 write_bytes 先截断再写，先完成的那份被
     覆盖，两边都报成功。改成 O_EXCL 一次完成「判重 + 占位」：抢输的一方拿到
@@ -10249,12 +10244,24 @@ def _move_into(dest_dir: Path, name: str, src: Path) -> Path:
 
 # ---------------------------------------------------------------- trash（应用内回收站）
 
-def load_trash() -> dict:
-    """回收站索引 {key: {name, orig, t, size}}。"""
+class TrashIndexError(OSError):
+    """索引存在但无法读取或解析。"""
+
+
+def load_trash(*, strict: bool = False) -> dict:
+    """读取回收站索引。修改索引的调用必须区分尚未创建和读取失败。"""
+    path = TRASH_DIR / "index.json"
     try:
-        d = json.loads((TRASH_DIR / "index.json").read_text("utf-8"))
-        return d if isinstance(d, dict) else {}
-    except (OSError, ValueError):
+        data = json.loads(path.read_text("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("expected a JSON object")
+        return data
+    except (OSError, ValueError, RecursionError) as ex:
+        if isinstance(ex, FileNotFoundError) and not path.is_symlink():
+            return {}
+        if strict:
+            log(f"[warn] 读取回收站索引失败：{path}：{ex}")
+            raise TrashIndexError("回收站索引无法读取或已损坏，已保留原索引") from ex
         return {}
 
 
@@ -10273,6 +10280,7 @@ def save_trash(idx: dict):
 def _move_trash_file(src: Path, dest: Path):
     """移动文件并拒绝覆盖已有目标，兼容跨卷复制。"""
     created = False
+    copied_file = False
     try:
         try:
             if os.name == "nt":
@@ -10289,6 +10297,7 @@ def _move_trash_file(src: Path, dest: Path):
             else:
                 with src.open("rb") as source, dest.open("xb") as target:
                     created = True
+                    copied_file = True
                     original = os.fstat(source.fileno())
                     shutil.copyfileobj(source, target)
                 current = src.stat()
@@ -10303,7 +10312,14 @@ def _move_trash_file(src: Path, dest: Path):
     except OSError as ex:
         if created:
             try:
-                dest.unlink()
+                try:
+                    dest.unlink()
+                except PermissionError:
+                    if os.name != "nt" or not copied_file:
+                        raise
+                    # 跨卷副本可能继承了源文件的只读位。只调整本次独占创建的副本。
+                    dest.chmod(dest.stat().st_mode | stat_mod.S_IWRITE)
+                    dest.unlink()
             except OSError as cleanup_error:
                 raise OSError(f"{ex}；副本暂存在 {dest}，清理失败：{cleanup_error}") from ex
         raise
@@ -10384,10 +10400,10 @@ def _trash_move_chunk(paths, out):
     if not staged:
         return None
     inserted, failures = [], []
-    lock_error = None
+    batch_error = None
     try:
         with _store_lock(TRASH_LOCK, "回收站"):
-            idx = load_trash()
+            idx = load_trash(strict=True)
             for p, key, moved, entry in staged:
                 if key in idx:
                     failures.append((p, moved, "回收站编号重复"))
@@ -10398,14 +10414,14 @@ def _trash_move_chunk(paths, out):
                 if save_trash(idx):
                     out.update({str(p): (None, key) for p, key, _ in inserted})
                 else:
-                    failures.extend((p, moved, "索引写入失败（磁盘可能已满）")
-                                    for p, _, moved in inserted)
+                    batch_error = "索引写入失败（磁盘可能已满）"
+                    failures.extend((p, moved, batch_error) for p, _, moved in inserted)
     except (DataLockTimeout, OSError) as ex:
-        lock_error = str(ex)
-        failures = [(p, moved, lock_error) for p, _, moved, _ in staged]
+        batch_error = str(ex)
+        failures = [(p, moved, batch_error) for p, _, moved, _ in staged]
     for p, moved, reason in failures:
         out[str(p)] = (_trash_rollback(p, moved, reason), None)
-    return lock_error
+    return batch_error
 
 
 def _trash_stored_path(key: str, entry: dict = None):
@@ -10450,12 +10466,31 @@ def _trash_stored_path(key: str, entry: dict = None):
     return hit[0]
 
 
+@contextlib.contextmanager
+def _trash_operation_lock():
+    """串行化还原和清理，跨卷复制期间允许其它数据写入。"""
+    with _file_lock(TRASH_DIR.with_name(".trash.lock"), DATA_LOCK_TIMEOUT) as ok:
+        if not ok:
+            raise DataLockTimeout("回收站正在还原或清理文件，请稍后重试")
+        yield
+
+
 def trash_restore(key: str) -> dict:
+    with _trash_operation_lock():
+        return _restore_trash_entry(key)
+
+
+def _restore_trash_entry(key: str) -> dict:
     with _store_lock(TRASH_LOCK, "回收站"):
-        idx = load_trash()
+        try:
+            idx = load_trash(strict=True)
+        except TrashIndexError as ex:
+            return {"ok": False, "keep": True, "error": str(ex)}
         e = idx.get(key)
-        if not e:
+        if e is None:
             return {"ok": False, "error": "回收站条目不存在"}
+        if not isinstance(e, dict) or not isinstance(e.get("orig"), str) or not e["orig"]:
+            return {"ok": False, "keep": True, "error": "回收站条目损坏，已保留原条目"}
         src = _trash_stored_path(key, e)
         if not src:
             # B6-3：**绝不**在这里删索引条目 —— 条目是用户唯一还能看见它的地方。
@@ -10466,41 +10501,62 @@ def trash_restore(key: str) -> dict:
                     "error": "回收站里找不到这个文件（索引记录的文件名：%s）。"
                              "条目已保留 —— 可稍后重试，或到数据目录的 trash\\ 里手工处理"
                              % (e.get("stored") or (key + ".*"))}
-        orig = Path(e["orig"])
-        # B6-P2-7（2026-10-19）：还原目标必须仍在**当前**库根（或暂存区）内。
-        # 删完之后换根 / 换盘符（外接盘重插拿到新盘符）时，`orig` 指向旧位置 ——
-        # 不校验就把文件写到当前 root 之外，用户在新根目录里找不到，响应却仍报 ok；
-        # 跨盘还会悄悄退化成一次复制。这里明确失败并保留条目（用户可换回旧根再还原）。
+    orig = Path(e["orig"])
+    try:
+        _dest_ok = inside_root(orig)
+    except Exception:                      # root 未设置或盘不可达
+        _dest_ok = False
+    if not _dest_ok:
+        return {"ok": False, "keep": True,
+                "error": "原始位置不在当前图库目录内（多半是换过库根或盘符变了）：%s。"
+                         "条目已保留 —— 切回原来的库根再还原，或手工移动。"
+                         % str(orig)}
+    try:
+        orig.parent.mkdir(parents=True, exist_ok=True)
+        for i in range(1001):
+            suffix = int(time.time()) if i == 1000 else i
+            dest = orig.with_name(f"{orig.stem}_{suffix}{orig.suffix}") if i else orig
+            if dest.is_dir():
+                continue
+            try:
+                _move_trash_file(src, dest)
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise OSError("无法分配还原文件名")
+    except OSError as ex:
+        return {"ok": False, "keep": True, "error": f"还原失败: {ex}"}
+
+    idx_stale = False
+    try:
+        with _store_lock(TRASH_LOCK, "回收站"):
+            # 移动期间其它删除操作仍可登记，必须从磁盘重新读取。
+            idx = load_trash(strict=True)
+            current = idx.pop(key, None)
+            if isinstance(current, dict):
+                e = current
+            if current is not None and not save_trash(idx):
+                raise TrashIndexError("回收站索引未能写回")
+    except (DataLockTimeout, OSError) as ex:
         try:
-            _dest_ok = inside_root(orig)
-        except Exception:                      # root 未设置 / 盘不可达：一律按不安全处理
-            _dest_ok = False
-        if not _dest_ok:
-            return {"ok": False, "keep": True,
-                    "error": "原始位置不在当前图库目录内（多半是换过库根或盘符变了）：%s。"
-                             "条目已保留 —— 切回原来的库根再还原，或手工移动。"
-                             % str(orig)}
-        snap_fav = e.get("fav")
-        snap_tags = e.get("tags")
-        snap_mark = e.get("mark")
-        try:
-            orig.parent.mkdir(parents=True, exist_ok=True)
-            dest = _unique_path(orig)
-            shutil.move(str(src), str(dest))
-        except OSError as ex:
-            return {"ok": False, "error": f"还原失败: {ex}"}
-        del idx[key]
-        # §6.1：索引没落盘 ⇒ 条目残留，用户再点一次「还原」会看到「条目不存在」，
-        # 而文件其实早就回去了（脏索引 + 误报）。带回 idx_stale 让前端能说清。
-        idx_stale = not save_trash(idx)
-        if idx_stale:
-            log("[warn] 回收站索引落盘失败（还原之后），条目可能残留")
+            _move_trash_file(dest, src)
+        except OSError as rollback_error:
+            idx_stale = True
+            log(f"[warn] 还原后索引写回失败：{ex}；文件仍在 {dest}，回滚失败：{rollback_error}")
+        else:
+            return {"ok": False, "keep": True, "error": f"还原失败：{ex}，文件已退回回收站"}
     # P1-2：还原「文件」与还原「它的收藏 / 标签 / 标记」是两件事 —— 后者失败也必须说出来，
     # 否则用户看到「已还原」却发现收藏没了，且没有任何线索（沿用 P0-2 数据目录迁移的口径）。
     failed = []
+    snap_fav, snap_tags, snap_mark = e.get("fav"), e.get("tags"), e.get("mark")
     if snap_fav or snap_tags or snap_mark:
-        failed = _restore_meta(str(dest), fav=snap_fav, tags=snap_tags, mark=snap_mark)
-    r = {"ok": True, "path": str(dest), "renamed": dest.name != e["name"]}
+        try:
+            failed = _restore_meta(str(dest), fav=snap_fav, tags=snap_tags, mark=snap_mark)
+        except DataLockTimeout:
+            failed = [name for name, value in (("收藏", snap_fav), ("标签", snap_tags), ("标记", snap_mark))
+                      if value]
+    r = {"ok": True, "path": str(dest), "renamed": dest.name != (e.get("name") or orig.name)}
     if idx_stale:
         r["idx_stale"] = True
     if failed:
@@ -10572,8 +10628,11 @@ def trash_purge(keys: list, all_: bool = False) -> dict:
       ① 删不掉的条目**保留在索引里**（用户看得见、能重试）；
       ② 失败明细如实带回给前端（`failed` + `error`）。
     """
-    with _store_lock(TRASH_LOCK, "回收站"):
-        idx = load_trash()
+    with _trash_operation_lock(), _store_lock(TRASH_LOCK, "回收站"):
+        try:
+            idx = load_trash(strict=True)
+        except TrashIndexError as ex:
+            return {"ok": False, "purged": 0, "error": str(ex)}
         if all_:
             keys = list(idx)
         elif not keys:
@@ -10722,7 +10781,10 @@ def trash_gc(keep_days: int = None):
             more = "" if len(dead) <= 5 else f" 等 {len(dead)} 个"
             log(f"[trash] 自动清理 {len(dead)} 个超过 {kd} 天的条目："
                 + "、".join(names) + more)
-            trash_purge(dead)
+            try:
+                trash_purge(dead)
+            except DataLockTimeout as ex:
+                log(f"[trash] 本次自动清理暂缓：{ex}")
         else:
             log(f"[trash] 自动清理检查完成：没有超过 {kd} 天的条目")
     # B6-1：把「不在索引里」的文件点名叫出来。⚠️ 这一段与 kd 无关 —— 自动清理
@@ -14718,7 +14780,7 @@ c.focus();
                         snap_ok = True
                         if fav_snap or tag_snap or mark_snap:  # ② 快照先落盘，供还原时恢复
                             with _store_lock(TRASH_LOCK, "删除清理"):
-                                idx = load_trash()
+                                idx = load_trash(strict=True)
                                 for t in purge_meta:
                                     k = keys.get(t)
                                     if not k or k not in idx:
@@ -14756,10 +14818,12 @@ c.focus();
                                         meta_failed.append("标记")
                     except DataLockTimeout:
                         meta_failed.append("收藏、标签或标记（数据目录正被占用）")
+                    except TrashIndexError as ex:
+                        meta_failed.append(f"回收站元数据快照（{ex}）")
                 if deleted:
                     census_invalidate()                  # 目录数量变了，下次统计重扫
                 failed = failed + dropped                # P1-1：被截断的路径如实计入未删除
-                if len(targets) == 1 and failed:         # 单删失败：保持旧响应语义
+                if len(targets) == 1 and failed and not dropped:  # 单删失败：保持旧响应语义
                     return self._json({"ok": False, "error": failed_details[0]["error"]
                                        if failed_details else failed[0]})
                 resp = {"ok": True, "deleted": deleted, "failed": failed,

@@ -84,6 +84,53 @@ class TemplateBehavior(unittest.TestCase):
         self.assertTrue(any(item["name"] == "调度器" and "可回写" in item["why"]
                             for item in report["skipped"]))
 
+    def test_invalid_links_are_rejected_by_template_list_and_export(self):
+        template = {"nodes": [self.sampler, self.clip], "links": 7}
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "broken.json").write_text(json.dumps(template), encoding="utf-8")
+            (root / "older.json").write_text(json.dumps(dict(template, links=None)),
+                                             encoding="utf-8")
+            with patch.object(server, "comfy_workflows_dir", return_value=root), \
+                    patch.object(server, "png_meta", return_value={"parameters": "placeholder"}), \
+                    patch.object(server, "parse_meta", return_value={"seed": 321}):
+                compatibility = {item["id"]: item["compatible"] for item in server.list_templates()}
+                broken = server.export_workflow(root / "sample.png", "broken.json")
+                older = server.export_workflow(root / "sample.png", "older.json")
+        self.assertEqual(compatibility, {"broken.json": False, "older.json": True})
+        self.assertFalse(broken["ok"])
+        self.assertIn("连线格式无效", broken["error"])
+        self.assertTrue(older["ok"])
+
+    def test_malformed_node_fields_are_rejected_by_template_list_and_export(self):
+        templates = {
+            "inputs.json": [dict(self.sampler, inputs=123), self.clip],
+            "title.json": [self.sampler, dict(self.clip, title=123)],
+            "type.json": [self.sampler, self.clip, {"type": 123}],
+            "pin.json": [dict(self.sampler, inputs=[{"name": [], "link": 1}]), self.clip],
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name, nodes in templates.items():
+                (root / name).write_text(json.dumps({"nodes": nodes}), encoding="utf-8")
+            with patch.object(server, "comfy_workflows_dir", return_value=root), \
+                    patch.object(server, "png_meta", return_value={"parameters": "placeholder"}):
+                compatibility = {item["id"]: item["compatible"] for item in server.list_templates()}
+                self.assertEqual(compatibility, dict.fromkeys(templates, False))
+                for name in templates:
+                    with self.subTest(template=name):
+                        result = server.export_workflow(root / "sample.png", name)
+                        self.assertFalse(result["ok"])
+                        self.assertIn("节点或连线格式无效", result["error"])
+
+    def test_sampler_object_does_not_count_as_a_sampling_stage(self):
+        sampler_object = {"id": 3, "type": "SamplerDPMPP_2M_SDE", "inputs": [],
+                          "outputs": [{"name": "SAMPLER", "type": "SAMPLER"}]}
+        template = {"nodes": [sampler_object, self.sampler, self.clip]}
+        receipt = server._apply_parsed(template, {"seed": 321})
+        self.assertEqual(self.sampler["widgets_values"][0], 321)
+        self.assertIn("Seed", receipt["applied"])
+
     def test_two_sampling_stages_each_keep_their_own_dimensions(self):
         def node(kind, **inputs):
             return {"class_type": kind, "inputs": inputs}
@@ -101,3 +148,37 @@ class TemplateBehavior(unittest.TestCase):
         })
         stages = [(item["seed"], item["w"], item["h"]) for item in parsed["models"]]
         self.assertEqual(stages, [(111, 512, 512), (222, 1024, 1024)])
+
+    def test_stage_size_ignores_controlnet_branch_regardless_of_node_order(self):
+        def node(kind, **inputs):
+            return {"class_type": kind, "inputs": inputs}
+
+        sampler = {"model": ["1", 0], "steps": 20, "cfg": 7, "sampler_name": "euler"}
+        nodes = {
+            "1": node("CheckpointLoaderSimple", ckpt_name="base.safetensors"),
+            "2": node("EmptyLatentImage", width=512, height=512),
+            "3": node("KSampler", **sampler, seed=111, latent_image=["2", 0]),
+            "4": node("LatentUpscale", samples=["3", 0], width=1024, height=1024),
+            "5": node("VAEDecode", samples=["3", 0], vae=["1", 2]),
+            "6": node("ControlNetApplyAdvanced", image=["8", 0]),
+            "7": node("KSampler", **sampler, seed=222, latent_image=["4", 0], positive=["6", 0]),
+            "8": node("ImageScale", image=["5", 0], width=768, height=768),
+        }
+        for order in (list(nodes), list(reversed(nodes))):
+            with self.subTest(order=order):
+                parsed = server.parse_comfy_prompt({key: nodes[key] for key in order})
+                stages = [(stage["seed"], stage["w"], stage["h"]) for stage in parsed["models"]]
+                self.assertEqual(stages, [(111, 512, 512), (222, 1024, 1024)])
+                self.assertEqual(parsed["size_out"], "1024 x 1024")
+
+        nodes.update({
+            "9": node("VAEDecode", samples=["7", 0], vae=["1", 2]),
+            "10": node("ImageScale", image=["9", 0], width=1536, height=1536),
+            "11": node("SaveImage", images=["10", 0]),
+            "12": node("ImageScale", image=["9", 0], width=768, height=768),
+            "13": node("PreviewImage", images=["12", 0]),
+        })
+        for order in (list(nodes), list(reversed(nodes))):
+            with self.subTest(saved_output=True, order=order):
+                parsed = server.parse_comfy_prompt({key: nodes[key] for key in order})
+                self.assertEqual(parsed["size_out"], "1536 x 1536")

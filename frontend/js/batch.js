@@ -194,6 +194,10 @@ $("#bDel").onclick=()=>{
       dropped=j.dropped||0;                      // P1-1：服务端因超上限而未处理的条数
       for(const p of (j.failed||[])) failed.add(normPath(p));   // 归一化后再比对
       details=(j.failed_details||[]).map(f=>f.path+"\n  → "+f.error).join("\n\n");
+      if(dropped){
+        const limitDetails=`有 ${dropped} 个文件超出单次删除上限，仍保留勾选，可再次删除。`;
+        details=details ? details+"\n\n"+limitDetails : limitDetails;
+      }
       noteDeleteMeta(j);                       // §6.1：元数据没写回要说出来
     }catch(e){
       for(const p of paths) failed.add(normPath(p));
@@ -220,17 +224,24 @@ $("#bDel").onclick=()=>{
     const left = paths.length - ok;                    // 没删掉的（含失败 + 被截断）
     const msg = left ? `已删除 ${ok} 个，未删除 ${left} 个`
                      : `已删除 ${ok} 个（${delDoneMsg()}）`;
-    if(dropped && !failed.size){
-      setBotState("err","有文件未删除",null,false);
-      toastErr(`已删除 ${ok} 个`, `超出单次上限 ${DELETE_MAX_PATHS} 个，剩余 ${left} 个未处理，请再删一次`);
-    }
     // 进了系统回收站的文件没法在应用内还原 → 不给「撤销」按钮，免得点了必然失败
-    else if(delIsSystem() && !fb){ setBotState(left?"err":"ok", left?"部分未删除":"删除完成", null, false); toast(msg, left?"err":"ok"); }
-    else if(donePaths.length){ setBotState(left?"err":"ok", left?"部分未删除":"删除完成", null, false); toastAction(msg, "撤销", ()=>undoDelete(donePaths), left?"err":"ok"); }
+    if(donePaths.length){
+      const kind=left?"err":"ok";
+      setBotState(kind, left?"部分未删除":"删除完成", null, false);
+      if(delIsSystem() && !fb){
+        if(details) toastErr(msg, details);
+        else toast(msg, kind);
+      }else{
+        toastAction(msg, "撤销", ()=>undoDelete(donePaths), kind, 7000, details);
+      }
+    }
     /* 一个都没删掉（全部失败）：没有可撤销的对象。挂一个点了必然报「回收站里找不到」
        的撤销按钮，等于把用户往第二个错误上引 —— 同 P0-17 那条纪律。 */
-    else { setBotState("err","删除失败",null,false); if(!details) toast(msg,"err"); }
-    if(details) toastErr(msg, details);
+    else {
+      setBotState("err","删除失败",null,false);
+      if(details) toastErr(msg, details);
+      else toast(msg,"err");
+    }
     } finally {
       BATCH_DEL_BUSY=false;
       updateBatchBar();        // 按当前剩余选中重新算 disabled（失败项仍保留勾选，可直接重试）
