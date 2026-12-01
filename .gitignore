@@ -65,7 +65,8 @@ desktop.ini
 # ============================================================
 
 dev/
-tests/
+tests/*
+!tests/test_cmv_trash.py
 tools/
 _review/
 

@@ -301,9 +301,9 @@ def _store_lock(lock, what):
     """
     with _data_lock() as ok:
         if not ok:
-            log("[warn] 数据锁超时 %.1fs：%s（可能有另一个实例正在写入）"
+            log("[warn] 数据锁超时 %.1fs：%s（数据目录正忙）"
                 % (DATA_LOCK_TIMEOUT, what))
-            raise DataLockTimeout("另一个 ComfyMediaViewer 实例正在写入%s，请稍后重试" % what)
+            raise DataLockTimeout("数据目录正忙，暂时无法写入%s，请稍后重试" % what)
         with lock:
             yield
 
@@ -9972,68 +9972,90 @@ def save_trash(idx: dict):
         return False
 
 
-def trash_move(p: Path):
-    """移入应用内回收站，返回 (错误信息, key)。"""
-    return trash_move_many([p])[str(p)]
+def _move_trash_file(src: Path, dest: Path):
+    """移动文件并拒绝覆盖已有目标，兼容跨卷复制。"""
+    created = False
+    try:
+        try:
+            if os.name == "nt":
+                os.rename(src, dest)
+                return
+            os.link(src, dest, follow_symlinks=False)
+            created = True
+        except FileExistsError:
+            raise
+        except OSError:
+            if src.is_symlink():
+                dest.symlink_to(os.readlink(src))
+                created = True
+            else:
+                with src.open("rb") as source, dest.open("xb") as target:
+                    created = True
+                    original = os.fstat(source.fileno())
+                    shutil.copyfileobj(source, target)
+                current = src.stat()
+                original_state = original.st_size, original.st_mtime_ns
+                current_state = current.st_size, current.st_mtime_ns
+                if not os.path.samestat(original, current) or (
+                    original_state != current_state
+                ):
+                    raise OSError("源文件在复制期间发生变化")
+                _copystat(src, dest)
+        src.unlink()
+    except OSError as ex:
+        if created:
+            try:
+                dest.unlink()
+            except OSError as cleanup_error:
+                raise OSError(f"{ex}；副本暂存在 {dest}，清理失败：{cleanup_error}") from ex
+        raise
 
 
 def _rollback_move(moved: Path, p: Path) -> Path:
-    """把回收站里的文件退回原位置，返回**实际落点**。
-
-    4.1-4（2026-11-05 审计）：`shutil.move` 在目标已存在时（Windows 上 os.rename
-    抛 FileExistsError）会退化成 copy2 —— 以 "wb" 打开目标 ⇒ 把用户在「索引写盘
-    失败 → 回滚」这个毫秒窗口里刚新建的同名文件覆盖掉。回收站里的那份必须回来，
-    但不能拿另一份文件当代价：重名时落到「name (恢复).ext」。
-    """
+    """把文件退回原位置，重名时另存并返回实际落点。"""
     p.parent.mkdir(parents=True, exist_ok=True)
-    dest = p
-    if os.path.lexists(str(p)):
-        stem, suf = os.path.splitext(p.name)
-        for i in range(1, 1000):
-            tail = " (恢复)" if i == 1 else f" (恢复{i})"
-            cand = p.with_name(stem + tail + suf)
-            if not os.path.lexists(str(cand)):
-                dest = cand
-                break
+    stem, suf = os.path.splitext(p.name)
+    for i in range(1000):
+        if i == 0:
+            dest = p
         else:
-            raise OSError("回滚目标重名，且备用文件名已用尽")
-    shutil.move(str(moved), str(dest))
-    return dest
+            tail = " (恢复)" if i == 1 else f" (恢复{i})"
+            dest = p.with_name(stem + tail + suf)
+        try:
+            _move_trash_file(moved, dest)
+            return dest
+        except FileExistsError:
+            continue
+    raise OSError("回滚目标重名，且备用文件名已用尽")
 
 
-def _trash_rollback(p: Path, moved: Path) -> str:
-    """索引没落盘 ⇒ 把文件退回原位置，返回给用户看的那句话（与单条路径同款文案）。"""
+def _trash_rollback(p: Path, moved: Path, reason: str) -> str:
+    """撤销未登记的移动，返回实际落点或待手工恢复的路径。"""
     try:
         _dest = _rollback_move(moved, p)
     except OSError as ex:
-        log(f"[error] 回收站索引写入失败且回滚失败：文件仍在 {moved}，原路径 {p}：{ex}")
-        return f"移入回收站失败：索引与回滚均失败，文件暂存在 {moved}（详见日志）"
+        log(f"[error] 回收站登记失败（{reason}）且回滚失败：文件仍在 {moved}，原路径 {p}：{ex}")
+        return f"移入回收站失败：{reason}，回滚失败，文件暂存在 {moved}（详见日志）"
     where = "原位置" if _dest == p else f"旁边的「{_dest.name}」（原文件名已被占用）"
-    log(f"[warn] 回收站索引写入失败，已把 {p.name} 退回到{where}")
-    return f"移入回收站失败：索引写入失败（磁盘可能已满），文件已退回到{where}"
+    log(f"[warn] 回收站登记失败（{reason}），已把 {p.name} 退回到{where}")
+    return f"移入回收站失败：{reason}，文件已退回到{where}"
 
 
 def trash_move_many(paths) -> dict:
-    """分块持锁移动并登记，返回 {原路径: (错误信息, key)}。"""
+    """分块移动文件，仅在更新索引时持锁，返回 {原路径: (错误信息, key)}。"""
     paths = list(dict.fromkeys(Path(raw) for raw in paths))
     chunk = max(1, int(TRASH_BATCH_CHUNK))
     out = {}
     for start in range(0, len(paths), chunk):
-        try:
-            with _store_lock(TRASH_LOCK, "回收站"):
-                out.update(_trash_move_chunk(paths[start:start + chunk]))
-        except DataLockTimeout as ex:
-            if not out:
-                raise
-            # 已落盘的前几块仍然成功。后续块没有移动，保留逐文件回执。
-            out.update({str(p): (str(ex), None) for p in paths[start:]})
+        failure = _trash_move_chunk(paths[start:start + chunk], out)
+        if failure:
+            out.update({str(p): (failure, None) for p in paths[start + chunk:]})
             break
     return out
 
 
-def _trash_move_chunk(paths) -> dict:
-    idx = load_trash()
-    out, staged = {}, []
+def _trash_move_chunk(paths, out):
+    staged = []
     for p in paths:
         if not p.is_file():
             out[str(p)] = ("文件不存在或已被删除", None)
@@ -10041,42 +10063,51 @@ def _trash_move_chunk(paths) -> dict:
         if not inside_root(p):
             out[str(p)] = ("文件在根目录之外，拒绝删除", None)
             continue
-        moved = None
         try:
             st = p.stat()
             TRASH_DIR.mkdir(parents=True, exist_ok=True)
-            while True:
+            for _ in range(10):
                 key = f"{int(time.time() * 1000)}_{os.urandom(3).hex()}"
-                dest = TRASH_DIR / (key + p.suffix)
-                if key not in idx and not os.path.lexists(dest):
-                    break
-            moved = dest
-            shutil.move(str(p), str(moved))
-        except OSError as ex:
-            # 跨卷移动失败可能留下半成品。源文件已经不在时，保留唯一可能的副本。
-            left = ""
-            if moved is not None and moved.exists():
+                moved = TRASH_DIR / (key + p.suffix)
                 try:
-                    if p.is_file():
-                        moved.unlink()
-                    else:
-                        left = f"（请检查回收站中的文件：{moved}）"
-                except OSError as cleanup_error:
-                    left = f"（回收站里残留 {moved} 未能清除：{cleanup_error}）"
-                    log(f"[error] 移入回收站失败且残留未清：{moved}：{cleanup_error}")
-            out[str(p)] = (f"移入回收站失败: {ex}{left}", None)
+                    _move_trash_file(p, moved)
+                    break
+                except FileExistsError:
+                    continue
+            else:
+                raise OSError("无法分配回收站文件名")
+        except OSError as ex:
+            out[str(p)] = (f"移入回收站失败: {ex}", None)
             continue
-        idx[key] = {"name": p.name, "orig": str(p), "t": int(time.time()),
-                    "size": st.st_size, "stored": moved.name}
-        staged.append((p, key, moved))
+        entry = {"name": p.name, "orig": str(p), "t": int(time.time()),
+                 "size": st.st_size, "stored": moved.name}
+        staged.append((p, key, moved, entry))
 
     if not staged:
-        return out
-    if save_trash(idx):
-        out.update({str(p): (None, key) for p, key, _m in staged})
-    else:
-        out.update({str(p): (_trash_rollback(p, moved), None) for p, _k, moved in staged})
-    return out
+        return None
+    inserted, failures = [], []
+    lock_error = None
+    try:
+        with _store_lock(TRASH_LOCK, "回收站"):
+            idx = load_trash()
+            for p, key, moved, entry in staged:
+                if key in idx:
+                    failures.append((p, moved, "回收站编号重复"))
+                else:
+                    idx[key] = entry
+                    inserted.append((p, key, moved))
+            if inserted:
+                if save_trash(idx):
+                    out.update({str(p): (None, key) for p, key, _ in inserted})
+                else:
+                    failures.extend((p, moved, "索引写入失败（磁盘可能已满）")
+                                    for p, _, moved in inserted)
+    except (DataLockTimeout, OSError) as ex:
+        lock_error = str(ex)
+        failures = [(p, moved, lock_error) for p, _, moved, _ in staged]
+    for p, moved, reason in failures:
+        out[str(p)] = (_trash_rollback(p, moved, reason), None)
+    return lock_error
 
 
 def _trash_stored_path(key: str, entry: dict = None):
@@ -14349,13 +14380,7 @@ c.focus();
                     else:
                         to_trash.append((t, False))
                 if to_trash:
-                    try:
-                        moved = trash_move_many([t for t, _fb in to_trash])
-                    except DataLockTimeout as ex:
-                        if not deleted:
-                            raise
-                        # 系统回收站已有成功项时，保留它们的回执。
-                        moved = {t: (str(ex), None) for t, _fb in to_trash}
+                    moved = trash_move_many([t for t, _fb in to_trash])
                     for t, is_fb in to_trash:
                         err, _key = moved.get(t, ("移入回收站失败", None))
                         if err:
