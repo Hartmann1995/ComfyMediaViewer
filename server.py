@@ -3071,6 +3071,17 @@ def _lora_tag_entry(tag: str):
     return parts[0] + (f" ({st:g})" if st is not None else "")
 
 
+_LORA_WEIGHT_SUFFIX = re.compile(r"\s*\(([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\)\s*$")
+
+
+def _split_lora_weight(value):
+    name = str(value).strip()
+    match = _LORA_WEIGHT_SUFFIX.search(name)
+    if match and match.start() > 0:
+        return name[:match.start()].rstrip(), _num(match[1])
+    return name, None
+
+
 def _lora_dup_key(v: str) -> str:
     """LoRA 条目的去重键 —— 同一个文件可能以「带扩展名」和「裸名」两种形态出现。
 
@@ -3082,7 +3093,7 @@ def _lora_dup_key(v: str) -> str:
     键 = 去尾部权重 + 统一斜杠 + 去扩展名 + 小写。**保留目录** —— 不同目录下的同名
     LoRA 是不同文件，不能合并；目录前是否带前缀由 `_lora_same` 再放宽。
     """
-    s = re.sub(r"\s*\([-+]?\d+(?:\.\d+)?\)\s*$", "", str(v)).strip()
+    s, _ = _split_lora_weight(v)
     s = s.replace("\\", "/")
     s = re.sub(r"\.(?:safetensors|ckpt|pt|pth|bin)$", "", s, flags=re.I)
     return s.strip().lower()
@@ -3788,6 +3799,60 @@ def _dedupe_texts(txts) -> list:
             if not (len(t) >= 4 and any(t != u and t in u for u in uniq))]
 
 
+def _node_executes(node):
+    return node.get("mode") not in (2, 4, "2", "4")
+
+
+def _sampler_type(name):
+    return "sampler" in name and not any(
+        word in name for word in ("select", "warmup", "cache", "preview"))
+
+
+def _prompt_sampler(node):
+    if not isinstance(node, dict) or not _node_executes(node) or not _sampler_type(_ct_key(node)):
+        return False
+    inputs = _inp(node)
+    if isinstance(inputs.get("guider"), list) and inputs["guider"]:
+        return True
+    return (isinstance(inputs.get("model"), list) and bool(inputs["model"])
+            and any(k in inputs for k in ("steps", "cfg", "denoise", "noise_seed", "add_noise")))
+
+
+def _sampler_order(samplers, upstream):
+    """按依赖排列采样器，并标明是否只有一种可能顺序。"""
+    if len(samplers) < 2:
+        return list(samplers), True
+    sampler_ids = set(samplers)
+    dependencies = {}
+    for node_id in samplers:
+        seen, parents = set(), set()
+        stack = list(upstream.get(node_id, ()))
+        while stack:
+            parent = stack.pop()
+            if parent in seen:
+                continue
+            seen.add(parent)
+            if parent in sampler_ids:
+                parents.add(parent)
+            else:
+                stack.extend(upstream.get(parent, ()))
+        dependencies[node_id] = parents
+
+    ordered = []
+    unique = True
+    while dependencies:
+        ready = [node_id for node_id, parents in dependencies.items() if not parents]
+        if not ready:
+            return list(samplers), False
+        unique = unique and len(ready) == 1
+        ordered.extend(ready)
+        for node_id in ready:
+            del dependencies[node_id]
+        for parents in dependencies.values():
+            parents.difference_update(ready)
+    return ordered, unique
+
+
 def parse_comfy_prompt(obj: dict) -> dict:
     """ComfyUI API 格式 prompt（节点字典）→ 人类可读摘要。"""
     s = {}
@@ -3795,23 +3860,30 @@ def parse_comfy_prompt(obj: dict) -> dict:
     _empty_sides = []        # 确认「该侧提示词就是空」的侧别（B2-P2-4 的回执）
     if not isinstance(obj, dict):        # 畸形 PNG：prompt 解出来可能压根不是节点字典
         return s
-    ks = None
-    # 采样节点按优先级分三轮找：标准 KSampler 系 > SamplerCustom 系 > 带 sampler_name 的兜底。
-    # 必须分级而不是合在一轮：一张图可能有多个采样阶段（先生成、再高清修复），
-    # 合在一起会变成「谁先出现谁当选」，把原本稳定的结果换掉。
-    for n in obj.values():
-        if isinstance(n, dict) and n.get("class_type") in ("KSampler", "KSamplerAdvanced"):
-            ks = n
-            break
-    if ks is None:      # Flux / MiniMaxH3 等新式工作流：SamplerCustom / SamplerCustomAdvanced
-        for n in obj.values():
-            if isinstance(n, dict) and n.get("class_type") in ("SamplerCustom", "SamplerCustomAdvanced"):
-                ks = n
+    active = [n for n in obj.values() if isinstance(n, dict) and _node_executes(n)]
+    sampler_ids = [nid for nid, n in obj.items() if _prompt_sampler(n)]
+    ordered_ids, unique_order = sampler_ids, True
+    if len(sampler_ids) > 1:
+        upstream = {}
+        for nid, node in obj.items():
+            selected = _switch_selected_input(node) if isinstance(node, dict) else None
+            upstream[nid] = [
+                value[0] for name, value in _inp(node).items()
+                if (not selected or name == selected or not name.startswith("input"))
+                and isinstance(value, list) and len(value) == 2
+                and isinstance(value[0], str) and isinstance(value[1], int)
+            ]
+        ordered_ids, unique_order = _sampler_order(sampler_ids, upstream)
+        if not unique_order:
+            s["_sampler_order_ambiguous"] = True
+    ks = obj[ordered_ids[0]] if ordered_ids and unique_order else None
+    if ks is None:
+        for types in (("KSampler", "KSamplerAdvanced"), ("SamplerCustom", "SamplerCustomAdvanced")):
+            ks = next((n for n in active if n.get("class_type") in types), None)
+            if ks is not None:
                 break
     if ks is None:  # 兜底①：找任何带 sampler_name 的节点
-        for n in obj.values():
-            if not isinstance(n, dict):
-                continue
+        for n in active:
             ct = _ct_key(n)
             # KSamplerSelect / SamplerSelector 只是「采样器选择器」，本身不采样。
             # 选中它会让模型 / 提示词 / 步数 / 种子全部读不到
@@ -3828,9 +3900,7 @@ def parse_comfy_prompt(obj: dict) -> dict:
         # 连步数 / 种子都没有 —— 而 PNG 里的 prompt 其实完整无缺。
         # 判据必须带「真在采样」的证据（steps / cfg / denoise 至少一个）：否则只挂一个
         # sampler 名字的 UI 节点（选择器）会被选中，重演上面那条注释里的症状。
-        for n in obj.values():
-            if not isinstance(n, dict):
-                continue
+        for n in active:
             ct = _ct_key(n)
             if "select" in ct or "selector" in ct:
                 continue
@@ -3979,6 +4049,16 @@ def parse_comfy_prompt(obj: dict) -> dict:
         _dn = resolve_num(_dn, ("denoise", "value"))
         if isinstance(_dn, (int, float)) and not isinstance(_dn, bool):
             s["denoise"] = round(float(_dn), 4)
+
+    def _sampling_window(inputs):
+        out = {}
+        for key in ("start_at_step", "end_at_step"):
+            value = _num(resolve_num(inputs.get(key), (key, "value")), as_int=True)
+            if value is not None:
+                out[key] = value
+        return out
+
+    s.update(_sampling_window(inp))
 
     def ref(k):
         v = inp.get(k)
@@ -4534,39 +4614,6 @@ def parse_comfy_prompt(obj: dict) -> dict:
         # 实际吃进去的权重；再往上游的 base 模型只算「用来拼的原料」。
         return next((x for x in got if x), None)
 
-    def _is_sampler_node(n):
-        """是否是「真在采样」的节点。
-
-        只靠类名含 sampler 不够，三类必须排除：
-          · `*Select*` / `*Selector*` —— 只是采样器选择器，本身不采样；
-          · `*Warmup*` / `*Cache*` / `*Preview*` —— 预热/缓存/预览节点，会引用模型但不采样，
-            放进来会给同一张图凭空多出一段模型；
-          · 没有模型证据的（既无 model 连线也无 guider）。
-        `SamplerCustomAdvanced` 把步数挂在 sigmas/noise 上、自身没有 steps/cfg，
-        所以有 guider 就直接算；只有 model 的必须带 steps/cfg/denoise 之类的采样证据。
-        """
-        ct = _ct_key(n)
-        if any(w in ct for w in ("select", "selector", "warmup", "cache", "preview")):
-            return False
-        # 被静音（2）/ 旁路（4）的节点不在执行图里。旧实现按模型名去重，这种误判
-        # 会被「同模型合并」掩盖；改成按节点分段后（G3）它会直接多显示一段，
-        # 所以必须显式排掉。API 格式的 prompt 通常没有 mode 键，取不到就不判。
-        _mode = n.get("mode")
-        if _mode is not None:
-            try:
-                if int(_mode) in (2, 4):
-                    return False
-            except (TypeError, ValueError):
-                pass
-        if "sampler" not in ct:
-            return False
-        i2 = _inp(n)
-        if isinstance(i2.get("guider"), list) and i2.get("guider"):
-            return True
-        if not (isinstance(i2.get("model"), list) and i2.get("model")):
-            return False
-        return any(k in i2 for k in ("steps", "cfg", "denoise", "noise_seed", "add_noise"))
-
     def _stage_params(n):
         """某一段采样器节点上的 sampler/scheduler/steps/cfg/seed（取不到就不写该键）。
 
@@ -4620,17 +4667,10 @@ def parse_comfy_prompt(obj: dict) -> dict:
             if isinstance(_dn2, (int, float)) and not isinstance(_dn2, bool):
                 o["denoise"] = round(float(_dn2), 4)
         # KSamplerAdvanced 没有 denoise，用「从第几步到第几步」表达同样的意思。
-        for _kk, _keys2 in (("start_at_step", ("start_at_step", "value")),
-                            ("end_at_step", ("end_at_step", "value"))):
-            _xx = i2.get(_kk)
-            if _xx is None:
-                continue
-            _xx = resolve_num(_xx, _keys2)
-            if isinstance(_xx, (int, float)) and not isinstance(_xx, bool):
-                o[_kk] = int(_xx)
+        o.update(_sampling_window(i2))
         return o
 
-    if s.get("model"):
+    if s.get("model") or len(ordered_ids) > 1:
         _seq, _seg_seen = [], set()
 
         def _add_seg(nm, node):
@@ -4652,15 +4692,11 @@ def parse_comfy_prompt(obj: dict) -> dict:
             _seg_seen.add(k)
             _seq.append((nm, node))
 
-        # 第一段 = `s["model"]`（它就是主采样器那条链的 ckpt[0]，上面刚算过）。
-        # ⚠️ 不要再单独加一次 `_sampler_model(ks)`：那是同一个值，去重后看不出差别，
-        #    但负控一摘去重就会暴露成「同一模型占了两段」（N2-a 实测）。
-        _add_seg(s["model"], ks)
-        for _n in obj.values():
-            if not isinstance(_n, dict) or _n is ks:
-                continue
-            if _is_sampler_node(_n):
-                _add_seg(_sampler_model(_n) or s["model"], _n)
+        _add_seg(s.get("model"), ks)
+        for node_id in ordered_ids:
+            node = obj[node_id]
+            if node is not ks:
+                _add_seg(_sampler_model(node), node)
         if len(_seq) >= 2:
             _out = []
             for _i, (_nm, _nd) in enumerate(_seq):
@@ -5710,9 +5746,9 @@ def list_templates() -> list:
         # 全部模板**。现在结构不对就当「不兼容」，只影响它自己那一条。
         nodes = obj.get("nodes") if isinstance(obj, dict) else None
         if isinstance(nodes, list):
-            has_s = any(isinstance(n, dict)
+            has_s = any(isinstance(n, dict) and _node_executes(n)
                         and n.get("type") in ("KSampler", "KSamplerAdvanced") for n in nodes)
-            has_e = any(isinstance(n, dict) and n.get("type") == "CLIPTextEncode"
+            has_e = any(isinstance(n, dict) and _node_executes(n) and n.get("type") == "CLIPTextEncode"
                         for n in nodes)
         out.append({"id": f.name, "name": f.stem, "compatible": has_s and has_e})
     if key is not None:
@@ -5743,11 +5779,45 @@ def _parse_size(v):
     return w, h
 
 
+_SAMPLER_FIELDS = {
+    "seed": "Seed", "steps": "步数", "cfg": "CFG", "sampler": "采样器",
+    "scheduler": "调度器", "denoise": "重绘幅度",
+    "start_at_step": "起始步数", "end_at_step": "结束步数",
+}
+_SAMPLER_WIDGETS = {
+    "KSampler": {"seed": (0, "seed"), "steps": (2, "steps"), "cfg": (3, "cfg"),
+                 "sampler": (4, "sampler_name"), "scheduler": (5, "scheduler"),
+                 "denoise": (6, "denoise")},
+    "KSamplerAdvanced": {"seed": (1, "noise_seed"), "steps": (3, "steps"), "cfg": (4, "cfg"),
+                         "sampler": (5, "sampler_name"), "scheduler": (6, "scheduler"),
+                         "start_at_step": (7, "start_at_step"), "end_at_step": (8, "end_at_step")},
+}
+
+
+def _template_samplers(tpl, nodes):
+    samplers = {
+        str(n.get("id", f"@{i}")): n for i, n in enumerate(nodes)
+        if isinstance(n, dict) and _node_executes(n)
+        and _sampler_type(str(n.get("type") or "").casefold())
+    }
+    upstream = {}
+    for link in tpl.get("links") or []:
+        if isinstance(link, list) and len(link) >= 4:
+            source, target = link[1], link[3]
+        elif isinstance(link, dict):
+            source, target = link.get("origin_id"), link.get("target_id")
+        else:
+            continue
+        if source is not None and target is not None:
+            upstream.setdefault(str(target), []).append(str(source))
+    order, unique = _sampler_order(list(samplers), upstream)
+    return [samplers[nid] for nid in order], unique
+
+
 def _apply_parsed(tpl: dict, parsed: dict) -> dict:
     """把解析出的参数写进 UI 格式模板（就地修改 nodes 的 widgets_values）。
 
-    采样器 / 大模型 / 出图尺寸只写第一个节点，避免多段采样（hires 等）模板被
-    同一组参数无差别覆盖；LoRA 按模板里的 LoRA 节点顺序逐个填入，装不下的丢弃。
+    采样参数按图像与模板中可确定的采样顺序逐段写入。LoRA 按模板加载节点顺序写入。
     A1111 来源的参数在此做类型与名称转换。
 
     返回回执 {"applied": [中文名…], "skipped": [{"name","why"}…]}。
@@ -5768,7 +5838,8 @@ def _apply_parsed(tpl: dict, parsed: dict) -> dict:
         return name in rep["applied"] or any(s["name"] == name for s in rep["skipped"])
 
     nodes = tpl.get("nodes") or []
-    clipse = [n for n in nodes if isinstance(n, dict) and n.get("type") == "CLIPTextEncode"]
+    clipse = [n for n in nodes if isinstance(n, dict) and _node_executes(n)
+              and n.get("type") == "CLIPTextEncode"]
     pos_n = neg_n = None
     for n in clipse:
         t = (n.get("title") or "").lower()
@@ -5811,19 +5882,6 @@ def _apply_parsed(tpl: dict, parsed: dict) -> dict:
             continue
         set_text(_node, _val, _label)
 
-    seed = _num(parsed.get("seed"), as_int=True)
-    steps = _num(parsed.get("steps"), as_int=True)
-    cfg = _num(parsed.get("cfg"))
-    denoise = _num(parsed.get("denoise"))       # G2：有值就写回 wv[6]
-    # B2-P2-3：有值但转不动（"20 步" / "7,5" / "N/A"）⇒ 模板原值会被保留，
-    # 必须让用户知道那不是本图的参数。
-    for _raw, _conv, _label in ((parsed.get("seed"), seed, "Seed"),
-                                (parsed.get("steps"), steps, "步数"),
-                                (parsed.get("cfg"), cfg, "CFG"),
-                                (parsed.get("denoise"), denoise, "重绘幅度")):
-        if _raw is not None and _raw != "" and _conv is None:
-            skip(_label, "数值无法识别：%s" % _raw)
-
     def _conv_names(sp, sh):
         """采样器 / 调度器名字归一到 ComfyUI 写法（A1111 原名会被映射）。
 
@@ -5839,7 +5897,44 @@ def _apply_parsed(tpl: dict, parsed: dict) -> dict:
             sh2 = sch2            # "DPM++ 2M Karras" 这类名字自带的调度器
         return sp2, sh2
 
-    sampler, scheduler = _conv_names(parsed.get("sampler"), parsed.get("scheduler"))
+    stages = parsed.get("models") or [parsed]
+    samplers, template_order_unique = _template_samplers(tpl, nodes)
+    if any(isinstance(stage, dict) and any(stage.get(key) not in (None, "")
+                                          for key in _SAMPLER_FIELDS) for stage in stages):
+        if parsed.get("_sampler_order_ambiguous") or not template_order_unique:
+            skip("采样参数", "图片或模板包含无法确定对应关系的采样分支，已保留模板参数")
+        else:
+            for index, stage in enumerate(stages):
+                if not isinstance(stage, dict):
+                    continue
+                if index >= len(samplers):
+                    skip(f"第 {index + 1} 段采样参数", "模板中没有对应的活动采样节点")
+                    continue
+                node = samplers[index]
+                widgets = node.get("widgets_values")
+                slots = _SAMPLER_WIDGETS.get(node.get("type"), {})
+                linked = {pin.get("name") for pin in (node.get("inputs") or [])
+                          if isinstance(pin, dict) and pin.get("link") is not None}
+                names = dict(zip(("sampler", "scheduler"),
+                                 _conv_names(stage.get("sampler"), stage.get("scheduler"))))
+                for key, label in _SAMPLER_FIELDS.items():
+                    raw = stage.get(key)
+                    value = names.get(key)
+                    if key not in names:
+                        value = _num(raw, as_int=key in ("seed", "steps", "start_at_step", "end_at_step"))
+                    if raw in (None, "") and value is None:
+                        continue
+                    field_label = f"第 {index + 1} 段{label}" if len(stages) > 1 else label
+                    slot = slots.get(key)
+                    if value is None:
+                        skip(field_label, f"数值无法识别：{raw}")
+                    elif slot is None or not isinstance(widgets, list) or slot[0] >= len(widgets):
+                        skip(field_label, "模板采样节点没有可写的对应参数位")
+                    elif slot[1] in linked:
+                        skip(field_label, "模板已通过连线提供该参数")
+                    else:
+                        widgets[slot[0]] = value
+                        ok(label)
 
     _size = parsed.get("size")
     _wh = _parse_size(_size) if _size else None
@@ -5848,90 +5943,17 @@ def _apply_parsed(tpl: dict, parsed: dict) -> dict:
 
     pending_loras = list(parsed.get("loras") or [])
     done = set()
-    # G3（2026-12-01）：多段图的参数按「模板里采样节点的出现顺序」逐段写入。
-    # 两份工作流之间没有任何节点 id 关联，位置对齐是唯一可行的口径；段数不匹配时
-    # 多出来的模板节点**保持原值** —— 宁可不动，也不要把第一段的参数糊上去冒充第二段。
-    # 单段图（绝大多数）与旧行为完全一致：只有第 0 段拿得到值，后面的 continue 掉。
-    _stages = parsed.get("models") or []
-    _seg = 0
-
-    def _seg_vals(i):
-        """第 i 段（0 基）该写的 (seed, steps, cfg, sampler, scheduler, denoise)。"""
-        if _stages and i < len(_stages):
-            p = _stages[i] if isinstance(_stages[i], dict) else {}
-            _sp, _sh = _conv_names(p.get("sampler"), p.get("scheduler"))
-            return (_num(p.get("seed"), as_int=True), _num(p.get("steps"), as_int=True),
-                    _num(p.get("cfg")), _sp, _sh, _num(p.get("denoise")))
-        if i == 0:
-            return (seed, steps, cfg, sampler, scheduler, denoise)
-        return (None, None, None, None, None, None)
-
     for n in nodes:
-        if not isinstance(n, dict):
+        if not isinstance(n, dict) or not _node_executes(n):
             continue
         ty = n.get("type") or ""
         tyl = ty.lower()
         wv = n.get("widgets_values")
         if not isinstance(wv, list):
             continue
-        if ty == "KSampler":        # [seed, ctrl, steps, cfg, sampler, scheduler, denoise]
-            _sd, _st, _cf, _sp, _sh, _dn = _seg_vals(_seg)
-            _seg += 1
-            if all(v is None for v in (_sd, _st, _cf, _sp, _sh, _dn)):
-                continue            # 这一段没有数据（模板的采样节点比图片段数多）
-            done.add("sampler")
-            if _sd is not None and len(wv) > 0:
-                wv[0] = _sd
-                ok("Seed")
-            if _st is not None and len(wv) > 2:
-                wv[2] = _st
-                ok("步数")
-            if _cf is not None and len(wv) > 3:
-                wv[3] = _cf
-                ok("CFG")
-            if _sp and len(wv) > 4:
-                wv[4] = _sp
-                ok("采样器")
-            if _sh and len(wv) > 5:
-                wv[5] = _sh
-                ok("调度器")
-            # G2：第 7 个槽位（wv[6]）就是 denoise。旧版注释里自己写着「wv[6] 是 denoise」
-            # 却从不写 —— i2i 图回传后 denoise 仍是模板作者的默认值，重跑效果与原图不符，
-            # 而回执里完全看不出来（applied 里根本没有这一项）。
-            if _dn is not None and len(wv) > 6:
-                wv[6] = _dn
-                ok("重绘幅度")
-        elif ty == "KSamplerAdvanced":
-            # [add_noise, noise_seed, ctrl, steps, cfg, sampler, scheduler, ...]
-            # 这个节点没有 denoise 槽位（用 start_at_step/end_at_step 表达同样的意思），
-            # 所以判空时不算 _dn，也不会写它。
-            _sd, _st, _cf, _sp, _sh, _dn = _seg_vals(_seg)
-            _seg += 1
-            if all(v is None for v in (_sd, _st, _cf, _sp, _sh)):
-                continue
-            done.add("sampler")
-            if _sd is not None and len(wv) > 1:
-                wv[1] = _sd
-                ok("Seed")
-            if _st is not None and len(wv) > 3:
-                wv[3] = _st
-                ok("步数")
-            if _cf is not None and len(wv) > 4:
-                wv[4] = _cf
-                ok("CFG")
-            if _sp and len(wv) > 5:
-                wv[5] = _sp
-                ok("采样器")
-            if _sh and len(wv) > 6:
-                wv[6] = _sh
-                ok("调度器")
-        elif "lora" in tyl and "trigger" not in tyl and pending_loras:
+        if "lora" in tyl and "trigger" not in tyl and pending_loras:
             first = pending_loras.pop(0)
-            # 7-3：强度允许负数（概念抹除/反向 LoRA，如 <lora:xxx:-1> 会生成 "xxx (-1)"）；
-            #      旧正则 [\d.]+ 不吃负号 ⇒ 整串「名字 (-1)」被当文件名写进 widgets_values[0]，
-            #      ComfyUI 节点拿到不存在的文件名直接报错。负号是唯一缺口，加一个字符即闭合。
-            m = re.match(r"(.+?)\s*\((-?[\d.]+)\)\s*$", first)
-            nm, st = (m.group(1), float(m.group(2))) if m else (first, None)
+            nm, st = _split_lora_weight(first)
             if len(wv) > 0:
                 wv[0] = nm
                 if st is not None and len(wv) > 1:
@@ -5957,17 +5979,6 @@ def _apply_parsed(tpl: dict, parsed: dict) -> dict:
                 skip("出图尺寸", "模板里该节点的参数位不够")
 
     # —— 循环后统一结算「本图有、但没写进去」的参数 ——
-    if "sampler" not in done:
-        for _k, _label in (("seed", "Seed"), ("steps", "步数"), ("cfg", "CFG"),
-                           ("sampler", "采样器"), ("scheduler", "调度器"),
-                           ("denoise", "重绘幅度")):
-            if parsed.get(_k) in (None, "") or recorded(_label):
-                continue
-            skip(_label, "模板里没有可写入的采样节点")
-    # 多段图但模板采样节点不够：说清楚少的是哪几段，别让用户以为已经全写进去了。
-    if _stages and _seg < len(_stages):
-        skip("多段参数", "模板只有 %d 个采样节点，本图有 %d 段；后 %d 段未写入"
-             % (_seg, len(_stages), len(_stages) - _seg))
     if parsed.get("model") and "ckpt" not in done and not recorded("模型"):
         skip("模型", "模板里没有可写入的模型加载节点")
     if pending_loras:
@@ -6281,7 +6292,7 @@ def export_workflow(path: Path, template_id: str = None) -> dict:
         return {"ok": False, "error": f"模板读取失败: {ex}"}
     if not isinstance(tpl, dict) or not tpl.get("nodes"):
         return {"ok": False, "error": "模板不是合法的 UI 工作流"}
-    nodes = [n for n in (tpl.get("nodes") or []) if isinstance(n, dict)]
+    nodes = [n for n in (tpl.get("nodes") or []) if isinstance(n, dict) and _node_executes(n)]
     has_sampler = any(n.get("type") in ("KSampler", "KSamplerAdvanced") for n in nodes)
     if not has_sampler:
         return {"ok": False,
@@ -7409,7 +7420,7 @@ def thumb_for(p: Path, size: int = 320):
 
 IDX_FILE = DATA_DIR / "prompt_index.json"
 IDX_IMG_EXTS = (".png", ".jpg", ".jpeg", ".webp")   # 参与提示词索引的格式
-PARSER_VER = 28         # 解析逻辑变更时 +1，使旧缓存整体失效重建
+PARSER_VER = 29         # 采样依赖顺序、静音节点和高级采样区间变更后重建旧索引。
                         # 28（2026-12-01）：G2 / G3 两处口径变更 ——
                         #   ① **新增字段** denoise / guidance / clip_skip。denoise 此前只用来
                         #      判「这是不是采样节点」（两处 any(k in i2 …)），从不落到结果里；
