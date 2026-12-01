@@ -5808,6 +5808,82 @@ _SAMPLER_WIDGETS = {
                          "start_at_step": (7, "start_at_step"), "end_at_step": (8, "end_at_step")},
 }
 
+# —— 连线回写：采样参数被上游节点「用连线喂着」时，往哪写 ——
+# ComfyUI 里连线优先于 widget：采样节点上这个 widget 哪怕有值也不生效，真正
+# 决定出图的是上游那个值节点。所以不能跳过，要沿着 link 找回值节点去改它。
+# 表里只收「节点本身就是某个标量值的持有者」的类型；表达式 / 开关 / 变量 / 字符串
+# 转换这些算出来的值没有可写的落点，另给原因（_LINK_SOURCE_REASONS）。
+_LINK_SOURCE_WIDGETS = {
+    "seed (rgthree)": (0, "int"),
+    "easy seed": (0, "int"),
+    "primitiveint": (0, "int"),
+    "primitivefloat": (0, "float"),
+    "primitiveboolean": (0, "any"),
+    "primitivenode": (0, "any"),
+    "cr seed": (0, "int"),
+    "seednode": (0, "int"),
+    "int": (0, "int"),
+    "float": (0, "float"),
+}
+
+_LINK_SOURCE_REASONS = {
+    "getnode": "参数由 rgthree 变量节点提供，值在对应的 Set 节点上",
+    "setnode": "参数由 rgthree 变量节点提供，值在该 Set 节点自己身上",
+    "comfymathexpression": "参数由表达式节点计算得出，没有可回写的落点",
+    "comfyswitchnode": "参数由开关节点按条件选择，没有可回写的落点",
+    "easyanythingindexswitch": "参数由开关节点按条件选择，没有可回写的落点",
+    "crstringtocombo": "参数由字符串转换节点生成，没有可回写的落点",
+}
+
+
+def _link_map(tpl: dict) -> dict:
+    """link_id → (origin_id, origin_slot)。UI 格式的 links 是数组，个别导出是对象。"""
+    idx = {}
+    for link in tpl.get("links") or []:
+        if isinstance(link, list) and len(link) >= 4:
+            idx[link[0]] = (link[1], link[2])
+        elif isinstance(link, dict) and link.get("id") is not None:
+            idx[link["id"]] = (link.get("origin_id"), link.get("origin_slot"))
+    return idx
+
+
+def _resolve_link_source(nodes_by_id: dict, links: dict, node: dict, input_name: str):
+    """采样节点某输入口由连线提供时，追到真正持有该值的节点。
+
+    返回 (源节点, widget 槽位, 值语义)；追不到时返回 (None, None, 中文原因)。
+    Reroute 只是视觉中转、不存值，穿透它继续追。
+    """
+    cur, cur_name, hops = node, input_name, 0
+    while hops < 8:
+        pin = next((p for p in (cur.get("inputs") or [])
+                    if isinstance(p, dict) and p.get("name") == cur_name), None)
+        if pin is None or pin.get("link") is None:
+            return None, None, "连线没有接到任何节点"
+        ent = links.get(pin["link"])
+        if not ent:
+            return None, None, "连线索引缺失，无法定位源节点"
+        src = nodes_by_id.get(str(ent[0]))
+        if src is None:
+            return None, None, "连线源节点不在模板里"
+        ty = str(src.get("type") or "").casefold()
+        if ty == "reroute":
+            nxt = next((p.get("name") for p in (src.get("inputs") or [])
+                        if isinstance(p, dict) and p.get("link") is not None), None)
+            if nxt is None:
+                return None, None, "连线经过空的中转节点"
+            cur, cur_name, hops = src, nxt, hops + 1
+            continue
+        spec = _LINK_SOURCE_WIDGETS.get(ty)
+        if spec is None:
+            return None, None, _LINK_SOURCE_REASONS.get(
+                ty, "参数来自 %s 节点的连线，没有可回写的落点" % (src.get("type") or "未知"))
+        slot, kind = spec
+        wv = src.get("widgets_values")
+        if not isinstance(wv, list) or slot >= len(wv):
+            return None, None, "连线源节点 %s 没有可写的参数位" % (src.get("type") or "未知")
+        return src, slot, kind
+    return None, None, "连线层级过深，无法定位源节点"
+
 
 def _template_samplers(tpl, nodes):
     samplers = {
@@ -5914,6 +5990,13 @@ def _apply_parsed(tpl: dict, parsed: dict) -> dict:
 
     stages = parsed.get("models") or [parsed]
     samplers, template_order_unique = _template_samplers(tpl, nodes)
+    nodes_by_id = {str(n.get("id")): n for n in nodes
+                   if isinstance(n, dict) and n.get("id") is not None}
+    link_map = _link_map(tpl)
+    # 连线回写的落点是上游值节点，可能被多段共用：先收集、再统一判断冲突，
+    # 冲突时各段都不写 —— 只写前一段会得到「第 1 段是本图参数、第 2 段还是模板值」
+    # 的半对半错结果，比整组不写更难被发现。
+    link_plan = []        # [(源节点, 槽位, 值, 字段名, 带段号的字段名)]
     if any(isinstance(stage, dict) and any(stage.get(key) not in (None, "")
                                           for key in _SAMPLER_FIELDS) for stage in stages):
         if parsed.get("_sampler_order_ambiguous") or not template_order_unique:
@@ -5946,10 +6029,40 @@ def _apply_parsed(tpl: dict, parsed: dict) -> dict:
                     elif slot is None or not isinstance(widgets, list) or slot[0] >= len(widgets):
                         skip(field_label, "模板采样节点没有可写的对应参数位")
                     elif slot[1] in linked:
-                        skip(field_label, "模板已通过连线提供该参数")
+                        # ComfyUI 里连线压过 widget：写在这颗采样节点上不会生效，
+                        # 得沿 link 找到真正的值节点去改（_resolve_link_source）。
+                        src, src_slot, info = _resolve_link_source(
+                            nodes_by_id, link_map, node, slot[1])
+                        if src is not None and key in ("sampler", "scheduler"):
+                            skip(field_label, "模板里该参数由 %s 节点的连线提供，无法回写"
+                                 % (src.get("type") or "上游"))
+                        elif src is None:
+                            skip(field_label, info)
+                        elif info == "int" and isinstance(value, float) and value != int(value):
+                            skip(field_label, "连线源节点 %s 是整数类型，无法写入 %s"
+                                 % (src.get("type") or "上游", value))
+                        else:
+                            link_plan.append((src, src_slot, value, label, field_label))
                     else:
                         widgets[slot[0]] = value
                         ok(label)
+
+    # 连线回写统一落地：同一个值节点被多段以不同数值占用时，整组都不写。
+    conflicted = set()
+    for i, (src, slot_, val, _label, _field) in enumerate(link_plan):
+        key = (id(src), slot_)
+        if key in conflicted:
+            continue
+        for j, (src2, slot2, val2, _l2, _f2) in enumerate(link_plan):
+            if j != i and src2 is src and slot2 == slot_ and val2 != val:
+                conflicted.add(key)
+                break
+    for src, slot_, val, label, field_label in link_plan:
+        if (id(src), slot_) in conflicted:
+            skip(field_label, "该模板多段采样共用同一个值节点，各段数值不同，无法同时写入")
+        else:
+            src["widgets_values"][slot_] = val
+            ok(label)
 
     _size = parsed.get("size")
     _wh = _parse_size(_size) if _size else None
