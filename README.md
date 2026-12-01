@@ -254,6 +254,28 @@ start_dev.bat
 想改代码也欢迎：后端是一个 `server.py`，前端是原生 JS/CSS，没有构建步骤，
 改完刷新页面就能看到效果。
 
+## 仓库结构
+
+这个仓库是**源码仓库**，不是下载站：想直接用的人请到
+[Releases](https://github.com/Hartmann1995/ComfyMediaViewer/releases/latest) 取安装包，
+下面这些文件是开发与打包期用的，运行程序一个都用不到。
+
+| 文件 / 目录 | 用途 |
+|---|---|
+| `server.py` | 全部后端逻辑，单文件 |
+| `frontend/` | 前端页面，原生 JS/CSS，无构建步骤 |
+| `tauri-app/` | 桌面壳（Tauri 2），负责窗口、托盘、单实例 |
+| `ComfyMediaViewer.spec` | PyInstaller 打包配置，产出随壳分发的 sidecar |
+| `app.ico` · `make_icon.py` | 应用图标，以及生成它的脚本 |
+| `build_manual.py` | 把 `doc/使用说明.md` 转成发行包里的 docx 说明书 |
+| `lora_links.py` | 只读的 LoRA Manager / Civitai 适配器 |
+| `ws_client.py` | 调试用极简 WebSocket 客户端（CDP） |
+| `nsfw.py` | 可选的本地内容检测模块 |
+| `mei_owner.txt` | onefile 打包的归属标记，启动时靠它认出并清理上次残留的临时目录 |
+| `start_dev.bat` · `start_viewer.bat` | 直接从源码启动、不打包（前者是现行开发入口，后者为早期入口） |
+
+> 提交信息里会出现 `G2`、`A 档`、`PARSER_VER` 这类代号，那是开发期的内部分工标记，与使用无关。
+
 本项目与 ComfyUI 官方无隶属关系，是独立的第三方工具。
 
 ## 许可
