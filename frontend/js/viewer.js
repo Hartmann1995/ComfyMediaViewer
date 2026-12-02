@@ -380,8 +380,9 @@ window.mvLbSyncCopy=mvLbSyncCopy;
    workflow / prompt 全部丢失。发出去的图对方再拖回 ComfyUI 也复现不出来。
 
    这里接管图片上的右键，给出两条分开写明的出口：
-     · 复制原图（含元数据）：服务端把磁盘上那份文件本身放上剪贴板（CF_HDROP，等于
+     · 复制文件（含元数据）：服务端把磁盘上那份文件本身放上剪贴板（CF_HDROP，等于
        资源管理器 Ctrl+C）。粘到聊天窗口是**文件**，粘到文件夹是复制，字节原样。
+       这是主行动，所以排第一，也是用户这次要的那一项。
      · 复制图片（不含元数据）：等价于原来的原生行为，保留给「只想在聊天框里贴一张图」
        的场景 —— 名字里如实标注，不能让用户以为它也带元数据。
 
@@ -394,19 +395,16 @@ window.mvLbSyncCopy=mvLbSyncCopy;
 const LB_CTX_LOCAL_RE=/^(127\.0\.0\.1|localhost|\[::1\])$/;
 function lbCtxIsLocal(){ return LB_CTX_LOCAL_RE.test(location.hostname); }
 
-function originalImageCopyMenuItem(it){
-  if(!it || it.type!=="image" || !lbCtxIsLocal() || nsfwShouldVeil(it)) return null;
-  return {icon:"copy", label:"复制原图（含元数据）", fn:()=>copyOriginalImage(it)};
-}
-
-async function copyOriginalImage(it){
+async function lbCopyFile(it){
   try{
     const j=await api("/api/copy_file",{method:"POST",
       headers:{"Content-Type":"application/json"},
       body:JSON.stringify({path:it.path})});
     if(j && j.error) throw new Error(j.error);
-    toast("已复制原图（含元数据）","ok",3600,"可粘贴到文件夹，或作为文件粘贴到聊天窗口");
-  }catch(e){ toastErr("复制原图失败", e.message||String(e)); }
+    /* 说清「粘出来的是什么」：粘贴到聊天窗口得到的是文件（接收方仍可拖回 ComfyUI 复现），
+       不是一张贴图 —— 不写清楚用户会以为没粘上。 */
+    toast("已复制文件（含元数据）","ok",3600,it.name+"　可直接粘贴到聊天窗口或文件夹");
+  }catch(e){ toastErr("复制文件失败", e.message||String(e)); }
 }
 
 async function lbCopyImage(){
@@ -415,14 +413,14 @@ async function lbCopyImage(){
   const im=stage.querySelector("img");
   if(!im || !im.complete || !im.naturalWidth) throw new Error("图片还没加载完");
   if(!navigator.clipboard || !window.ClipboardItem)
-    throw new Error("当前环境不支持写入图片剪贴板");
+    throw new Error("当前环境不支持写入图片剪贴板（请直接使用「复制文件」）");
   const c=document.createElement("canvas");
   c.width=im.naturalWidth; c.height=im.naturalHeight;
   c.getContext("2d").drawImage(im,0,0);
   const blob=await new Promise(r=>c.toBlob(r,"image/png"));
   if(!blob) throw new Error("编码失败");
   await navigator.clipboard.write([new ClipboardItem({"image/png":blob})]);
-  toast("已复制图片（不含元数据）","ok",3600,"要保留工作流，请使用「复制原图（含元数据）」");
+  toast("已复制图片（不含元数据）","ok",3600,"粘贴得到的是位图；要保留工作流请用「复制文件」");
 }
 
 /* 复制文件路径：路径是**文本**，写的是本机（浏览器/壳）的剪贴板，所以远端也能用 ——
@@ -498,8 +496,8 @@ stage.addEventListener("contextmenu", e=>{
   const items=[];
   items.push({icon:"image", label:"复制图片（不含元数据）",
               fn:()=>lbCopyImage().catch(err=>toastErr("复制图片失败", err.message||String(err)))});
-  const copyOriginal=originalImageCopyMenuItem(it);
-  if(copyOriginal) items.push(copyOriginal);
+  if(local)
+    items.push({icon:"copy", label:"复制文件（含元数据）", fn:()=>lbCopyFile(it)});
   items.push({icon:"file", label:"复制文件路径",
               fn:()=>lbCopyPath(it).catch(err=>toastErr("复制路径失败", err.message||String(err)))});
   if(local){

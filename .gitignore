@@ -70,7 +70,6 @@ dev/
 tests/*
 !tests/test_cmv_trash.py
 !tests/test_cmv_templates.py
-!tests/test_cmv_copy_file.py
 tools/
 _review/
 

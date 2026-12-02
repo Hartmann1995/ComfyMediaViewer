@@ -4,24 +4,17 @@
 
 ---
 
-> ## ✨ 未发版 · 增强 · 图库界面 B 档视觉优化与「复制原图（含元数据）」（2026-12-02）
+> ## ✨ 未发版 · 增强 · 图库界面 B 档视觉优化（2026-12-02）
 
-> **本批内容**（版本号留待正式发版 PR 统一调整，本批不改动 `APP_VERSION` / `PARSER_VER`）：
+> **本批内容**（版本号留待正式发版 PR 统一调整，本批不改动 APP_VERSION / PARSER_VER）：
 >
 > | # | 类型 | 内容 | 验证 |
 > |---|---|---|---|
-> | 1 | 界面 | B 档前端视觉优化：毛玻璃浮层令牌、5 套过 WCAG AA 强调色预设、一体式胶囊搜索条与 `/` 提示、自绘 `<select>` 箭头、卡片/目录卡/批量选中与大图检视器精修 | Playwright 17/17（双主题 × 5 色、3 视口 × 3 字号、静态零阴影零模糊） |
-> | 2 | 剪贴板 | 图库卡片右键与大图右键统一提供「复制原图（含元数据）」，沿用 `/api/copy_file` 走 Windows `CF_HDROP`；保留「复制图片（不含元数据）」入口；服务端改用 `HWND_MESSAGE` 消息窗口持有剪贴板所有权并归一化绝对路径 | `test_cmv_*` 31/31 + 双入口 `CF_HDROP` / SHA-256 / ComfyUI 元数据回读一致（真实资源管理器手工 `Ctrl+V` 粘贴待实机复核） |
+> | 1 | 界面 | B 档前端视觉优化：毛玻璃浮层令牌、5 套过 WCAG AA 强调色预设、一体式胶囊搜索条与 / 提示、自绘 <select> 箭头、卡片/目录卡/批量选中与大图检视器精修 | Playwright（双主题 × 5 色、3 视口 × 3 字号、静态零阴影零模糊）+ 	est_cmv_* 26/26 |
 
-> ### 一、B 档前端视觉优化
-> - **令牌与主题**：在 `tokens.css` 新增毛玻璃浮层令牌（`--surface-glass` / `--glass-edge` / `--hairline` / `--sel-glow` / `--select-chev`）与 5 套过 WCAG AA 对比度的强调色预设（钴蓝 / 紫罗兰 / 翡翠青 / 琥珀金 / 玫瑰粉），设置页「外观」新增强调色选择器并支持键盘方向键与 `localStorage` 持久化；亮色主题同步清理对毛玻璃浮层的实底覆盖，并保持对比页与视频条固定深色且联动强调色。
-> - **交互与布局**：全站 `<select>` 统一自绘细线箭头并同步重算分类下拉宽度（`mvFitCatSelect`）；搜索条 `#qbox` 升级为一体式胶囊并附 `/` 快捷键提示（聚焦或输入后隐藏，窄屏隐藏 `#qmode` 不留孤线）；`#batchBar` / `#catMenu` / `#rootMenu` / `#vidBar` / Toast 与弹窗遮罩启用毛玻璃与入场微动效，菜单贴边定位改用 `offsetWidth/offsetHeight` 避免缩放帧偏差；`batch.js` 哨兵补齐 `S.view.length` 守卫。
-> - **卡片与大图**：恪守 `.card` 静态 `box-shadow: var(--sh-0)` 与卡片内零 `backdrop-filter`；悬停与批量选中改为光学边与外光晕（去掉 `inset 100px` 发蒙框）；目录卡在网格视图带圆晕图标、列表视图保持 48px 紧凑行；大图详情长提示词折叠带底部渐隐遮罩、翻页按钮与胶片条选中态升级。
-
-> ### 二、复制原图（含元数据）
-> - **双入口统一**：抽取 `originalImageCopyMenuItem` / `copyOriginalImage`，图库卡片右键与大图右键均提供「复制原图（含元数据）」，同时保留大图右键的「复制图片（不含元数据）」像素复制入口。
-> - **边界与权限**：仅对本地访问（`127.0.0.1` / `localhost` / `[::1]`）、图片类型且未处于 NSFW 遮挡态时展示；服务端 `/api/copy_file` 维持仅本机可调用（远端 403）、库目录内校验（库外/缺失 404）与失败原因透传 Toast。
-> - **Windows 剪贴板加固**：`copy_files_to_clipboard` 改用 `HWND_MESSAGE` 隐藏消息窗口作为 `OpenClipboard` / `EmptyClipboard` 所有者，并归一化绝对路径后写入 `CF_HDROP`（UTF-16LE 双 NUL 结尾），降低后台 HTTP 线程写剪贴板失败的概率；新增 `tests/test_cmv_copy_file.py` 纳入 CI。
+> - **令牌与主题**：在 	okens.css 新增毛玻璃浮层令牌（--surface-glass / --glass-edge / --hairline / --sel-glow / --select-chev）与 5 套过 WCAG AA 对比度的强调色预设（钴蓝 / 紫罗兰 / 翡翠青 / 琥珀金 / 玫瑰粉），设置页「外观」新增强调色选择器并支持键盘方向键与 localStorage 持久化；亮色主题同步清理对毛玻璃浮层的实底覆盖，并保持对比页与视频条固定深色且联动强调色。
+> - **交互与布局**：全站 <select> 统一自绘细线箭头并同步重算分类下拉宽度（mvFitCatSelect）；搜索条 #qbox 升级为一体式胶囊并附 / 快捷键提示（聚焦或输入后隐藏，窄屏隐藏 #qmode 不留孤线）；#batchBar / #catMenu / #rootMenu / #vidBar / Toast 与弹窗遮罩启用毛玻璃与轻量入场动效，菜单贴边定位改用 offsetWidth/offsetHeight 避免缩放帧偏差；atch.js 哨兵补齐 S.view.length 守卫。
+> - **卡片与大图**：恪守 .card 静态 ox-shadow: var(--sh-0) 与卡片内零 ackdrop-filter；悬停与批量选中改为光学边与外光晕（去掉 inset 100px 发蒙框）；目录卡在网格视图带圆晕图标、列表视图保持 48px 紧凑行；大图详情长提示词折叠带底部渐隐遮罩、翻页按钮与胶片条选中态升级。
 
 ---
 
