@@ -1316,6 +1316,7 @@ async function hunxiaoCopy(it, mode){
 }
 function openCardMenu(x, y, it, i){
   const isMedia = it.type==="image" || it.type==="video";
+  const copyOriginal = originalImageCopyMenuItem(it);
   /* P1-12：菜单可能停留很久（5 秒轮询/自动刷新会重建 S.view），
      而 openLb(i) / setNsfwManual(null) 等入口收的是**下标**。菜单一开就把它
      冻在打开那一刻的 i 上，等点击时列表早已换人 ⇒ 「点 A 菜单、打开 B」。
@@ -1356,6 +1357,7 @@ function openCardMenu(x, y, it, i){
         : {label:"标为 NSFW", icon:"eyeOff", fn:()=>setNsfwManual(it,"nsfw")}];
     })() : []),
     null,
+    ...(copyOriginal ? [copyOriginal] : []),
     {label:"复制文件名", icon:"copy", fn:()=>copyText(it.name)},
     {label:"复制完整路径", icon:"copy", fn:()=>copyText(it.path)},
     {label:"复制提示词", icon:"copy", fn:async()=>{

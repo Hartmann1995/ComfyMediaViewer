@@ -14587,7 +14587,7 @@ c.focus();
                     return self._json(r)
                 return self._json(r, int(r.pop("code", 500)))
             if u.path == "/api/copy_file":
-                # 大图右键「复制文件（含元数据）」：把磁盘上那一份放上剪贴板（CF_HDROP）。
+                # 图库与大图右键「复制原图（含元数据）」：把磁盘文件放上剪贴板（CF_HDROP）。
                 # **只给本机**：剪贴板属于运行服务端的这台机器，远端（手机/另一台电脑）
                 # 点它只会把文件塞进主机的剪贴板，用户在**自己的**机器上粘贴什么都没有，
                 # 属于「静默无效」—— 比直接拒绝更糟，所以这里显式 403 并让前端不显示该项。
@@ -16832,7 +16832,7 @@ def copy_files_to_clipboard(paths) -> str:
     """
     if not _IS_WIN:
         return "只有 Windows 支持把文件放进剪贴板"
-    files = [str(Path(p)) for p in paths]
+    files = [os.path.abspath(str(Path(p))) for p in paths]
     if not files:
         return "没有要复制的文件"
     for f in files:
@@ -16842,6 +16842,13 @@ def copy_files_to_clipboard(paths) -> str:
         from ctypes import wintypes as W
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        user32.CreateWindowExW.argtypes = [
+            W.DWORD, W.LPCWSTR, W.LPCWSTR, W.DWORD, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, W.HWND, W.HMENU, W.HINSTANCE, W.LPVOID,
+        ]
+        user32.CreateWindowExW.restype = W.HWND
+        user32.DestroyWindow.argtypes = [W.HWND]
+        user32.DestroyWindow.restype = W.BOOL
         user32.OpenClipboard.argtypes = [W.HWND]
         user32.OpenClipboard.restype = W.BOOL
         user32.CloseClipboard.restype = W.BOOL
@@ -16855,42 +16862,48 @@ def copy_files_to_clipboard(paths) -> str:
         kernel32.GlobalUnlock.argtypes = [W.HGLOBAL]
         kernel32.GlobalUnlock.restype = W.BOOL
         kernel32.GlobalFree.argtypes = [W.HGLOBAL]
+        kernel32.GlobalFree.restype = W.HGLOBAL
 
         blob = ("".join(f + "\0" for f in files) + "\0").encode("utf-16-le")
         data = struct.pack("<IiiII", 20, 0, 0, 0, 1) + blob
-        h = kernel32.GlobalAlloc(_GMEM_MOVEABLE, len(data))
-        if not h:
-            return "分配剪贴板内存失败（%d 字节）" % len(data)
-        ptr = kernel32.GlobalLock(h)
-        if not ptr:
-            kernel32.GlobalFree(h)
-            return "锁定剪贴板内存失败"
+        # EmptyClipboard 需要把所有权交给有效窗口。后台服务用消息窗口作所有者。
+        hwnd_message = W.HWND(-3)  # HWND_MESSAGE
+        hwnd = user32.CreateWindowExW(
+            0, "Static", None, 0, 0, 0, 0, 0, hwnd_message, None, None, None)
+        if not hwnd:
+            return "无法创建剪贴板窗口（错误码 %d）" % ctypes.get_last_error()
+        h = None
         try:
-            ctypes.memmove(ptr, data, len(data))
+            h = kernel32.GlobalAlloc(_GMEM_MOVEABLE, len(data))
+            if not h:
+                return "分配剪贴板内存失败（%d 字节）" % len(data)
+            ptr = kernel32.GlobalLock(h)
+            if not ptr:
+                return "锁定剪贴板内存失败"
+            try:
+                ctypes.memmove(ptr, data, len(data))
+            finally:
+                kernel32.GlobalUnlock(h)
+            # 剪贴板可能正被其他程序占用，最多重试约 600ms。
+            for _ in range(12):
+                if user32.OpenClipboard(hwnd):
+                    break
+                time.sleep(0.05)
+            else:
+                return "剪贴板正被其它程序占用，请稍后重试"
+            try:
+                if not user32.EmptyClipboard():
+                    return "清空剪贴板失败"
+                if not user32.SetClipboardData(_CF_HDROP, h):
+                    return "写入剪贴板失败（错误码 %d）" % ctypes.get_last_error()
+                h = None  # 内存所有权已经交给系统。
+                return ""
+            finally:
+                user32.CloseClipboard()
         finally:
-            kernel32.GlobalUnlock(h)
-        # 别的程序（输入法、剪贴板管理器）可能正开着剪贴板，OpenClipboard 会失败 ——
-        # 重试 ~600ms 再报错，比让用户「再点一次」友好。
-        opened = False
-        for _ in range(12):
-            if user32.OpenClipboard(None):
-                opened = True
-                break
-            time.sleep(0.05)
-        if not opened:
-            kernel32.GlobalFree(h)
-            return "剪贴板正被其它程序占用，请稍后重试"
-        try:
-            if not user32.EmptyClipboard():
-                return "清空剪贴板失败"
-            if not user32.SetClipboardData(_CF_HDROP, h):
-                return "写入剪贴板失败（错误码 %d）" % ctypes.get_last_error()
-            h = None                    # 所有权已交给系统：绝不能 Free
-            return ""
-        finally:
-            user32.CloseClipboard()
             if h:
                 kernel32.GlobalFree(h)
+            user32.DestroyWindow(hwnd)
     except Exception as ex:             # 非 Windows 环境下 ctypes.WinDLL 直接抛
         return "%s: %s" % (type(ex).__name__, ex)
 
