@@ -102,7 +102,7 @@ body.list-view #grid > .card{content-visibility:visible !important;contain-intri
      （压 --panel 1.16:1、压 --bg 1.25:1，看得出卡在哪又不至于变成表格框）。 */
   box-shadow:var(--sh-0);
   transition:border-color var(--dur-base) var(--ease-std),box-shadow var(--dur-base) var(--ease-std),transform var(--dur-base) var(--ease-std)}
-.card:hover{border-color:var(--border2);box-shadow:var(--sh-2);transform:translateY(-2px)}
+.card:hover{border-color:var(--border2);box-shadow:var(--sh-2),var(--glass-edge);transform:translateY(-2px)}
 .card:focus-visible{outline:2px solid var(--ac);outline-offset:-2px}
 
 /* ---------- 缩略图骨架 + 渐显（V2.9.2 · U1） ----------
@@ -303,7 +303,8 @@ body.batch .card .star{display:none}
   background:rgba(var(--ovl-rgb),.55);border:2px solid color-mix(in srgb,var(--ovl-tx) 65%,transparent);display:none;z-index:var(--z-sel);
   align-items:center;justify-content:center;font-size:var(--fs-ui);font-weight:var(--fw-bold);color:var(--ovl-tx)}
 body.batch .card .bsel{display:flex}
-.card.sel{border-color:var(--ac);box-shadow:var(--ring-edge),var(--ring),inset 0 0 0 100px var(--ac-soft)}
+.card.sel{border-color:var(--ac);
+  box-shadow:0 0 0 calc(2px*var(--fsx)) var(--ac),0 calc(6px*var(--fsx)) calc(20px*var(--fsx)) var(--sel-glow)}
 .card.sel .bsel{background:var(--ac);border-color:var(--ovl-tx);box-shadow:var(--ovl-sh-strong)}
 .card img.err{background:var(--err-fill)}
 .card.dir{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:var(--sp-2);
@@ -319,7 +320,12 @@ body.batch .card .bsel{display:flex}
 .card:active,body.list-view #grid .card:active{transform:translateY(0) scale(.985)}
 .card.dir:active,body.list-view #grid .card.dir:active{transform:scale(.985)}
 .card.dir .fic{font-size:calc(40px*var(--fsx));line-height:var(--lh-none);opacity:.9;
-  display:flex;align-items:center;justify-content:center}
+  display:flex;align-items:center;justify-content:center;
+  width:calc(56px*var(--fsx));height:calc(56px*var(--fsx));border-radius:var(--r-pill);
+  background:var(--ac-soft);color:var(--ac-tx);
+  transition:transform var(--dur-base) var(--ease-out),background-color var(--dur-base) var(--ease-std)}
+.card.dir:hover .fic{transform:translateY(calc(-2px*var(--fsx))) scale(1.04);
+  background:color-mix(in srgb,var(--ac) 24%,transparent)}
 /* 大字尺寸与预览页定稿一致（34px 网格 ≈ 原 40px 字符的视觉体量；列表视图另见 layout.css） */
 .card.dir .fic .iico{width:calc(34px*var(--fsx));height:calc(34px*var(--fsx))}
 .card.dir .dn{font-size:var(--fs-sm);color:var(--tx);max-width:90%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -337,10 +343,11 @@ body.batch .card .bsel{display:flex}
 
 /* ---------- 批量栏（浮层，规范 6：明显阴影 + 覆盖在内容之上） ---------- */
 #batchBar{position:fixed;left:50%;bottom:calc(var(--bot-h) + var(--sp-3));transform:translateX(-50%);
-  z-index:var(--z-raise);display:none;background:var(--panel);border:1px solid var(--border2);
+  z-index:var(--z-raise);display:none;background:var(--surface-glass);border:1px solid var(--border2);
   border-radius:var(--r-xl);padding:var(--sp-2) var(--sp-4);align-items:center;gap:var(--sp-2);
-  box-shadow:var(--sh-3);backdrop-filter:blur(var(--blur-lg))}
-#batchBar.on{display:flex}
+  box-shadow:var(--sh-3),var(--glass-edge);backdrop-filter:blur(var(--blur-lg))}
+#batchBar.on{display:flex;animation:barIn var(--dur-base) var(--ease-out)}
+@keyframes barIn{from{opacity:0;transform:translate(-50%,var(--sp-2))}}
 #batchBar .bn{font-size:var(--fs-ui);color:var(--tx);margin-right:var(--sp-1);
   min-width:calc(70px*var(--fsx));text-align:center;font-variant-numeric:tabular-nums}
 #batchBar button{font-size:var(--fs-sm);padding:0 var(--sp-3);height:var(--h-ctl);min-height:var(--h-ctl)}
@@ -365,9 +372,10 @@ body.batch .card .bsel{display:flex}
   max-height:calc(100vh - var(--toast-bottom,calc(var(--bot-h) + var(--sp-4))) - var(--sp-4));
   overflow-y:auto;overscroll-behavior:contain}
 #toastStack>div{display:flex;align-items:center;gap:var(--sp-2);max-width:100%;
-  pointer-events:auto;background:var(--panel);border:1px solid var(--border2);border-left:3px solid var(--tx3);
+  pointer-events:auto;background:var(--surface-glass);border:1px solid var(--border2);border-left:3px solid var(--tx3);
   border-radius:var(--r-md);padding:var(--sp-2) var(--sp-3);font-size:var(--fs-ui);color:var(--tx);
-  animation:tIn var(--dur-base) var(--ease-out);box-shadow:var(--sh-2)}
+  animation:tIn var(--dur-base) var(--ease-out);backdrop-filter:blur(var(--blur-md));
+  box-shadow:var(--sh-2),var(--glass-edge)}
 /* 2026-11-08：竖向对齐改用**居中**（原先 flex-start）。
    实测（dev/_probe_toast_align_20261108.py，720p~2K × 字号 100/130/150%）：
    文案 20 / 详情 28 / 主按钮 26 —— 三件套三种高度，顶部对齐后中线散开 6.5~9.7px、
@@ -412,7 +420,7 @@ body.batch .card .bsel{display:flex}
   display:inline-flex;align-items:center;justify-content:center;
   padding:0 var(--sp-3);cursor:pointer}
 #toastStack .tact:hover{background:var(--ac2)}
-@keyframes tIn{from{opacity:0;transform:translateY(7px)}to{opacity:1;transform:translateY(0)}}
+@keyframes tIn{from{opacity:0;transform:translateY(calc(7px*var(--fsx)))}to{opacity:1;transform:translateY(0)}}
 
 /* ---------- V4 图标批次 3 · 筛选 chip 的清除键（原 ✕ 字符） ---------- */
 #filterChips .fchip .x{display:flex;align-items:center;justify-content:center}

@@ -290,7 +290,8 @@ document.addEventListener("keydown",e=>{
 const sent=document.createElement("div"); sent.id="sent";
 sent.style.cssText="height:1px";
 grid.insertAdjacentElement("afterend", sent);
-new IntersectionObserver(es=>{ if(es[0].isIntersecting) renderMore(); },
+// 初次加载和空视图由 applyFilter 渲染，哨兵只负责追加已有结果。
+new IntersectionObserver(es=>{ if(es[0].isIntersecting && S.view.length) renderMore(); },
   {rootMargin:"1600px"}).observe(sent);
 
 /* 网格视频懒加载：进入视口附近才挂 src（数据存在 data-src 上），

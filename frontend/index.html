@@ -78,6 +78,7 @@
       <input id="q" type="search" placeholder="搜索提示词/模型/LoRA…（支持 tag: fav: type: 等语法）"
         data-tip="搜索语法：tag:风景  model:SDXL  sampler:DPM++  size:1024x1024  fav:true  type:image  after:2026-09-01  before:2026-09-09  name:关键字  wf:full"
         title="搜索语法：tag:风景  model:SDXL  sampler:DPM++  size:1024x1024  fav:true  type:image  after:2026-09-01  before:2026-09-09  name:关键字  wf:full">
+      <kbd class="qkbd" aria-hidden="true">/</kbd>
     </span>
   </div>
   <div class="tspace"></div>
@@ -386,11 +387,21 @@
       <div id="pageLook" class="set-page on" data-page="look" role="tabpanel" aria-labelledby="tabLook">
         <section class="set-grp">
           <div class="set-gl">主题</div>
-          <select id="themeSel" data-tip="配色主题（侧栏固定深色；大图页始终深色）" title="配色主题">
+          <select id="themeSel" data-tip="配色主题（并排对比页与视频条保持深色以保证看图取色准确）" title="配色主题">
             <option value="light">亮色</option>
             <option value="dark">深色</option>
             <option value="auto">跟随系统</option>
           </select>
+        </section>
+        <section class="set-grp">
+          <div class="set-gl" id="accentLabel">强调色</div>
+          <div class="accent-row" id="accentRow" role="radiogroup" aria-labelledby="accentLabel">
+            <button class="acc-dot on" type="button" role="radio" aria-checked="true" aria-label="钴蓝" data-tip="钴蓝" data-accent="blue" style="--dot:#3B6BE0"></button>
+            <button class="acc-dot" type="button" role="radio" aria-checked="false" aria-label="紫罗兰" data-tip="紫罗兰" data-accent="violet" style="--dot:#7C5CE6" tabindex="-1"></button>
+            <button class="acc-dot" type="button" role="radio" aria-checked="false" aria-label="翡翠青" data-tip="翡翠青" data-accent="emerald" style="--dot:#1B855B" tabindex="-1"></button>
+            <button class="acc-dot" type="button" role="radio" aria-checked="false" aria-label="琥珀金" data-tip="琥珀金" data-accent="amber" style="--dot:#A86208" tabindex="-1"></button>
+            <button class="acc-dot" type="button" role="radio" aria-checked="false" aria-label="玫瑰粉" data-tip="玫瑰粉" data-accent="rose" style="--dot:#C93B6B" tabindex="-1"></button>
+          </div>
         </section>
         <section class="set-grp">
           <div class="set-gl">排列方式<span class="set-gd">原比例按图片真实宽高铺满，不留白边</span></div>

@@ -187,6 +187,15 @@ button.set-tgl[aria-checked="true"] .set-tgl-sw::after{left:calc(16px*var(--fsx)
 #setPanel input[type=range]{width:100%;margin:0}
 #setPanel select{width:100%;min-width:0;max-width:none}
 
+.accent-row{display:flex;align-items:center;gap:var(--sp-3);padding:var(--sp-1) 0}
+.acc-dot{width:calc(26px*var(--fsx));height:calc(26px*var(--fsx));min-height:0;padding:0;
+  border-radius:var(--r-pill);background:var(--dot);border:calc(2px*var(--fsx)) solid transparent;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.25);
+  transition:transform var(--dur-fast) var(--ease-out),box-shadow var(--dur-fast) var(--ease-std)}
+.acc-dot:hover{transform:scale(1.1);background:var(--dot)}
+.acc-dot.on{box-shadow:0 0 0 calc(2px*var(--fsx)) var(--panel),0 0 0 var(--sp-1) var(--ac)}
+.acc-dot:focus-visible{outline:1px solid var(--ring-solid);outline-offset:calc(6px*var(--fsx))}
+
 /* ============================================================
    2. 顶栏回收站角标（V2）
    回收站升为顶栏独立入口后，光有图标看不出「里面有没有东西」——每次都得点开才知道，

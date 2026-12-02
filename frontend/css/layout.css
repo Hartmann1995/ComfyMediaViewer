@@ -67,25 +67,33 @@ body.flow #perPage,body.flow .pgjump{display:none}
 #top .tspace{flex:1 1 auto;min-width:var(--sp-2)}
 #top .sep{width:1px;height:calc(20px*var(--fsx));background:var(--border);margin:0 var(--sp-1);flex:none}
 
-/* ---------- 搜索框（规范 4.2：32px 高、16px 圆角、深色底、左侧放大镜） ---------- */
-#qbox{display:flex;gap:var(--sp-1);align-items:center;flex:1 1 auto;max-width:calc(560px*var(--fsx));
-  margin:0 auto}
-.qwrap{position:relative;display:flex;flex:1;min-width:0}
-.qico{position:absolute;left:calc(13px*var(--fsx));top:50%;transform:translateY(-50%);
+/* ---------- 一体式搜索框 ---------- */
+#qbox{display:flex;gap:0;align-items:center;flex:1 1 auto;min-width:0;max-width:calc(560px*var(--fsx));
+  margin:0 auto;height:var(--h-ctl);background:var(--input-bg);border:1px solid var(--border);
+  border-radius:calc(var(--h-ctl)/2);overflow:hidden;
+  transition:border-color var(--dur-fast) var(--ease-std),box-shadow var(--dur-fast) var(--ease-std)}
+#qbox:hover{border-color:var(--border2)}
+#qbox:focus-within{border-color:var(--ac2);box-shadow:var(--ring)}
+.qwrap{position:relative;display:flex;flex:1;min-width:0;align-self:stretch}
+.qico{position:absolute;left:calc(10px*var(--fsx));top:50%;transform:translateY(-50%);
   display:flex;color:var(--tx3);pointer-events:none}
 /* 批次 B（2026-10-06）：原先这里用两个伪元素手绘「圆 + 矩形手柄」当放大镜 ——
    纯 CSS 画法跨浏览器渲染有差异，且是全站唯一不走 ICO 的图标。改由 setupIcons 填空槽。 */
 .qico .iico{width:calc(13px*var(--fsx));height:calc(13px*var(--fsx))}
-#qmode{font-size:var(--fs-sm);padding:0 var(--sp-1);width:calc(84px*var(--fsx));flex:none;
-  background:var(--panel2);border:1px solid var(--border);border-radius:var(--r-sm);color:var(--tx3);
-  appearance:auto}   /* 深色实底：transparent 会让 Windows 原生渲染成白色 */
-#qmode:hover{color:var(--tx);border-color:var(--border2)}
-#qmode:focus{box-shadow:none;border-color:transparent;color:var(--tx)}
-#q{width:100%;height:var(--h-ctl);min-height:var(--h-ctl);font-size:var(--fs-ui);
-  background:var(--input-bg);border-color:var(--border);
-  border-radius:calc(var(--h-ctl) / 2);   /* 规范 4.2：胶囊 = 标准控件高度的一半（= 32px 高时的 16px 圆角），字号变化自动跟随 */
-  padding-left:calc(36px*var(--fsx));padding-right:var(--sp-3)}
-#q:focus{border-color:var(--ac2);box-shadow:var(--ring)}
+#qmode{font-size:var(--fs-sm);width:calc(76px*var(--fsx));height:100%;min-height:0;flex:none;
+  padding:0 calc(22px*var(--fsx)) 0 var(--sp-3);background-color:transparent;
+  background-position:right calc(7px*var(--fsx)) center;
+  border:0;border-right:1px solid var(--hairline);border-radius:0;color:var(--tx2)}
+#qmode:hover,#qmode:focus{color:var(--tx);border-right-color:var(--hairline);box-shadow:none}
+#qmode option{background:var(--panel);color:var(--tx)}
+#q{width:100%;min-width:0;height:100%;min-height:0;font-size:var(--fs-ui);
+  background:transparent;border:0;border-radius:0;box-shadow:none;
+  padding:0 calc(28px*var(--fsx)) 0 calc(30px*var(--fsx))}
+.qkbd{position:absolute;right:var(--sp-2);top:50%;transform:translateY(-50%);
+  padding:0 calc(4px*var(--fsx));border:1px solid var(--hairline);border-radius:var(--r-sm);
+  background:var(--panel2);color:var(--tx3);font-family:var(--mono);font-size:var(--fs-meta);
+  pointer-events:none;opacity:.7;transition:opacity var(--dur-fast) var(--ease-std)}
+#qbox:focus-within .qkbd,#q:not(:placeholder-shown) + .qkbd{opacity:0}
 /* B2（2026-10-30）：原 `#fit{font-size:var(--fs-sm);height:var(--h-ctl-sm);min-height:var(--h-ctl-sm)}`
    已删除 —— #fit 不再是「缩略图：适应」按钮，而是设置面板里的 **.seg 分段控件容器**。
    留着这条会用 24px 死高度把 26px 的分段按钮压出容器（且 `height` 会盖掉 .seg 的
@@ -130,7 +138,7 @@ body.flow #perPage,body.flow .pgjump{display:none}
    #batchBar 用 overflow-x:auto 是因为它是悬浮条、有明确边界；工具条没有）。
    换行后高度自适应（本规则未写死 height），行数增加时 #content 随之收缩，不留空白。 */
 #gridBar{display:flex;align-items:center;flex-wrap:wrap;gap:var(--gap-ctl);row-gap:var(--sp-1);flex:none;
-  padding:calc(1px*var(--fsx)) var(--pad-page);background:var(--bg);border-bottom:1px solid var(--border)}
+  padding:var(--sp-1) var(--pad-page);background:var(--bg);border-bottom:1px solid var(--hairline)}
 /* B3（2026-11-07 · UI 审查 4）：工具条在「窄窗口 + 大字号」下会把最后一个按钮孤儿化。
    现象：1280×720 窗口 + 字号 150% 时 `#btnBatch` 被挤到第二行单独成行，
    变成一个 42×42、没有任何文案的勾选方块（实测红框取证见 _artifacts/shots/ui_diff47/）。
@@ -223,7 +231,8 @@ body.flow #perPage,body.flow .pgjump{display:none}
 #pgJump:focus{outline:none;border-color:var(--ac)}
 /* 底栏压薄后，「每页数量」下拉同步收窄（24px），避免撑高底栏 */
 #bot select{height:calc(24px*var(--fsx));min-height:calc(24px*var(--fsx));
-  padding:0 var(--sp-1);font-size:var(--fs-meta)}
+  padding:0 calc(20px*var(--fsx)) 0 var(--sp-1);font-size:var(--fs-meta);
+  background-position:right calc(5px*var(--fsx)) center}
 /* B11（2026-10-27）：height / min-height / font-size / padding 四项其实全被上一行的
    `#bot select`（1,0,1 > 1,0,0，且 #perPage 本身就是 #bot 里的 <select>）覆盖，
    留着会让人以为「这里另设了一套控件高度」。只保留 #bot select 没给的两项。 */
@@ -417,7 +426,8 @@ html.rc-dim-size #listHead .lh-size,html.rc-dim-size body.list-view #grid .card 
 /* 目录行：列表里也压成一行 */
 body.list-view #grid .card.dir{flex-direction:row;justify-content:flex-start;height:calc(48px*var(--fsx));
   aspect-ratio:auto;gap:calc(10px*var(--fsx))}
-body.list-view #grid .card.dir .fic{font-size:calc(20px*var(--fsx))}
+body.list-view #grid .card.dir .fic{font-size:calc(20px*var(--fsx));
+  width:auto;height:auto;background:transparent;transform:none}
 body.list-view #grid .card.dir .fic .iico{width:calc(20px*var(--fsx));height:calc(20px*var(--fsx))}
 body.list-view #grid .card.dir .dn{flex:1 1 auto;max-width:none;text-align:left}
 body.list-view #grid .card.dir .dc{flex:0 0 auto;color:var(--tx3)}
@@ -578,8 +588,9 @@ body.list-view #grid .card.dir .dc{flex:0 0 auto;color:var(--tx3)}
      真的点不到，用户表现为「切不到某个目录」。60vh 在 720p 上约 432px 够放。 */
   max-height:min(74vh, calc(600px*var(--fsx)));
   display:flex;flex-direction:column;overflow:hidden;
-  padding:0;background:var(--panel2);border:1px solid var(--border2);
-  border-radius:var(--r-md);box-shadow:var(--sh-2)}
+  padding:0;background:var(--surface-glass);border:1px solid var(--border2);
+  border-radius:var(--r-md);backdrop-filter:blur(var(--blur-md));box-shadow:var(--sh-2),var(--glass-edge);
+  animation:popIn var(--dur-fast) var(--ease-out)}
 /* 只有目录列表滚动，底部入口不参与滚动 */
 #rootMenu .rm-list{display:flex;flex-direction:column;min-height:0;
   overflow-y:auto;padding:var(--sp-1);scrollbar-width:thin}
@@ -587,7 +598,7 @@ body.list-view #grid .card.dir .dc{flex:0 0 auto;color:var(--tx3)}
 /* 「选择文件夹…」固定在菜单底部（不是 sticky 浮动）：
    它是用户「重新挑一个目录」的唯一入口，必须永远够得着；
    同时因为它不浮在内容上，也不会盖住任何一条目录项。 */
-#rootMenu .rm-foot{flex:none;padding:var(--sp-1);background:var(--panel2)}
+#rootMenu .rm-foot{flex:none;padding:var(--sp-1)}
 #rootMenu .rm-foot.sep{border-top:1px solid var(--border)}
 #rootMenu .rmi{display:flex;align-items:baseline;flex-wrap:wrap;gap:0 var(--sp-1);
   padding:var(--sp-1) var(--sp-2);border-radius:var(--r-md);

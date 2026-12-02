@@ -4,8 +4,11 @@
 /* ---------- 弹窗骨架（规范 6：浮层有明显阴影，覆盖在内容之上） ---------- */
 .bigMask{position:fixed;inset:0;z-index:var(--z-mask);background:var(--mask-strong);display:flex;
   align-items:center;justify-content:center}
+.bigMask,#catInputMask{backdrop-filter:blur(calc(3px*var(--fsx)));animation:tipIn var(--dur-fast) var(--ease-out)}
+.bigBox,#catInputBox{box-shadow:var(--sh-3),var(--glass-edge);animation:dlgIn var(--dur-base) var(--ease-out)}
+@keyframes dlgIn{from{opacity:0;transform:scale(.97) translateY(calc(6px*var(--fsx)))}to{opacity:1;transform:none}}
 .bigBox{background:var(--panel);border:1px solid var(--border2);border-radius:var(--r-xl);
-  box-shadow:var(--sh-3);width:min(calc(900px*var(--fsx)),94vw);max-height:88vh;
+  width:min(calc(900px*var(--fsx)),94vw);max-height:88vh;
   display:flex;flex-direction:column;overflow:hidden}
 .bigBox .bhd{display:flex;align-items:center;gap:var(--sp-2);padding:var(--sp-3) var(--sp-4);
   border-bottom:1px solid var(--border)}
@@ -58,7 +61,7 @@
    左右各被切掉一截（按钮跟着出界，够不到「确定」）。
    与 .bigBox 同款写法：把 vw 上限并进 width，不额外加 max-width（少一条要同步的声明）。 */
 #catInputBox{background:var(--panel);border:1px solid var(--border2);border-radius:var(--r-xl);
-  box-shadow:var(--sh-3);padding:var(--sp-4);width:min(calc(320px*var(--fsx)),92vw)}
+  padding:var(--sp-4);width:min(calc(320px*var(--fsx)),92vw)}
 #catInputBox .cit{font-size:var(--fs-h2);margin-bottom:var(--sp-2);font-weight:var(--fw-semi)}
 #catInputBox input{width:100%;box-sizing:border-box;font-size:var(--fs-ui);
   padding:0 var(--sp-2);background:var(--input-bg);border:1px solid var(--border);
@@ -84,18 +87,19 @@
 #catInputBox .cbtns .ok.danger-solid:hover{background:var(--err-2)}
 
 /* ---------- 右键菜单 / 收藏分类菜单 ---------- */
-#catMenu{position:fixed;z-index:var(--z-menu);background:var(--panel2);border:1px solid var(--border2);
-  border-radius:var(--r-md);box-shadow:var(--sh-2);padding:var(--sp-1);
+#catMenu{position:fixed;z-index:var(--z-menu);background:var(--surface-glass);border:1px solid var(--border2);
+  border-radius:var(--r-md);box-shadow:var(--sh-2),var(--glass-edge);padding:var(--sp-1);
+  animation:popIn var(--dur-fast) var(--ease-out);
   min-width:calc(190px*var(--fsx));max-height:60vh;overflow:auto;backdrop-filter:blur(var(--blur-md));
   /* V47 翻案后按新判据补（2026-09-29）：命中「面积大（60vh）+ 背景模糊 + 滚动容器」三条 ——
      滚动会持续重绘 backdrop-filter 的取样区，正是 L4 那类 stale surface 的同类高发组合。
-     ⚠️ 只在这里加：其余 4 处 backdrop-filter（#vidBar / .card .wicon b / #batchBar 等）
-     都是小面积静态元素，按判据不命中 —— 别全站撒（那是旧 V47 被证伪的写法）。
+     其它模糊浮层面积较小，保留浏览器默认的合成行为。
      零隐形成本：#catMenu 是 createElement/remove 的短命元素（见 gallery.js/batch.js），
      不存在时不会常驻占着一个合成层。 */
   will-change:backdrop-filter;
   --mi-gut:calc(16px*var(--fsx));   /* 菜单行图标列宽 */
   --mi-gap:var(--sp-2)}             /* 图标列与文字列的间距 */
+@keyframes popIn{from{opacity:0;transform:scale(.97) translateY(calc(3px*var(--fsx)))}to{opacity:1;transform:none}}
 /* .mi 恒在（没图标就留空槽）—— 否则有图标的行与纯文字行的文字起点不同，菜单左边缘参差不齐 */
 #catMenu .cmi>.mi{width:var(--mi-gut);flex:none;display:flex;align-items:center;
   justify-content:center;margin-right:var(--mi-gap)}
@@ -120,9 +124,10 @@
 /* ---------- 弹窗内组件(统计/回收站/查重) ---------- */
 .statGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(calc(160px*var(--fsx)),1fr));
   gap:var(--sp-2);margin-bottom:var(--sp-1)}
-.statCard{background:var(--bg);border:1px solid var(--border);border-radius:var(--r-lg);
-  padding:var(--sp-2) var(--sp-3)}
-.statCard .v{font-size:calc(20px*var(--fsx));font-weight:var(--fw-semi);font-variant-numeric:tabular-nums}
+.statCard{background:linear-gradient(180deg,var(--panel2),var(--bg));border:1px solid var(--border);
+  border-radius:var(--r-lg);box-shadow:var(--glass-edge);padding:var(--sp-3)}
+.statCard .v{font-size:calc(22px*var(--fsx));letter-spacing:-.02em;
+  font-weight:var(--fw-semi);font-variant-numeric:tabular-nums}
 .statCard .l{font-size:var(--fs-meta);color:var(--tx3);margin-top:1px}
 .brow{display:flex;align-items:center;gap:var(--sp-2);margin:var(--sp-1) 0;font-size:var(--fs-sm)}
 .brow.clickable{cursor:pointer;border-radius:var(--r-sm);padding:0 var(--sp-1);
@@ -130,7 +135,8 @@
 .brow.clickable:hover{background:var(--panel2)}
 .brow .bl{flex:1;color:var(--tx2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:44%}
 .brow .bt{flex:1.15;background:var(--bg);border-radius:var(--r-pill);overflow:hidden;height:calc(12px*var(--fsx))}
-.brow .bar{height:100%;background:var(--ac);border-radius:var(--r-pill);display:block;min-width:2px}
+.brow .bar{height:100%;background:linear-gradient(90deg,var(--ac),var(--ac-tx));
+  border-radius:var(--r-pill);display:block;min-width:2px}
 .brow .bn2{width:calc(48px*var(--fsx));text-align:right;color:var(--tx3);flex:none;
   font-variant-numeric:tabular-nums;font-size:var(--fs-sm)}
 
@@ -197,15 +203,17 @@
 
 /* ---------- 视频控制条 ---------- */
 #vidBar{position:absolute;left:50%;bottom:var(--sp-4);transform:translateX(-50%);z-index:var(--z-vbar);display:none;
-  gap:var(--sp-1);background:var(--panel2);border:1px solid var(--border2);border-radius:var(--r-lg);
-  padding:var(--sp-1) var(--sp-2);align-items:center;backdrop-filter:blur(var(--blur-md));box-shadow:var(--sh-2)}
-#vidBar.on{display:flex}
+  width:max-content;max-width:calc(100% - var(--sp-3));flex-wrap:wrap;justify-content:center;
+  gap:var(--sp-1);background:var(--surface-glass);border:1px solid var(--border2);border-radius:var(--r-lg);
+  padding:var(--sp-1) var(--sp-2);align-items:center;backdrop-filter:blur(var(--blur-md));
+  box-shadow:var(--sh-2),var(--glass-edge)}
+#vidBar.on{display:flex;animation:barIn var(--dur-base) var(--ease-out)}
 #vidBar button{padding:0 var(--sp-2);font-size:var(--fs-sm);height:var(--h-ctl-sm);
   min-height:var(--h-ctl-sm);border-radius:var(--r-sm);
   display:inline-flex;align-items:center;justify-content:center}   /* V4 批次 2：图标槽 */
 #vidBar button .iico{width:calc(15px*var(--fsx));height:calc(15px*var(--fsx))}
 #vidBar button.on{background:var(--ac);color:var(--on-ac);border-color:transparent}
-#vidBar select{padding:0 var(--sp-1);font-size:var(--fs-sm);height:var(--h-ctl-sm);
+#vidBar select{padding-left:var(--sp-1);font-size:var(--fs-sm);height:var(--h-ctl-sm);
   min-height:var(--h-ctl-sm)}
 /* V46（批次 G3）：自绘进度 / 音量 / 时间。宽度用 min() 跟随视口，窄窗不撑破条；
    vtime 表格数字防每帧跳动抖布局。 */
