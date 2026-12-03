@@ -5,6 +5,9 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ComfyUI Media Viewer V2.13.8</title>
 <link rel="icon" href="data:,">
+  <!-- 皮肤：必须在样式表之前同步执行，否则暗房皮肤会先闪一帧经典版。
+       只做一件事：把 localStorage 里记住的 mv.skin 落到 <html data-skin>，不依赖任何模块。 -->
+  <script src="js/skin.js"></script>
   <link rel="stylesheet" href="css/tokens.css">
   <link rel="stylesheet" href="css/base.css">
   <link rel="stylesheet" href="css/layout.css">
@@ -20,6 +23,10 @@
   <link rel="stylesheet" href="css/peek.css">
   <link rel="stylesheet" href="css/justified.css">
   <link rel="stylesheet" href="css/responsive.css">
+  <!-- 暗房皮肤覆盖层：所有规则都挂在 html[data-skin="darkroom"] 下，
+       classic 皮肤下一条都不命中 ⇒ 经典版看到的就是上面这些文件的原始效果。
+       本文件由 dev/gen_skin_darkroom.py 生成，勿手改。 -->
+  <link rel="stylesheet" href="css/skin-darkroom.css">
 
 </head>
 <body class="standard">
@@ -114,7 +121,9 @@
 <div id="navBack"></div>
 <div id="main">
   <aside id="left">
-    <div id="sideBrand"><span class="cube" aria-hidden="true"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6V3.5a1 1 0 0 1 1-1H6M12 2.5h2.5a1 1 0 0 1 1 1V6M15.5 12v2.5a1 1 0 0 1-1 1H12M6 15.5H3.5a1 1 0 0 1-1-1V12"/><rect class="cube-core" x="6" y="6" width="6" height="6" rx="1"/></svg></span><span class="nm">MediaViewer<span class="ver">V2.13.8</span></span></div>
+    <!-- 品牌标：两套皮肤共用一份 DOM。经典版显示 CF 文字（.cube-txt），
+         暗房版显示取景框图标（.cube-ico，默认 hidden，由 skin-darkroom.css 打开）。 -->
+    <div id="sideBrand"><span class="cube"><span class="cube-txt">CF</span><svg class="cube-ico" hidden viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6V3.5a1 1 0 0 1 1-1H6M12 2.5h2.5a1 1 0 0 1 1 1V6M15.5 12v2.5a1 1 0 0 1-1 1H12M6 15.5H3.5a1 1 0 0 1-1-1V12"/><rect class="cube-core" x="6" y="6" width="6" height="6" rx="1"/></svg></span><span class="nm">MediaViewer<span class="ver">V2.13.8</span></span></div>
     <div class="lsec grp-first grp-lead" id="posSec" data-grp="nav">
       <h4><span>位置</span><span class="lh-note" id="posCnt"></span><span class="secar"></span></h4>
       <!-- A 方案（2026-10-07 · 用户要求）：位置区去重。
@@ -170,6 +179,7 @@
            ⚠️ 分区 id **#wfSec 有意保留不改名**：它是折叠记忆的键（app.js 用 sec.id 作
               mv.sidecol 的 key），改名会重置老用户该分区的折叠状态。
            子标题复用既有 .subh（「位置」区的「根目录」同款，带尾部发丝线）。 -->
+      <div class="subh">类型</div>
       <div id="wfNav"></div>
       <div class="lbox lbox-in">
         <!-- H2（2026-10-07）：本下拉**保留**（它只在「库 → 工作流」视图里出现，是可用的
@@ -182,8 +192,11 @@
           <option value="prompt">只有提示词</option>
           <option value="none">无生成参数</option>
         </select>
+        <div class="subh">模型</div>
         <select id="fModel" data-tip="按模型筛选（来自提示词索引）" title="模型"><option value="">模型（全部）</option></select>
+        <div class="subh">采样器</div>
         <select id="fSampler" data-tip="按采样器筛选（来自提示词索引）" title="采样器"><option value="">采样器（全部）</option></select>
+        <div class="subh">尺寸</div>
         <select id="fDim" data-tip="按出图尺寸筛选（来自提示词索引）" title="分辨率">
           <option value="">分辨率（全部）</option>
         </select>
@@ -245,11 +258,13 @@
     <!-- 内容区工具条：只放「看的方式」（视图 / 排序 / 批量）。
          筛选与导航都在左栏（位置 / 库 / 生成参数 / 收藏 / 标签 / 格式 / 其他），这里不再重复。 -->
     <div id="gridBar">
+      <span class="glbl">视图</span>
       <div class="seg" id="viewSeg" role="group" aria-label="视图切换">
         <button id="viewGrid" class="segbtn" data-v="grid" data-tip="网格视图" aria-pressed="true"><span class="ic"></span></button>
         <button id="viewList" class="segbtn" data-v="list" data-tip="列表视图" aria-pressed="false"><span class="ic"></span></button>
         <button id="viewTime" class="segbtn" data-v="time" data-tip="时间轴视图：按日期分组，一键回到某一天 (T)" aria-pressed="false"><span class="ic"></span></button>
       </div>
+      <span class="glbl">排序</span>
       <select id="sort" data-tip="排序方式" title="排序方式">
         <option value="mtime_desc">最新优先</option>
         <option value="mtime_asc">最早优先</option>
@@ -388,13 +403,20 @@
           </select>
         </section>
         <section class="set-grp">
+          <div class="set-gl">界面风格</div>
+          <select id="skinSel" data-tip="经典版＝原有布局与密度；暗房版＝新的工作台布局（首页与大图详情栏重排）" title="界面风格">
+            <option value="classic">经典版</option>
+            <option value="darkroom">暗房版（新）</option>
+          </select>
+        </section>
+        <section class="set-grp">
           <div class="set-gl" id="accentLabel">强调色</div>
           <div class="accent-row" id="accentRow" role="radiogroup" aria-labelledby="accentLabel">
-            <button class="acc-dot on" type="button" role="radio" aria-checked="true" aria-label="光学蓝" data-tip="光学蓝" data-accent="blue" style="--dot:#2F62D6"></button>
-            <button class="acc-dot" type="button" role="radio" aria-checked="false" aria-label="紫罗兰" data-tip="紫罗兰" data-accent="violet" style="--dot:#6E52D4" tabindex="-1"></button>
-            <button class="acc-dot" type="button" role="radio" aria-checked="false" aria-label="松石青" data-tip="松石青" data-accent="emerald" style="--dot:#1B7A62" tabindex="-1"></button>
-            <button class="acc-dot" type="button" role="radio" aria-checked="false" aria-label="暗房琥珀" data-tip="暗房琥珀" data-accent="amber" style="--dot:#9E600A" tabindex="-1"></button>
-            <button class="acc-dot" type="button" role="radio" aria-checked="false" aria-label="玫瑰红" data-tip="玫瑰红" data-accent="rose" style="--dot:#BA3A62" tabindex="-1"></button>
+            <button class="acc-dot on" type="button" role="radio" aria-checked="true" aria-label="钴蓝" data-tip="钴蓝" data-accent="blue" style="--dot:#3B6BE0"></button>
+            <button class="acc-dot" type="button" role="radio" aria-checked="false" aria-label="紫罗兰" data-tip="紫罗兰" data-accent="violet" style="--dot:#7C5CE6" tabindex="-1"></button>
+            <button class="acc-dot" type="button" role="radio" aria-checked="false" aria-label="翡翠青" data-tip="翡翠青" data-accent="emerald" style="--dot:#1B855B" tabindex="-1"></button>
+            <button class="acc-dot" type="button" role="radio" aria-checked="false" aria-label="琥珀金" data-tip="琥珀金" data-accent="amber" style="--dot:#A86208" tabindex="-1"></button>
+            <button class="acc-dot" type="button" role="radio" aria-checked="false" aria-label="玫瑰粉" data-tip="玫瑰粉" data-accent="rose" style="--dot:#C93B6B" tabindex="-1"></button>
           </div>
         </section>
         <section class="set-grp">

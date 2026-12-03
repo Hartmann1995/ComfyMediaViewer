@@ -95,9 +95,14 @@ body.list-view #grid > .card{content-visibility:visible !important;contain-intri
    ============================================================ */
 .card{position:relative;background:var(--panel);border-radius:var(--card-r);overflow:hidden;
   cursor:pointer;border:1px solid var(--card-line);display:flex;flex-direction:column;
+  /* U1（批次 A）：基础态补**透明**阴影初值 —— 与 :hover 的 --sh-2 同结构，
+     于是移出时阴影沿 transition 渐隐而非突变。全透明 ⇒ 观感与改动前完全一致。
+     UI-03（2026-10-23）：**仍然保持全透明**，不加常驻投影 —— 网格动辄上万张卡，
+     逐张常驻阴影是纯绘制开销；「卡片没有边界」这个真问题交给 1px --card-line 描边解决
+     （压 --panel 1.16:1、压 --bg 1.25:1，看得出卡在哪又不至于变成表格框）。 */
   box-shadow:var(--sh-0);
-  transition:border-color var(--dur-fast) var(--ease-std),box-shadow var(--dur-base) var(--ease-std),transform var(--dur-fast) var(--ease-std)}
-.card:hover{border-color:color-mix(in srgb,var(--ac) 52%,var(--border2));box-shadow:var(--sh-1);transform:none}
+  transition:border-color var(--dur-base) var(--ease-std),box-shadow var(--dur-base) var(--ease-std),transform var(--dur-base) var(--ease-std)}
+.card:hover{border-color:var(--border2);box-shadow:var(--sh-2),var(--glass-edge);transform:translateY(-2px)}
 .card:focus-visible{outline:2px solid var(--ac);outline-offset:-2px}
 
 /* ---------- 缩略图骨架 + 渐显（V2.9.2 · U1） ----------
@@ -197,27 +202,18 @@ body:not(.list-view) #grid .card .snip{display:none}
 .card .cap{position:static;margin-top:auto;padding:var(--sp-2) var(--sp-2) 0;
   font-size:var(--fs-sm);color:var(--tx);background:none;text-shadow:none;text-align:left;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:var(--lh-tight)}
-/* 左上角：格式 + 尺寸角标（画布净化：普通静态图常态隐藏，悬停/滚动/常显时浮现；视频与 GIF 常态可见） */
-.card .wicon{position:absolute;top:calc(6px*var(--fsx));left:calc(6px*var(--fsx));z-index:var(--z-cap);
-  display:flex;flex-direction:column;align-items:flex-start;gap:2px;pointer-events:none;
+/* 左上角：格式 + 尺寸 角标（上下两行）。背景只包住 PNG 一行，分辨率行无底色、
+   用文字阴影保证可读 —— 避免整块矩形按最长行取宽、遮挡过多画面 */
+.card .wicon{position:absolute;top:calc(5px*var(--fsx));left:calc(5px*var(--fsx));
+  display:flex;flex-direction:column;align-items:flex-start;gap:1px;
   color:var(--ovl-tx);line-height:var(--lh-tight);font-size:calc(8px*var(--fsx));letter-spacing:var(--ls-tight)}
-body:not(.list-view) #grid .card .wicon{opacity:0;transform:translateY(calc(-2px*var(--fsx)));
-  transition:opacity 150ms var(--ease-out),transform 160ms var(--ease-out)}
-body.grid-scrolling:not(.list-view) #grid .card .wicon,
-body:not(.list-view) #grid .card:hover .wicon,
-body:not(.list-view) #grid .card:focus-within .wicon,
-body.cardinfo:not(.list-view) #grid .card .wicon{opacity:1;transform:none;transition:opacity 150ms var(--ease-out),transform 160ms var(--ease-out)}
-body.cardinfo-noscroll:not(.cardinfo):not(.list-view) #grid .card .wicon{opacity:0;transform:translateY(calc(-2px*var(--fsx)))}
-body:not(.list-view) #grid .card:hover .wicon,
-body:not(.list-view) #grid .card:focus-within .wicon{opacity:1;transform:none}
-body:not(.list-view) #grid .card:has(> video) .wicon,
-body:not(.list-view) #grid .card[data-ext="gif"] .wicon{opacity:1;transform:none}
-.card .wicon b{font-family:var(--mono);font-weight:var(--fw-semi);width:fit-content;background:rgba(var(--ovl-rgb),.72);
+.card .wicon b{font-weight:var(--fw-semi);width:fit-content;background:rgba(var(--ovl-rgb),.75);
   font-size:var(--ovl-tag-fs);line-height:var(--ovl-tag-h);
   border-radius:var(--ovl-tag-r);padding:var(--ovl-tag-pad)}
-.card .wicon i{font-family:var(--mono);font-style:normal;opacity:.88;font-variant-numeric:var(--num);
+/* ↑ C2-P1-3：同样去掉 backdrop-filter（每卡第二个模糊层），底色 .45 → .75 补偿可读性 */
+.card .wicon i{font-style:normal;opacity:.85;font-variant-numeric:tabular-nums;
   font-size:calc(9px*var(--fsx));padding:0 calc(2px*var(--fsx));
-  text-shadow:var(--ovl-tx-sh-str)}
+  text-shadow:var(--ovl-tx-sh-str)}   /* 无底色行：描影代替底色（C2-P2-2：收进令牌） */
 .card .wicon i:empty{display:none}
 /* 底部：标签行 + 悬停操作 + 更多
    C2-P2-4：`.card .crdtags` / `.ct` 的完整声明已**统一收进 tags.css**（标签系统拥有语义色），
@@ -308,44 +304,48 @@ body.batch .card .star{display:none}
   align-items:center;justify-content:center;font-size:var(--fs-ui);font-weight:var(--fw-bold);color:var(--ovl-tx)}
 body.batch .card .bsel{display:flex}
 .card.sel{border-color:var(--ac);
-  box-shadow:0 0 0 calc(2px*var(--fsx)) var(--ac)}
+  box-shadow:0 0 0 calc(2px*var(--fsx)) var(--ac),0 calc(6px*var(--fsx)) calc(20px*var(--fsx)) var(--sel-glow)}
 .card.sel .bsel{background:var(--ac);border-color:var(--ovl-tx);box-shadow:var(--ovl-sh-strong)}
 .card img.err{background:var(--err-fill)}
-/* 暗房档案袋目录卡（去渐变、去蓝圆晕）：哑光面 + 左上锐利线框图标 + 左下对齐信息 */
-.card.dir{display:flex;flex-direction:column;align-items:flex-start;justify-content:flex-end;gap:calc(3px*var(--fsx));
-  padding:var(--sp-4);text-align:left;
-  aspect-ratio:1;background:var(--panel);
-  border:1px solid var(--card-line);cursor:pointer;
-  transition:border-color var(--dur-fast) var(--ease-std),background-color var(--dur-fast) var(--ease-std),transform var(--dur-fast) var(--ease-std)}
-.card.dir:hover{background:var(--panel2);border-color:color-mix(in srgb,var(--ac) 42%,var(--border2));box-shadow:var(--sh-0);transform:none}
-.card:active,body.list-view #grid .card:active{transform:scale(.99)}
-.card.dir:active,body.list-view #grid .card.dir:active{transform:scale(.99)}
-.card.dir .fic{margin-bottom:auto;line-height:var(--lh-none);opacity:.9;
+.card.dir{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:var(--sp-2);
+  aspect-ratio:1;background:linear-gradient(160deg,var(--dir-grad),var(--panel2));
+  border:1px solid var(--card-line);cursor:pointer}
+.card.dir:hover{border-color:var(--border2);transform:none}
+/* D1 · V32：卡片按住反馈。不用 box-shadow 遮罩（内含 <img>，遮罩会被图盖住），
+   改「回落 + 微缩」：悬停是上抬 1px，按住回到原位并缩到 .985 ⇒ 明确的「压下去」。
+   ⚠️ 必须写在这里而不是 base.css：`.card.dir:hover{transform:none}` / 列表视图的
+      `body.list-view #grid .card:hover` 与这里的 :active 规则**特异性相同**，靠文件顺序取胜
+      （gallery.css 排在 layout.css 之后）。时间轴组头 `#grid .card.tl-full:hover` 在
+      timeline.css（更靠后）⇒ 组头按下仍无位移，属已知不做的边缘项。 */
+.card:active,body.list-view #grid .card:active{transform:translateY(0) scale(.985)}
+.card.dir:active,body.list-view #grid .card.dir:active{transform:scale(.985)}
+.card.dir .fic{font-size:calc(40px*var(--fsx));line-height:var(--lh-none);opacity:.9;
   display:flex;align-items:center;justify-content:center;
-  width:auto;height:auto;border-radius:0;
-  background:transparent;color:var(--tx2);
-  transition:color var(--dur-fast) var(--ease-std),transform var(--dur-fast) var(--ease-out)}
-.card.dir:hover .fic{transform:translateX(calc(2px*var(--fsx)));background:transparent;color:var(--ac-tx)}
-.card.dir .fic .iico{width:calc(24px*var(--fsx));height:calc(24px*var(--fsx))}
-.card.dir .dn{font-size:var(--fs-ui);font-weight:var(--fw-semi);color:var(--tx);max-width:100%;
-  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.card.dir .dc{font-size:var(--fs-meta);color:var(--tx3);font-variant-numeric:var(--num)}
+  width:calc(56px*var(--fsx));height:calc(56px*var(--fsx));border-radius:var(--r-pill);
+  background:var(--ac-soft);color:var(--ac-tx);
+  transition:transform var(--dur-base) var(--ease-out),background-color var(--dur-base) var(--ease-std)}
+.card.dir:hover .fic{transform:translateY(calc(-2px*var(--fsx))) scale(1.04);
+  background:color-mix(in srgb,var(--ac) 24%,transparent)}
+/* 大字尺寸与预览页定稿一致（34px 网格 ≈ 原 40px 字符的视觉体量；列表视图另见 layout.css） */
+.card.dir .fic .iico{width:calc(34px*var(--fsx));height:calc(34px*var(--fsx))}
+.card.dir .dn{font-size:var(--fs-sm);color:var(--tx);max-width:90%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.card.dir .dc{font-size:var(--fs-meta);color:var(--tx3)}
 /* 空状态（V2.9.2 · U2）：原来只有一行灰字，现在是「图标 + 主文案 + 副文案 + 行动」四件套。
    仍占满整行（grid-column:1/-1），并保持垂直居中留白。 */
 .empty{grid-column:1/-1;display:flex;flex-direction:column;align-items:center;justify-content:center;
   gap:var(--sp-2);text-align:center;color:var(--tx3);
-  padding:calc(72px*var(--fsx)) var(--sp-4) calc(80px*var(--fsx))}
-.empty .em-ic{display:flex;align-items:center;justify-content:center;color:var(--tx3);opacity:.55}
-.empty .em-ic svg{width:calc(30px*var(--fsx));height:calc(30px*var(--fsx))}
-.empty .em-t{font-size:var(--fs-lg);font-weight:var(--fw-semi);letter-spacing:-.01em;color:var(--tx)}
-.empty .em-s{font-size:var(--fs-sm);color:var(--tx3);max-width:calc(420px*var(--fsx));line-height:var(--lh-loose)}
-.empty .em-act{margin-top:var(--sp-2);display:flex;gap:var(--sp-2);justify-content:center;flex-wrap:wrap}
+  padding:calc(56px*var(--fsx)) var(--sp-4) calc(64px*var(--fsx))}
+.empty .em-ic{display:flex;align-items:center;justify-content:center;color:var(--tx3);opacity:.75}
+.empty .em-ic svg{width:calc(34px*var(--fsx));height:calc(34px*var(--fsx))}
+.empty .em-t{font-size:var(--fs-h2);font-weight:var(--fw-semi);color:var(--tx)}
+.empty .em-s{font-size:var(--fs-sm);color:var(--tx3);max-width:calc(440px*var(--fsx));line-height:var(--lh-loose)}
+.empty .em-act{margin-top:var(--sp-1);display:flex;gap:var(--sp-2);justify-content:center;flex-wrap:wrap}
 
 /* ---------- 批量栏（浮层，规范 6：明显阴影 + 覆盖在内容之上） ---------- */
 #batchBar{position:fixed;left:50%;bottom:calc(var(--bot-h) + var(--sp-3));transform:translateX(-50%);
   z-index:var(--z-raise);display:none;background:var(--surface-glass);border:1px solid var(--border2);
-  border-radius:var(--r-lg);padding:var(--sp-2) var(--sp-3);align-items:center;gap:var(--sp-2);
-  box-shadow:var(--sh-3)}
+  border-radius:var(--r-xl);padding:var(--sp-2) var(--sp-4);align-items:center;gap:var(--sp-2);
+  box-shadow:var(--sh-3),var(--glass-edge);backdrop-filter:blur(var(--blur-lg))}
 #batchBar.on{display:flex;animation:barIn var(--dur-base) var(--ease-out)}
 @keyframes barIn{from{opacity:0;transform:translate(-50%,var(--sp-2))}}
 #batchBar .bn{font-size:var(--fs-ui);color:var(--tx);margin-right:var(--sp-1);
@@ -372,13 +372,21 @@ body.batch .card .bsel{display:flex}
   max-height:calc(100vh - var(--toast-bottom,calc(var(--bot-h) + var(--sp-4))) - var(--sp-4));
   overflow-y:auto;overscroll-behavior:contain}
 #toastStack>div{display:flex;align-items:center;gap:var(--sp-2);max-width:100%;
-  pointer-events:auto;background:var(--surface-glass);border:1px solid var(--border2);
+  pointer-events:auto;background:var(--surface-glass);border:1px solid var(--border2);border-left:3px solid var(--tx3);
   border-radius:var(--r-md);padding:var(--sp-2) var(--sp-3);font-size:var(--fs-ui);color:var(--tx);
-  animation:tIn var(--dur-base) var(--ease-out);
-  box-shadow:var(--sh-2)}
+  animation:tIn var(--dur-base) var(--ease-out);backdrop-filter:blur(var(--blur-md));
+  box-shadow:var(--sh-2),var(--glass-edge)}
+/* 2026-11-08：竖向对齐改用**居中**（原先 flex-start）。
+   实测（dev/_probe_toast_align_20261108.py，720p~2K × 字号 100/130/150%）：
+   文案 20 / 详情 28 / 主按钮 26 —— 三件套三种高度，顶部对齐后中线散开 6.5~9.7px、
+   底边散开 13~19.5px，看上去就是「七上八下」。改成居中后中线差归零。
+   ⚠️ 展开详情时必须回 flex-start：`.tdetail` 是塞进 `.tmsg` 的，块变高后
+      居中对齐会把两个按钮吊在半空。 */
 #toastStack>div.open{align-items:flex-start}
-#toastStack>div.err{border-color:var(--err-bd)}
-#toastStack>div.warn{border-color:var(--warn-bd)}
+#toastStack>div.ok{border-left-color:var(--ok)}
+#toastStack>div.err{border-left-color:var(--err)}
+#toastStack>div.info{border-left-color:var(--ac2)}
+#toastStack>div.warn{border-left-color:var(--warn)}
 #toastStack .tico{flex:none;display:flex;align-items:center;color:var(--tx3)}
 #toastStack .tico svg{width:calc(15px*var(--fsx));height:calc(15px*var(--fsx))}
 #toastStack>div.ok .tico{color:var(--ok-tx)}

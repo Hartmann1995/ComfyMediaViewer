@@ -25,12 +25,6 @@
   min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #lb-top .acts{margin-left:auto;display:flex;align-items:center;gap:var(--sp-1);flex:none}
 #lb-top .acts button{font-size:var(--fs-sm);height:var(--h-ctl);min-height:var(--h-ctl);padding:0 var(--sp-3)}
-/* 「推送画布」主按钮：仅悬停时轻扫一道柔和光泽细带，常态保持克制 */
-#lb-top #btnOpen.primary{position:relative;overflow:hidden}
-#lb-top #btnOpen.primary::after{content:"";position:absolute;inset:0;width:48%;
-  background:linear-gradient(105deg,transparent 0%,rgba(255,255,255,.22) 50%,transparent 100%);
-  transform:translateX(-140%);pointer-events:none}
-#lb-top #btnOpen.primary:hover::after{transform:translateX(260%);transition:transform .48s var(--ease-out)}
 #lb-top .acts select{height:var(--h-ctl);min-height:var(--h-ctl);font-size:var(--fs-sm)}
 /* V4 批次 2：顶栏按钮由「字符图标」改为 svg ⇒ 必须显式 flex 居中
    （字符靠行高居中，svg 不会跟着文字基线走，否则图标会明显偏上/偏下） */
@@ -105,7 +99,7 @@
   font-size:calc(24px*var(--fsx));color:var(--tx3);
   background:transparent;border:1px solid transparent;border-radius:var(--r-pill)}
 #navL:hover,#navR:hover{color:var(--tx);background:var(--surface-glass);border-color:var(--border2);
-  box-shadow:var(--sh-2)}
+  backdrop-filter:blur(var(--blur-md));box-shadow:var(--sh-2),var(--glass-edge)}
 #navL{left:var(--sp-2)}#navR{right:var(--sp-2);transition:right var(--dur-base) var(--ease-std)}
 #navL .iico,#navR .iico{width:calc(26px*var(--fsx));height:calc(26px*var(--fsx))}
 /* 详情面板展开时，#navR 定位锚定到照片舞台右缘(避开面板),与 #navL 对称。
@@ -143,54 +137,55 @@
   color:var(--code-tx);border:1px solid var(--border);border-radius:var(--r-md);
   padding:2px var(--sp-2);font-size:var(--fs-meta);font-family:var(--mono);
   display:none;pointer-events:none}
-/* 右侧详情面板（暗房审片检视栏：取消套娃卡片，改用全宽细线分区与自然段落提示词） */
+/* 右侧详情面板 */
 #side{width:calc(340px*var(--fsx));max-width:min(340px*var(--fsx),58vw);background:var(--panel);
   border-left:1px solid var(--border);display:flex;flex-direction:column;flex:none;
   transition:margin var(--dur-base) var(--ease-std)}
 #side.hidden{margin-right:calc(-341px*var(--fsx))}
-#side .hd{height:calc(36px*var(--fsx));padding:0 var(--sp-3) 0 var(--sp-4);
-  border-bottom:1px solid var(--hairline);display:flex;
-  gap:var(--sp-1);align-items:center;flex-wrap:nowrap;flex:none}
+#side .hd{padding:var(--sp-2) var(--sp-3);border-bottom:1px solid var(--border);display:flex;
+  gap:var(--sp-1);align-items:center;flex-wrap:wrap;flex:none}
 #side .hd .spacer{flex:1}
-#side .hd .hd-t{font-size:calc(11px*var(--fsx));font-weight:var(--fw-semi);color:var(--tx3);
-  letter-spacing:var(--ls-wide)}
+/* E5-6（2026-09-23）：面板小标题（「详情」）。
+   此前是 index.html 的内联样式，且与**同一个面板**里的 #tagPanel .tph（tags.css）逐项重复
+   —— 唯一差别是那边写 `calc(1.2px*var(--fsx))`、这边写裸 `1.2px`（不随字号缩放）。
+   收到这里对齐两者，视觉零变化。 */
+#side .hd .hd-t{font-size:var(--fs-micro);text-transform:uppercase;color:var(--tx3);
+  letter-spacing:var(--ls-caps)}
 #side .hd b{font-size:var(--fs-sm);color:var(--tx3);font-weight:var(--fw-semi);word-break:break-all;
   min-width:calc(80px*var(--fsx))}
 #side .hd select{max-width:calc(120px*var(--fsx));font-size:var(--fs-sm)}
 #side .hd #btnClose{margin-left:0}
-#sideTgl{position:absolute;right:0;top:var(--sp-3);width:calc(24px*var(--fsx));height:calc(48px*var(--fsx));
+#sideTgl{position:absolute;right:0;top:var(--sp-3);width:calc(26px*var(--fsx));height:calc(56px*var(--fsx));
   min-height:0;background:var(--panel2);border:1px solid var(--border);border-right:none;
-  border-radius:var(--r-md) 0 0 var(--r-md);color:var(--tx3);
+  border-radius:var(--r-lg) 0 0 var(--r-lg);color:var(--tx3);
   display:flex;align-items:center;justify-content:center;font-size:var(--fs-sm);cursor:pointer;z-index:var(--z-ctl)}
 #sideTgl:hover{color:var(--tx);background:var(--panel3)}
 #sideTgl .iico,#sideTglX .iico{width:calc(14px*var(--fsx));height:calc(14px*var(--fsx))}
 #sideTglX{display:inline-flex;align-items:center;justify-content:center}
 #side.hidden~#sideTgl{right:0}
-#meta{flex:1;min-height:0;overflow:auto;padding:0;font-size:var(--fs-sm);scrollbar-width:thin}
-#meta .k{color:var(--tx3);margin:var(--sp-3) 0 var(--sp-1);font-weight:var(--fw-semi);font-size:calc(11px*var(--fsx))}
+/* min-height:0：flex 项的默认 min-height:auto 会拒绝收缩到内容高度以下 ——
+   只写 flex:1 时，#tagPanel 一旦变高（B5）就轮不到 #meta 让位，整列直接溢出 #side。 */
+#meta{flex:1;min-height:0;overflow:auto;padding:var(--sp-3);font-size:var(--fs-sm);scrollbar-width:thin}
+#meta .k{color:var(--ac-tx);margin:var(--sp-3) 0 var(--sp-1);font-weight:var(--fw-semi);font-size:var(--fs-sm)}
 #meta .row{color:var(--tx2);margin:calc(2px*var(--fsx)) 0}
-/* 静态去掉密密麻麻的虚线下划线，悬停时浮现柔和强调色与底线，保留点击即复制手感 */
-#meta .cpv{cursor:copy;border-bottom:1px solid transparent;border-radius:calc(2px*var(--fsx));
-  transition:color var(--dur-fast) var(--ease-std),border-color var(--dur-fast) var(--ease-std)}
-#meta .cpv:hover{color:var(--ac-tx);border-bottom-color:color-mix(in srgb,var(--ac-tx) 48%,transparent)}
+/* E5-7（2026-09-23）：「元数据读取失败」与「本来就没有生成信息」是两回事，要一眼分开。
+   2026-11-08 起这两条空态**升格为 .mnote 框**（读失败 = .mnote.bad 红框，见下方 #meta .mnote 段），
+   `.row.err` 随之作废 —— 这里只留一句指路，别再把它写回来（它会和 .mnote 同时命中、规则打架）。 */
+#meta .cpv{cursor:copy;border-bottom:1px dashed var(--border2)}
+#meta .cpv:hover{color:var(--ac-tx);border-bottom-color:var(--ac)}
 #meta .vidinfo{color:var(--tx3)}
-#meta pre{background:var(--code-bg);border:1px solid var(--hairline);border-radius:var(--r-md);
+#meta pre{background:var(--code-bg);border:1px solid var(--border);border-radius:var(--r-md);
   padding:var(--sp-2) var(--sp-3);overflow:auto;max-height:calc(300px*var(--fsx));white-space:pre-wrap;
   word-break:break-all;color:var(--code-tx);margin:0;font-family:var(--mono);
   font-size:var(--fs-meta);line-height:var(--lh-loose)}
 #meta details{margin:var(--sp-2) 0}
-#meta details:first-of-type{margin-top:0}
-#meta summary{cursor:pointer;color:var(--tx2);user-select:none;font-size:var(--fs-sm);
-  padding:calc(3px*var(--fsx)) 0}
-#meta summary:hover{color:var(--tx)}
-#meta a.cp{display:inline-flex;align-items:center;padding:calc(2px*var(--fsx)) var(--sp-2);
-  border-radius:var(--r-sm);color:var(--tx2);font-size:var(--fs-meta);text-decoration:none;
-  transition:color var(--dur-fast) var(--ease-std),background-color var(--dur-fast) var(--ease-std)}
-#meta a.cp:hover{color:var(--ac-tx);background:var(--panel2);text-decoration:none}
-/* V14：复制成功时触发元素短暂变成功色 + 轻弹反馈 */
-@keyframes copyPop{0%{transform:scale(1)}45%{transform:scale(1.04)}100%{transform:scale(1)}}
-#meta a.cp.copied{color:var(--ok-tx);background:var(--ok-bg);animation:copyPop var(--dur-base) var(--ease-out)}
-#meta .cpv.copied{color:var(--ok-tx);border-bottom-color:var(--ok-tx);animation:copyPop var(--dur-base) var(--ease-out)}
+#meta summary{cursor:pointer;color:var(--tx2);user-select:none;font-size:var(--fs-sm)}
+#meta summary:hover{color:var(--ac-tx)}
+#meta a.cp{color:var(--ac-tx);font-size:var(--fs-meta);text-decoration:none}
+#meta a.cp:hover{text-decoration:underline}
+/* V14：复制成功时触发元素短暂变成功色（.cpv 的虚线底边一起变色） */
+#meta a.cp.copied{color:var(--ok-tx)}
+#meta .cpv.copied{color:var(--ok-tx);border-bottom-color:var(--ok-tx)}
 #lb-top #btnCopy.copied{background:var(--ok);border-color:var(--ok)}
 .skel{position:relative;overflow:hidden;border-radius:var(--r-sm);background:var(--panel2);min-height:calc(13px*var(--fsx))}
 .skel::after{content:"";position:absolute;inset:0;transform:translateX(-100%);
@@ -229,8 +224,8 @@
    「大图预览栏缩略格按下零反馈」。这里补一档：轻微收缩 + 描边，走 --dur-fast，
    与工程其它按钮的按下手感同口径（不用 transform:scale，避免缩略图重排带来的抖动）。 */
 #lbFilm .f:active{opacity:1;border-color:var(--ac2);box-shadow:var(--ring-line)}
-#lbFilm .f.on{z-index:1;border-color:var(--ac);opacity:1;transform:none;
-  box-shadow:0 0 0 calc(2px*var(--fsx)) var(--ac)}
+#lbFilm .f.on{z-index:1;border-color:var(--ac);opacity:1;transform:translateY(calc(-2px*var(--fsx)));
+  box-shadow:0 0 0 calc(2px*var(--fsx)) var(--ac),0 var(--sp-1) var(--sp-3) var(--sel-glow)}
 #lbFilm .f img{width:100%;height:100%;object-fit:contain;display:block}
 /* V47（2026-10-08）：视频格子改为渲染真首帧（见 settings.js buildFilm），
    这里的 video 必须与 img 同款撑满；object-fit:cover 而非 contain —— 视频多为
@@ -323,219 +318,200 @@ body.solo #lbFilm, body.solo #tagPanel{display:none !important}
 body.solo #btnRefresh{display:none !important}
 
 /* ============================================================
-   详情面板信息分层（暗房检视栏：平铺发丝线分段，消除套娃灰卡片）
+   V8 · 详情面板信息分层（体验批次 C）
+   三层卡片：① 总览 ② 生成参数 ③ 原始数据；长提示词折叠 6 行。
+   折叠高度用 6 × --lh-loose × 1em 算（em 跟自身字号），不写死 px —— 150% 字号下
+   行高变大时折叠的仍然是 6 行，不会折错。原始数据仍走 <details>，可复制。
    ============================================================ */
-@keyframes metaIn{from{opacity:0;transform:translateY(calc(4px*var(--fsx)))}to{opacity:1;transform:none}}
-#meta .mcard{background:transparent;border:0;border-bottom:1px solid var(--hairline);border-radius:0;
-  padding:var(--sp-3) var(--sp-4) var(--sp-4);margin:0;box-shadow:none;
-  animation:metaIn var(--dur-base) var(--ease-out) both}
-#meta .mcard:nth-child(2){animation-delay:35ms}
-#meta .mcard:nth-child(3){animation-delay:70ms}
-#meta .mcard:last-child{border-bottom:0}
-#meta .mh{display:flex;align-items:center;gap:var(--sp-2);margin:0 0 var(--sp-2);padding:0;border-bottom:0;
-  color:var(--tx3);font-weight:var(--fw-semi);font-size:calc(11px*var(--fsx));
-  letter-spacing:var(--ls-wide)}
-#meta .mh .wf-pill{margin-left:auto;padding:calc(1px*var(--fsx)) calc(7px*var(--fsx));
-  border-radius:var(--r-sm);font-size:var(--fs-micro);font-weight:var(--fw-semi);letter-spacing:0;
-  background:var(--panel2);color:var(--tx2);border:1px solid var(--hairline)}
-#meta .mh .wf-pill.wf-t2i{background:var(--tg-blue-bg);color:var(--tg-blue-tx);border-color:transparent}
-#meta .mh .wf-pill.wf-i2i{background:var(--tg-teal-bg);color:var(--tg-teal-tx);border-color:transparent}
-#meta .mh .wf-pill.wf-cn{background:var(--tg-orange-bg);color:var(--tg-orange-tx);border-color:transparent}
-/* 12 列相机 EXIF 铭牌网格：1px 发丝线切割，紧凑不堆砌，悬停整格微亮 */
-#meta .mdl{margin:0;display:grid;grid-template-columns:calc(66px*var(--fsx)) minmax(0,1fr);
-  column-gap:var(--sp-3);row-gap:calc(6px*var(--fsx))}
-#meta .mdl.mdl-grid{grid-template-columns:repeat(12,minmax(0,1fr));gap:1px;
-  background:var(--hairline);border:1px solid var(--hairline);border-radius:var(--r-md);overflow:hidden}
-#meta .mdl.mdl-grid .mrow{grid-column:span var(--sp,12);display:flex;flex-direction:column;
-  justify-content:center;gap:calc(2px*var(--fsx));
-  padding:calc(6px*var(--fsx)) calc(9px*var(--fsx));background:var(--panel);min-width:0;
-  transition:background-color var(--dur-fast) var(--ease-std)}
-#meta .mdl.mdl-grid .mrow.has-cp:hover{background:var(--panel2)}
-#meta .mdl.mdl-grid dt{color:var(--tx3);font-size:var(--fs-micro);line-height:1.25;
-  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;letter-spacing:.02em}
-#meta .mdl.mdl-grid dd{margin:0;color:var(--tx);font-size:var(--fs-sm);line-height:1.35;
-  min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-variant-numeric:var(--num)}
-#meta .mdl.mdl-grid dd.mono{font-family:var(--mono);font-size:var(--fs-meta)}
-#meta .mdl.mdl-grid dd .cpv{display:block;overflow:hidden;text-overflow:ellipsis;border-bottom:0}
-#meta .mdl:not(.mdl-grid) .mrow{display:contents}
-#meta .mdl:not(.mdl-grid) dt{color:var(--tx3);font-size:var(--fs-meta);white-space:nowrap;line-height:var(--lh-body);
+#meta .mcard{background:var(--panel2);border:1px solid var(--border);border-radius:var(--r-lg);
+  padding:var(--sp-2) var(--sp-3) var(--sp-3);margin:0 0 var(--sp-3);box-shadow:var(--glass-edge)}
+#meta .mcard:last-child{margin-bottom:0}
+#meta .mh{margin:0 0 var(--sp-2);padding-bottom:var(--sp-1);border-bottom:1px solid var(--hairline);
+  color:var(--ac-tx);font-weight:var(--fw-semi);font-size:var(--fs-sm)}
+/* 列宽固定（不随内容 auto）——「总览」与「生成参数」是两张卡片，各自的 .mdl 是两个独立 grid；
+   若用 auto，两卡的字段值左缘会差几像素。70px 容得下最长字段名「出图尺寸」（4 字）。 */
+#meta .mdl{margin:0;display:grid;grid-template-columns:calc(70px*var(--fsx)) minmax(0,1fr);
+  column-gap:var(--sp-3);row-gap:calc(3px*var(--fsx))}
+#meta .mrow{display:contents}                 /* dt/dd 直接进两列，行行对齐 */
+#meta .mdl dt{color:var(--tx3);font-size:var(--fs-meta);white-space:nowrap;line-height:var(--lh-body);
   min-width:0;overflow:hidden;text-overflow:ellipsis}
-#meta .mdl:not(.mdl-grid) dd{margin:0;color:var(--tx);font-size:var(--fs-sm);line-height:var(--lh-body);
-  min-width:0;word-break:break-word;overflow-wrap:anywhere;font-variant-numeric:var(--num)}
-/* 长文本折叠块（提示词改用自然阅读无衬线字体 + 整词换行，避免英文被拦腰截断） */
-#meta .mfold{margin-top:var(--sp-3)}
-#meta .mfhd{display:flex;align-items:center;gap:var(--sp-2);margin-bottom:calc(6px*var(--fsx))}
-#meta .mfold[data-kind="pos"] .mfhd::before,
-#meta .mfold[data-kind="neg"] .mfhd::before{content:"";width:calc(5px*var(--fsx));
-  height:calc(5px*var(--fsx));border-radius:50%;flex:none;align-self:center;margin-right:calc(-2px*var(--fsx))}
-#meta .mfold[data-kind="pos"] .mfhd::before{background:var(--ok)}
-#meta .mfold[data-kind="neg"] .mfhd::before{background:var(--err)}
-#meta .mfhd>span{font-size:var(--fs-meta);font-weight:var(--fw-semi);color:var(--tx2);line-height:1.4}
-#meta .mfbtn{margin-left:auto;height:auto;min-height:0;padding:calc(1px*var(--fsx)) var(--sp-2);align-self:center;
-  font-size:var(--fs-meta);background:transparent;border:1px solid var(--hairline);
+#meta .mdl dd{margin:0;color:var(--tx2);font-size:var(--fs-sm);line-height:var(--lh-body);
+  min-width:0;word-break:break-all}
+/* 长文本折叠块 */
+#meta .mfold{margin-top:var(--sp-2)}
+/* 2026-11-04：标题行改**按基线**对齐（原来 align-items:center）。
+   center 对齐的是两个行盒的中心，而计数字号更小（--fs-micro 对 --fs-sm）又是等宽字体，
+   中心对齐后它的小字基线会比标题高约 3px —— 视觉上就是「小字飘在标题上端」。
+   基线对齐后「22,480 字」与「正向提示词」坐在同一条线上；
+   按钮不参与基线（它有自己的边框与内边距），单独改回垂直居中。 */
+#meta .mfhd{display:flex;align-items:baseline;gap:var(--sp-2);margin-bottom:var(--sp-1)}
+#meta .mfhd>span{font-size:var(--fs-sm);color:var(--tx3)}
+#meta .mfbtn{margin-left:auto;height:auto;min-height:0;padding:1px var(--sp-2);align-self:center;
+  font-size:var(--fs-meta);background:var(--panel3);border:1px solid var(--border);
   border-radius:var(--r-sm);color:var(--tx2);cursor:pointer}
-#meta .mfbtn:hover{color:var(--tx);background:var(--panel2);border-color:var(--border2)}
-#meta .mfhd>.mfcnt{flex:none;font-size:var(--fs-micro);font-family:var(--font);font-weight:var(--fw-normal);
-  color:var(--tx3);white-space:nowrap;font-variant-numeric:var(--num);line-height:1.4}
-#meta .mfold>.ptxt{max-height:calc(6*var(--lh-loose)*1em);overflow:hidden;
-  font-family:var(--font);font-size:var(--fs-sm);line-height:1.62;color:var(--tx);
-  word-break:break-word;overflow-wrap:anywhere;background:var(--input-bg);
-  border:1px solid var(--hairline);border-radius:var(--r-md);padding:var(--sp-2) var(--sp-3);
-  transition:border-color var(--dur-fast) var(--ease-std)}
-#meta .mfold[data-kind="pos"]>.ptxt:hover{border-color:color-mix(in srgb,var(--ok) 36%,var(--border))}
-#meta .mfold[data-kind="neg"]>.ptxt:hover{border-color:color-mix(in srgb,var(--err) 36%,var(--border))}
+#meta .mfbtn:hover{color:var(--tx);border-color:var(--border2)}
+/* 2026-11-03：提示词字数（标题右侧小字）。位置靠「自然流」而不是绝对定位 ——
+   .mfbtn 已经用 margin-left:auto 钉在右边，计数留在标题后自然占左侧，
+   两者互不争位；面板内容宽只有 ~300px，nowrap 保证不会被折成第二行。
+   ⚠️ 尺寸带 --fsx（本项目硬约束），字号放大时跟着标题一起放大。 */
+#meta .mfhd>.mfcnt{flex:none;font-size:var(--fs-micro);font-family:var(--mono);
+  color:var(--tx3);opacity:.85;white-space:nowrap;letter-spacing:.02em}
+#meta .mfold>.ptxt{max-height:calc(6*var(--lh-loose)*1em);overflow:hidden}
 #meta .mfold:not(.short):not(.open) > .ptxt{
   -webkit-mask-image:linear-gradient(to bottom,#000 72%,transparent);
   mask-image:linear-gradient(to bottom,#000 72%,transparent)}
 #meta .mfold.short>.ptxt,#meta .mfold.open>.ptxt{max-height:none}
-#meta .mfact{text-align:right;margin:calc(4px*var(--fsx)) 0 0}
-#meta .mnote{margin:var(--sp-2) 0;padding:var(--sp-2) var(--sp-3);
+#meta .mfact{text-align:right;margin:calc(2px*var(--fsx)) 0 var(--sp-1)}
+/* 2026-11-07：运行时生成的提示词（打标 / 反推节点）—— 只有解释，没有正文。
+   ⚠️ 不要给它加「正向提示词」这个标题：面板里一旦出现这四个字，用户就会当成可复制的
+      正文去重跑，而那块缓存其实是**上一张图**的标签。标题只许写「节点缓存」。
+   ⚠️ 尺寸一律带 --fsx / --sp-*（本项目硬约束：面板 340px 且字号可调）。 */
+#meta .mnote{margin:var(--sp-2) 0;padding:var(--sp-2) calc(var(--sp-2) + 2px);
   font-size:var(--fs-sm);line-height:var(--lh-loose);color:var(--tx2);
-  background:var(--warn-bg);border:1px solid var(--warn-bd);border-radius:var(--r-md)}
+  background:var(--warn-bg);border-left:3px solid var(--warn);border-radius:var(--r-sm)}
 #meta .mnote b{color:var(--warn-tx);font-weight:var(--fw-semi)}
 #meta .mnote strong{color:var(--tx);font-weight:var(--fw-semi)}
+/* 说明里出现文件名（krea2_prompts.txt 这类）时给一点等宽底衬，免得和正文混在一起；
+   `word-break:break-all` 是因为面板内容宽仅 ~300px，长文件名会把整块撑出去。 */
 #meta .mnote code{font-family:var(--mono);font-size:0.95em;color:var(--tx);
   background:var(--panel2);padding:0 3px;border-radius:var(--r-sm);word-break:break-all}
 #meta .mcache{margin-top:var(--sp-1)}
 #meta .mcache .mfhd>span{color:var(--tx3);font-size:var(--fs-meta)}
+/* 2026-11-08：空态（「这张图没有内嵌生成信息」）与读失败也走 .mnote。
+   主句 <b> 用警示色，原因用 .sub 块级第二行（--tx2，不抢主句）。
+   读失败换 .bad = 危险色系 —— 两者结构相同、颜色不同，用户一眼能分开
+   「本来就没有」和「这次没读到」。 */
 #meta .mnote>.sub{display:block;margin-top:calc(2px*var(--fsx));color:var(--tx2)}
-#meta .mnote.bad{background:var(--err-bg);border-color:var(--err-bd)}
+#meta .mnote.bad{background:var(--err-bg);border-left-color:var(--err)}
 #meta .mnote.bad b{color:var(--err-tx)}
+/* 缓存块的收放走**字符截断**（见 viewer.js metaRuntimePrompt），不靠 max-height：
+   `.ptxt` 那条 `6*--lh-loose*1em` 与 pre 的实际行距对不上，收出来总露半截行。
+   内容本身已被截到 200 字，这里只需解掉父级高度限制（字号调大时 200 字可能超 6 行）。 */
 #meta .mcache>.ptxt{max-height:none}
 
-/* ---------- LoRA 结构化区块（克制暗房规格：行悬停微底、等宽右对齐权重、静默外链） ---------- */
-#meta .lorabox{margin-top:var(--sp-3);padding-top:var(--sp-3);border-top:1px solid var(--hairline)}
+/* ---------- V47（2026-10-08）：LoRA 结构化区块 ----------
+   背景：原来 LoRA 走 .mdl 字段表，`join(", ")` 成一个值 ⇒ 4 个 LoRA 拼 179 字符挤成
+   一坨（实测 93px 高 / 5 行），权重淹没在文本里。现在升格为独立区块：一条一行、
+   权重右锚徽章。视觉基准 = dev/lora_layout_compare.html 的 2-A 列（已 CDP 实测 9/9）。
+   ⚠️ 尺寸一律带 --fsx（本项目硬约束）：面板宽 340px*--fsx，字号放大时行高/徽章同步放大。
+   ⚠️ 名字的省略方向是 **rtl**（`direction:rtl;text-align:left`）：LoRA 名的区分度主要在
+      **尾部**（.safetensors / .pt 之前的版本号、风格词），从左往右截会把最没用的厂商前缀
+      留下、把真正区分的那截截掉。rtl 让省略号落在**中间偏前**，尾部保留。
+      这是刻意的取舍，不是笔误 —— 别"顺手改回 ltr"。 */
+#meta .lorabox{margin-top:var(--sp-2)}
 #meta .lorabox>.lh{display:flex;align-items:center;gap:var(--sp-2);
-  font-size:var(--fs-meta);font-weight:var(--fw-semi);color:var(--tx2);margin-bottom:calc(6px*var(--fsx))}
-#meta .lorabox>.lh .cnt{font-size:var(--fs-micro);font-family:var(--font);font-weight:var(--fw-normal);
-  color:var(--tx3);background:transparent;border-radius:0;padding:0;font-variant-numeric:var(--num);line-height:1.4}
-#meta .lorabox>.lh .lh-cols{margin-left:auto;display:inline-flex;align-items:center;gap:var(--sp-2);
-  font-size:var(--fs-micro);font-weight:var(--fw-normal);color:var(--tx3);white-space:nowrap}
-#meta .lorabox>.lh .lh-w{min-width:calc(44px*var(--fsx));text-align:center;cursor:help}
-#meta .lorabox>.lh .lh-s{min-width:calc(52px*var(--fsx));text-align:center;color:var(--tx2);cursor:help}
+  font-size:var(--fs-meta);color:var(--tx3);margin-bottom:calc(4px*var(--fsx))}
+#meta .lorabox>.lh .cnt{font-size:var(--fs-micro);color:var(--tx3);
+  background:var(--panel3);border-radius:var(--r-pill);padding:0 calc(6px*var(--fsx))}
 #meta .lora-row{display:flex;align-items:center;gap:var(--sp-2);
-  padding:calc(5px*var(--fsx)) var(--sp-1);margin:0 calc(-1*var(--sp-1));
-  border-radius:var(--r-sm);border-bottom:1px solid var(--hairline);
-  transition:background-color var(--dur-fast) var(--ease-std)}
-#meta .lora-row:hover{background:var(--panel2)}
+  padding:calc(3px*var(--fsx)) 0;border-bottom:1px solid var(--border)}
 #meta .lora-row:last-child{border-bottom:0}
-#meta .lora-sites{display:inline-flex;flex:none;align-items:stretch;
-  height:calc(20px*var(--fsx));min-width:calc(52px*var(--fsx));border:1px solid var(--border2);background:var(--panel2);
-  border-radius:var(--r-sm);overflow:hidden;font-size:var(--fs-micro);line-height:1;
-  transition:border-color var(--dur-fast) var(--ease-std)}
-#meta .lora-sites:hover{border-color:var(--tx3)}
-#meta .lora-sites::after{content:"↗";display:inline-flex;align-items:center;justify-content:center;
-  padding:0 calc(4px*var(--fsx)) 0 calc(3px*var(--fsx));color:var(--tx2);
-  transition:transform var(--dur-fast) var(--ease-out),color var(--dur-fast) var(--ease-std)}
-#meta .lora-sites:hover::after{color:var(--tx);transform:translate(1px,-1px)}
-#meta .lora-civitai{flex:1 0 auto;display:inline-flex;align-items:center;justify-content:center;
-  min-width:calc(18px*var(--fsx));padding:0 calc(3px*var(--fsx));font-weight:var(--fw-semi);
-  color:var(--ac-tx);background:color-mix(in srgb,var(--ac) 12%,transparent);
-  text-decoration:none;white-space:nowrap;
-  transition:color var(--dur-fast) var(--ease-std),background-color var(--dur-fast) var(--ease-std)}
-#meta .lora-civitai[data-host="civitai.red"]{color:var(--err-tx);background:color-mix(in srgb,var(--err) 11%,transparent)}
-#meta .lora-civitai+.lora-civitai{border-left:1px solid var(--border)}
-#meta .lora-civitai:hover{background:var(--ac);color:var(--on-ac);text-decoration:none}
-#meta .lora-civitai[data-host="civitai.red"]:hover{background:var(--err);color:var(--on-err)}
-#meta .lora-civitai[data-state="search"]{opacity:.78}
-#meta .lora-civitai:focus-visible{outline:2px solid var(--ac);outline-offset:-2px}
-#meta .lora-nm{flex:1;min-width:0;font-size:var(--fs-sm);color:var(--tx);
+/* 2026-11-11：两站入口改成**一个分段胶囊** `[R│C] ↗`（原先两个文字链接常驻 73.6px）。
+   原来的「RED ↗」「COM ↗」占面板内容宽 23%，且每行重复两个蓝色箭头 —— 视觉噪音大、
+   把名字挤到只剩 ~16 个汉字。现在固定约 44px，两站仍各自可点、各自可聚焦；
+   站点全称与实际状态（直达版本 / 按名搜索）写在 title 与 aria-label 里。
+   箭头用 ::after 装饰（不占 DOM、不可点），点击区只属于两个字母格。
+
+   ⚠️ 2026-12-01 撤掉胶囊外壳：上述 `[R│C] ↗` 在 8 行重复下右边缘成了「栅栏」——
+   外边框 + 中间 1px 分隔线 + 装饰箭头三层叠在一起；而那个 ↗ 点不动，
+   在任何界面里都表示「新窗口打开」，点了没反应比不放箭头更误导。
+   现在退成 `R · C` 两个小字（--tx3 静默），hover 才升到 --ac-tx：
+   DOM、data-host、链接、title/aria-label、[data-state] 状态标记**一律不变**，
+   改的只是外壳与配色 —— 实测省 12.3px 给名字（fsx=1 / 面板 300px），视觉上也不再抢戏。 */
+#meta .lora-sites{display:inline-flex;flex:none;align-items:center;
+  column-gap:calc(5px*var(--fsx));font-size:var(--fs-micro);line-height:1;color:var(--tx3)}
+#meta .lora-civitai{flex:none;display:inline-flex;align-items:center;justify-content:center;
+  min-width:calc(15px*var(--fsx));min-height:calc(17px*var(--fsx));
+  padding:0 calc(2px*var(--fsx));color:inherit;
+  text-decoration:none;white-space:nowrap;transition:color .12s ease}
+/* 中点绝对定位落在列间空隙里：不占布局 ⇒ C 格仍靠 min-width 居中，不会右偏；
+   若写成普通伪元素，C 的内容宽会多出「·」的宽，每次都是肉眼可见的 1~2px 偏移。 */
+#meta .lora-civitai+.lora-civitai{position:relative}
+#meta .lora-civitai+.lora-civitai::before{content:"·";position:absolute;top:50%;
+  right:calc(100% + calc(1px*var(--fsx)));transform:translateY(-50%);
+  color:var(--tx3);opacity:.55;pointer-events:none}
+#meta .lora-civitai:hover{color:var(--ac-tx);text-decoration:none}
+/* 只有「确认没匹配上、只能按名搜」才变淡 —— 匹配成功不改变外观，避免打开瞬间闪一下 */
+#meta .lora-civitai[data-state="search"]{opacity:.7}
+/* 无外壳后 -2px 的 inset 轮廓会压在字上，改成外扩 1px 才看得出焦点 */
+#meta .lora-civitai:focus-visible{outline:2px solid var(--ac);outline-offset:1px;
+  border-radius:calc(3px*var(--fsx))}
+#meta .lora-nm{flex:1;min-width:0;font-size:var(--fs-meta);color:var(--tx2);
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
   direction:rtl;text-align:left;unicode-bidi:plaintext}
-#meta .lora-nm:hover{color:var(--ac-tx)}
-/* 权重等宽仪微标：0 静默 / 0~1 光学蓝左起 / >1 蓝+琥珀过驱双段 / <0 珊瑚红右起反向 */
-#meta .lora-st{flex:none;min-width:calc(44px*var(--fsx));text-align:center;
-  font-size:var(--fs-micro);font-family:var(--mono);font-variant-numeric:var(--num);
-  padding:calc(2px*var(--fsx)) calc(5px*var(--fsx)) calc(3px*var(--fsx));border-radius:var(--r-sm);
-  background-color:var(--panel2);
-  background-image:linear-gradient(90deg,var(--ac-tx),var(--ac-tx));
-  background-size:calc(var(--w,0.5)*100%) 2px;
-  background-position:left bottom;background-repeat:no-repeat;
-  color:var(--tx);border:1px solid var(--hairline);
-  transition:border-color var(--dur-fast) var(--ease-std),background-color var(--dur-fast) var(--ease-std)}
-#meta .lora-st[data-wt="zero"]{background-image:none;color:var(--tx3)}
-#meta .lora-st[data-wt="over"]{
-  color:var(--warn-tx);font-weight:var(--fw-semi);
-  background-color:color-mix(in srgb,var(--warn) 10%,var(--panel2));
-  border-color:color-mix(in srgb,var(--warn) 34%,var(--hairline));
-  background-image:linear-gradient(90deg,var(--ac-tx) 0 var(--base,65%),var(--warn-tx) var(--base,65%) 100%);
-  background-size:100% 2px}
-#meta .lora-st[data-wt="neg"]{
-  color:var(--err-tx);
-  background-color:color-mix(in srgb,var(--err) 9%,var(--panel2));
-  border-color:color-mix(in srgb,var(--err) 32%,var(--hairline));
-  background-image:linear-gradient(90deg,var(--err-tx),var(--err-tx));
-  background-position:right bottom}
-#meta .lora-st[data-wt="neg-over"]{
-  color:var(--err-tx);font-weight:var(--fw-semi);
-  background-color:color-mix(in srgb,var(--err) 11%,var(--panel2));
-  border-color:color-mix(in srgb,var(--err) 40%,var(--hairline));
-  background-image:linear-gradient(270deg,var(--err-tx) 0 var(--base,65%),var(--warn-tx) var(--base,65%) 100%);
-  background-size:100% 2px;background-position:right bottom}
-#meta .lora-row:hover .lora-st{background-color:var(--panel);border-color:color-mix(in srgb,var(--ac) 38%,var(--border2))}
-#meta .lora-row:hover .lora-st[data-wt="zero"]{border-color:var(--border2)}
-#meta .lora-row:hover .lora-st[data-wt="over"]{background-color:color-mix(in srgb,var(--warn) 14%,var(--panel));border-color:var(--warn-bd)}
-#meta .lora-row:hover .lora-st[data-wt="neg"],
-#meta .lora-row:hover .lora-st[data-wt="neg-over"]{background-color:color-mix(in srgb,var(--err) 13%,var(--panel));border-color:var(--err-bd)}
+#meta .lora-nm:hover{color:var(--ac-tx);border-bottom-color:var(--ac)}
+#meta .lora-st{flex:none;font-size:var(--fs-micro);font-family:var(--mono);
+  padding:1px calc(7px*var(--fsx));border-radius:var(--r-pill);
+  background:var(--panel3);color:var(--tx2);border:1px solid var(--border2)}
 
-/* 多段采样流（2 段 / 3 段 / N 段一体化发丝线流水卡，与 EXIF 铭牌同构） */
-#meta .mbx,#meta .st-flow{margin-top:var(--sp-2)}
-#meta .mh + .mbx,#meta .mh + .st-flow{margin-top:0}
-#meta .mbx + .mdl-grid{margin-top:var(--sp-2)}
-#meta .mbx>.lh,#meta .st-flow>.lh{display:flex;align-items:center;gap:var(--sp-2);
-  font-size:var(--fs-meta);font-weight:var(--fw-semi);color:var(--tx2);margin-bottom:calc(6px*var(--fsx))}
-#meta .mbx>.lh .cnt,#meta .st-flow>.lh .cnt{font-size:var(--fs-micro);font-family:var(--font);font-weight:var(--fw-normal);
-  color:var(--tx3);background:transparent;border-radius:0;padding:0;font-variant-numeric:var(--num);line-height:1.4}
-#meta .st-list{border:1px solid var(--hairline);border-radius:var(--r-md);overflow:hidden;background:var(--panel)}
+/* 2026-11-03 · 多段采样流：模型区块 + 采样链路表
+   取代上一版「主行 + 灰小字副行」—— 副行的问题是被关在字段表 dd 里（值列 ~216px），
+   第二段起只能当注解。升格成独立区块后一段一行、全名直出，段号与采样表上下对应。
+   ⚠️ 只在 parsed.models 有 ≥2 段时渲染（后端保证），单模型图的 DOM 与旧版完全一致。
+   ⚠️ 尺寸一律带 --fsx：面板宽 340px*--fsx，字号放大时行高/缩进要同步放大，
+      否则 720p+fsx=2 下相邻行会贴在一起（本项目老坑）。
+   ⚠️ 模型名的省略方向是 rtl（与 .lora-nm 同一理由）：区分度在尾部
+      （_fp8_scaled / _v15_int8_convrot / .safetensors 前的版本号），ltr 会截掉有信息的那截。 */
+#meta .mbx{margin-top:var(--sp-1)}
+#meta .mbx>.lh{display:flex;align-items:center;gap:var(--sp-2);
+  font-size:var(--fs-meta);color:var(--tx3);margin-bottom:calc(4px*var(--fsx))}
+#meta .mbx>.lh .cnt{font-size:var(--fs-micro);color:var(--tx3);
+  background:var(--panel3);border-radius:var(--r-pill);padding:0 calc(6px*var(--fsx))}
 #meta .a1row{display:flex;align-items:center;gap:var(--sp-2);
-  padding:calc(6px*var(--fsx)) calc(9px*var(--fsx));border-bottom:1px solid var(--hairline);
-  transition:background-color var(--dur-fast) var(--ease-std)}
-#meta .a1row:hover{background:var(--panel2)}
+  padding:calc(3px*var(--fsx)) 0;border-bottom:1px solid var(--border)}
 #meta .a1row:last-child{border-bottom:0}
-#meta .st-item{display:flex;flex-direction:column;gap:calc(4px*var(--fsx));
-  padding:calc(8px*var(--fsx)) calc(10px*var(--fsx));border-bottom:1px solid var(--hairline);
-  transition:background-color var(--dur-fast) var(--ease-std)}
-#meta .st-item:hover{background:var(--panel2)}
-#meta .st-item:last-child{border-bottom:0}
-#meta .st-item.st-single .st-mid,#meta .st-item.st-single .st-foot{padding-left:0}
-#meta .st-item.st-single .st-top .nm{font-size:var(--fs-ui)}
-#meta .st-top{display:flex;align-items:center;gap:calc(7px*var(--fsx));min-width:0}
-#meta .sno{flex:none;width:calc(18px*var(--fsx));height:calc(18px*var(--fsx));
+/* 段号方块：与下方采样表的 `.i` 同号，靠位置对应，不靠颜色抢注意力 */
+#meta .sno{flex:none;width:calc(15px*var(--fsx));height:calc(15px*var(--fsx));
   display:flex;align-items:center;justify-content:center;border-radius:var(--r-sm);
-  background:var(--panel2);color:var(--tx2);font-family:var(--mono);font-weight:var(--fw-semi);
-  font-size:var(--fs-micro);line-height:1}
-#meta .st-c0 .sno{background:var(--ac-soft);color:var(--ac-tx)}
-#meta .st-c1 .sno{background:var(--tg-teal-bg);color:var(--tg-teal-tx)}
-#meta .st-c2 .sno{background:var(--tg-orange-bg);color:var(--tg-orange-tx)}
-#meta .st-c3 .sno{background:var(--tg-purple-bg);color:var(--tg-purple-tx)}
-#meta .mbx .nm,#meta .st-top .nm{flex:1;min-width:0;font-size:var(--fs-sm);font-weight:var(--fw-semi);
-  color:var(--tx);cursor:copy;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
-  direction:rtl;text-align:left;unicode-bidi:plaintext;border-bottom:0}
-#meta .mbx .nm:hover,#meta .st-top .nm:hover{color:var(--ac-tx)}
-#meta .mbx .hs,#meta .st-top .hs{flex:none;font-size:var(--fs-micro);font-family:var(--mono);
-  color:var(--tx3)}
-#meta .st-mid{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;
-  gap:calc(3px*var(--fsx)) calc(8px*var(--fsx));
-  padding-left:calc(25px*var(--fsx));font-family:var(--mono);font-size:var(--fs-meta);
-  line-height:1.4;font-variant-numeric:var(--num);color:var(--tx2)}
-#meta .st-sp{min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
-  color:var(--tx2)}
-#meta .st-metrics{flex:none;display:inline-flex;align-items:baseline;gap:calc(10px*var(--fsx));margin-left:auto}
-#meta .st-kv{flex:none;display:inline-flex;align-items:baseline;gap:calc(3px*var(--fsx));white-space:nowrap}
-#meta .st-kv b{color:var(--tx);font-weight:var(--fw-semi)}
-#meta .st-kv i{font-style:normal;font-family:var(--font);font-size:var(--fs-micro);color:var(--tx3)}
-#meta .st-foot{display:flex;align-items:center;flex-wrap:wrap;gap:calc(4px*var(--fsx)) calc(8px*var(--fsx));
-  padding-left:calc(25px*var(--fsx));font-family:var(--mono);font-size:var(--fs-micro);
-  line-height:1.35;font-variant-numeric:var(--num)}
-#meta .st-sd{display:inline-flex;align-items:baseline;gap:calc(5px*var(--fsx));color:var(--tx3);white-space:nowrap}
-#meta .st-sd i{font-style:normal;font-family:var(--font);color:var(--tx3)}
-#meta .st-sd span{color:var(--tx2)}
-#meta .st-sd.cpv:hover span{color:var(--ac-tx)}
-#meta .st-tags{display:inline-flex;align-items:center;gap:calc(5px*var(--fsx));margin-left:auto;flex-wrap:wrap}
-#meta .st-tag{flex:none;padding:calc(1px*var(--fsx)) calc(5px*var(--fsx));border-radius:var(--r-sm);
-  font-family:var(--mono);font-size:var(--fs-micro);line-height:1.3;
-  background:var(--panel2);color:var(--tx2);border:1px solid var(--hairline);font-variant-numeric:var(--num)}
-#meta .st-tag.st-dn{background:var(--warn-bg);color:var(--warn-tx);border-color:transparent}
+  background:var(--panel3);color:var(--tx3);font-family:var(--mono);
+  font-size:calc(var(--fs-micro)*.95);line-height:1}
+#meta .a1row.first .sno{background:var(--ac-soft);color:var(--ac-tx)}
+#meta .mbx .nm{flex:1;min-width:0;font-size:var(--fs-meta);color:var(--tx2);cursor:copy;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  direction:rtl;text-align:left;unicode-bidi:plaintext;
+  border-bottom:0}                     /* 覆盖 .cpv 的虚线下划线：一段一行时不需要它 */
+#meta .mbx .nm:hover{color:var(--ac-tx)}
+#meta .mbx .hs{flex:none;font-size:var(--fs-micro);font-family:var(--mono);
+  color:var(--tx3);opacity:.72}
+
+/* ===== 采样链路表 =====
+   列：# / 采样器 / [尺寸] / 步 / CFG / 种子。全部等宽 + tabular-nums，靠列对齐读，
+   不做「每段两行」的堆叠 —— 段数越多优势越明显（6 段时仍只占 6 行）。
+   尺寸列**按情况出现**（.v1）：各段尺寸一致时保持 5 列宽松；只有真的不一致才加列。
+   6 列时列宽是实测出来的（种子 15 位需 80px，采样器列只剩 ~92px），改之前先量。 */
+#meta .sgtab{margin-top:var(--sp-2)}
+#meta .sgtab>.lh{display:flex;align-items:center;gap:var(--sp-2);
+  font-size:var(--fs-meta);color:var(--tx3);margin-bottom:calc(3px*var(--fsx))}
+#meta .sgr{display:grid;
+  grid-template-columns:calc(11px*var(--fsx)) minmax(0,1fr) calc(30px*var(--fsx))
+                        calc(30px*var(--fsx)) calc(86px*var(--fsx));
+  column-gap:calc(4px*var(--fsx));align-items:baseline;
+  padding:calc(2.5px*var(--fsx)) 0;border-bottom:1px solid var(--border)}
+#meta .sgtab.v1 .sgr{grid-template-columns:calc(11px*var(--fsx)) minmax(0,1fr)
+  calc(52px*var(--fsx)) calc(16px*var(--fsx)) calc(18px*var(--fsx)) calc(80px*var(--fsx));
+  column-gap:calc(4px*var(--fsx))}
+#meta .sgr:last-child{border-bottom:0}
+#meta .sgr.head{border-bottom:1px solid var(--border2);padding-bottom:calc(2px*var(--fsx))}
+#meta .sgr.head>span{font-size:calc(var(--fs-micro)*.92);color:var(--tx3);
+  opacity:.62;font-weight:400;letter-spacing:.02em}
+#meta .sgr>span{font-family:var(--mono);font-size:calc(var(--fs-micro)*.98);
+  line-height:var(--lh-body);white-space:nowrap;color:var(--tx2);
+  font-variant-numeric:tabular-nums}
+#meta .sgr>.i{color:var(--tx3);opacity:.75;font-size:calc(var(--fs-micro)*.92)}
+#meta .sgr>.sp{min-width:0;overflow:hidden;text-overflow:ellipsis;direction:rtl;
+  text-align:left;unicode-bidi:plaintext;cursor:copy;border-bottom:0}
+#meta .sgr>.sp:hover{color:var(--ac-tx)}
+#meta .sgr>.sz{text-align:right;color:var(--tx3);font-size:calc(var(--fs-micro)*.95)}
+#meta .sgr>.n{text-align:right}
+#meta .sgr>.sd{text-align:right;padding-left:calc(8px*var(--fsx));
+  color:var(--tx3);font-size:calc(var(--fs-micro)*.9)}
+#meta .sgtab.v1 .sgr>.sd{padding-left:0}
+#meta .sgr.head>.n,#meta .sgr.head>.sd{text-align:right}
+/* G2/G3：采样表下的「重绘」窄注。只在有段 denoise≠1 时出现 —— 不占列宽，
+   否则带尺寸的 6 列再加一列会把采样器名挤成省略号。 */
+#meta .sgnote{margin-top:calc(3px*var(--fsx));font-size:calc(var(--fs-micro)*.92);
+  color:var(--tx3);font-family:var(--mono);font-variant-numeric:tabular-nums;
+  line-height:var(--lh-body);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 
 
 /* ---------- 合并（V2.12.x）后的补丁：大图顶栏在「大字号 + 1280 视口」下溢出 ----------

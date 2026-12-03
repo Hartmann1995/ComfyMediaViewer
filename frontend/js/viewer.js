@@ -1190,7 +1190,7 @@ function packSpecRows(items){
 }
 
 /* V8 · 三层检视分段：① 总览（紧凑 EXIF 条）② 生成参数（12 列铭牌矩阵 + 正负提示词 + LoRA）③ 原始数据。 */
-function renderMeta(j,it){
+function renderMetaDarkroom(j,it){
   const m=j.meta||{}, P=j.parsed; let h="";
   /* ① 总览：尺寸 / 大小 / 修改时间收进紧凑 EXIF 信息条，不再占 4 行 */
   const ov=[];
@@ -1304,6 +1304,251 @@ function renderMeta(j,it){
   /* V14：两个复制入口都走 copyText，成功后由它给触发元素一次成功色微反馈 */
   meta.querySelectorAll("a.cp").forEach(a=>a.onclick=()=>copyText(a.dataset.cp, a));
   meta.querySelectorAll(".cpv").forEach(el=>el.onclick=()=>copyText(el.dataset.cp, el));  // 参数逐项点击复制
+}
+
+/* ============================================================
+   详情栏 · 两套皮肤各走各的渲染管线（2026-12-03）
+   ------------------------------------------------------------
+   classic  = 下面这五段是 190e86f 的**冻结副本**（仅函数名加 legacy 前缀，
+              避免和上面的新管线重名）。经典版要改样子请改 CSS，不要动这里 ——
+              它是「保留老 UI」的锚点，一动就不叫保留了。
+   复用的部分：metaTextLines / metaFmtNum / metaRuntimePrompt / hasGenMeta / esc
+              这几个在新旧管线里完全一致，没有复制。
+   darkroom = 上面的 renderMetaDarkroom 起的那套检视栏。
+   分派在最下面的 renderMeta()，调用点（viewer.js / tags.js）都不用改。
+   ============================================================ */
+function legacyMetaFold(title, txt, showCount){
+  if(!txt) return "";
+  const long = metaTextLines(txt) > META_FOLD_LINES;
+  const open = META_FOLD && long;
+  return '<div class="mfold'+(long?(open?" open":""):" short")+'">'
+    +'<div class="mfhd"><span>'+esc(title)+'</span>'
+      +(showCount ? metaCountChip(txt) : "")
+      +(long?'<button type="button" class="mfbtn" data-fold="1">'+(open?"收起":"展开")+'</button>':"")
+    +'</div>'
+    +'<pre class="ptxt">'+esc(txt)+'</pre>'
+    +'<div class="mfact"><a href="javascript:void(0)" class="cp" data-cp="'+esc(txt)+'">复制'+esc(title)+'</a></div>'
+    +'</div>';
+}
+
+function legacyMetaModelBox(list, hash){
+  const row=(o,i)=>{
+    const nm=String(o.name||"");
+    const cp=esc((i===0&&hash)?(nm+" ("+hash+")"):nm);
+    return '<div class="a1row'+(i===0?" first":"")+'">'
+      +'<span class="sno">'+esc(String(o.stage||i+1))+'</span>'
+      +'<span class="nm cpv" data-tip="'+esc(nm+(i===0&&hash?" ("+hash+")":""))+'（点击复制）"'
+        +' data-cp="'+cp+'">'+esc(nm)+'</span>'
+      +(i===0&&hash?'<span class="hs">'+esc(hash)+'</span>':"")
+      +'</div>';
+  };
+  return '<div class="mbx"><div class="lh"><span>模型</span>'
+    +'<span class="cnt">'+list.length+' 段</span></div>'
+    +list.map(row).join("")+'</div>';
+}
+
+function legacyMetaSampTable(list, ambiguous){
+  const sizes=list.map(o=>(o.w&&o.h)?(o.w+"×"+o.h):"");
+  const sizeCol=new Set(sizes).size>1;
+  const cell=v=>(v==null||v==="")?"—":String(v);
+  const head='<div class="sgr head"><span></span><span>采样器</span>'
+    +(sizeCol?'<span class="sz">尺寸</span>':"")
+    +'<span class="n">步</span><span class="n">CFG</span><span class="sd">种子</span></div>';
+  const body=list.map((o,i)=>{
+    const sp=(o.sampler||"")+(o.scheduler?"/"+o.scheduler:"");
+    return '<div class="sgr">'
+      +'<span class="i">'+esc(String(o.stage||i+1))+'</span>'
+      +'<span class="sp" data-tip="'+esc(sp?sp+"（点击复制）":"未读到")+'"'
+        +' data-cp="'+esc(sp)+'">'+esc(cell(sp))+'</span>'
+      +(sizeCol?'<span class="sz">'+esc(cell(sizes[i]))+'</span>':"")
+      +'<span class="n">'+esc(cell(o.steps))+'</span>'
+      +'<span class="n">'+esc(cell(o.cfg))+'</span>'
+      +'<span class="sd cpv" data-tip="点击复制" data-cp="'+esc(cell(o.seed))+'">'
+        +esc(cell(o.seed))+'</span></div>';
+  }).join("");
+  /* G2/G3（2026-12-01）：denoise **不进列**。面板内容宽约 300px，现在已经是
+     5~6 列（带尺寸时 6 列，采样器列只剩 ~92px），再加一列会把采样器名挤成省略号。
+     改成表下一行窄注，只列 denoise≠1 的段 —— hires 第二段 0.55 这类信息不丢，
+     而 t2i 图（全段 denoise=1）一个像素都不变。 */
+  const _dns = list.map((o,i)=>({i:i+1,v:o.denoise}))
+    .filter(o=>o.v!=null && o.v!=="" && Number(o.v)!==1);
+  const note = _dns.length
+    ? '<div class="sgnote">'+_dns.map(o=>'第 '+o.i+' 段 重绘 '+esc(String(o.v))).join(' · ')+'</div>'
+    : "";
+  return '<div class="sgtab'+(sizeCol?" v1":"")+'"><div class="lh"><span>'
+    +(ambiguous?"采样节点（顺序未确定）":"采样链路")+'</span></div>'
+    +head+body+'</div>'+note;
+}
+
+function legacyMetaLoras(list){
+  const items = list.map(x=>{
+    const s0 = String(x||"").trim();
+    const m = /^(.*?)\s*\(([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?)\)$/i.exec(s0);
+    return m ? { n: m[1], s: m[2] } : { n: s0, s: "" };
+  }).filter(o=>o.n);
+  if(!items.length) return "";
+  return '<div class="lorabox">'
+    + '<div class="lh"><span>LoRA</span><span class="cnt">'+items.length+'</span></div>'
+    + items.map(o=>
+        '<div class="lora-row">'
+          + '<span class="lora-nm cpv" data-tip="点击复制" data-cp="'+esc(o.n+(o.s?" ("+o.s+")":""))+'">'+esc(o.n)+'</span>'
+          + (o.s ? '<span class="lora-st">'+esc(o.s)+'</span>' : "")
+          + '<span class="lora-sites">' + ['red', 'com'].map(site=>
+              '<a class="lora-civitai" data-host="civitai.'+site+'" data-name="'+esc(o.n)+'" href="'+esc(loraSearchUrl(o.n, 'civitai.'+site))+'" target="_blank" rel="noopener noreferrer" title="在 C 站查找该 LoRA" aria-label="在 C 站查找该 LoRA">'+(site==='red'?'R':'C')+'</a>').join('') + '</span>'
+        + '</div>').join("")
+    + '</div>';
+}
+
+function renderMetaClassic(j,it){
+  const m=j.meta||{}, P=j.parsed; let h="";
+  /* ① 总览 —— 原来是一行「A ｜ B ｜ C」流水，现在拆成两列对齐 */
+  const info=[["修改时间",fmtTime(it.mtime),""],["大小",fmtSize(it.size),""]];
+  if(it.type==="image"&&m.IHDR) info.push(["尺寸",m.IHDR,""]);
+  if(it.type==="video") info.push(["视频",S.vidInfo||"读取视频信息…","vidinfo"]);
+  h+='<section class="mcard"><div class="k mh">总览</div><dl class="mdl">'
+    +info.map(r=>'<div class="mrow"><dt>'+esc(r[0])+'</dt><dd'+(r[2]?' class="'+r[2]+'"':"")
+      +'>'+esc(r[1])+'</dd></div>').join("")
+    +'</dl></section>';
+  /* ② 生成参数 */
+  if(P){
+    const rows=[];
+    /* 2026-11-03：多段采样流（先底模出图、再换模型精修/放大）要把每段模型都显示出来。
+       单模型图：**一个像素都不变** —— 仍是字段表里的「模型」行（全名 + hash + 点击复制）。
+       多段图：模型升格为独立区块（metaModelBox），采样参数差异用表格承载（metaSampTable）。
+       数据：parsed.models = [{name, stage, ...}]，**后端只在 ≥2 段时才写** ⇒ 单模型图这里
+       拿到的是 undefined，走的分支与旧版完全一致。 */
+    const MDLS=P.models||[];
+    const STAGES=MDLS.length>1?MDLS:null;
+    /* 出不出采样表，三条：① 至少两段读到了参数（否则没得比）；
+       ② 每段都读到了 ⇒ 四者签名全等就**不出表**（沿用字段表那四行，外观不变）；
+       ③ 只要有一段读不到 ⇒ 出表（缺的显示 —），因为「不显示」会被读成「和第一段一样」。 */
+    let needTable=false;
+    if(STAGES){
+      const withP=STAGES.filter(metaStageHas);
+      needTable = withP.length>=2
+        && (withP.length<STAGES.length || new Set(STAGES.map(metaStageSig)).size>1);
+    }
+    if(P.model && !STAGES){
+      const full=P.model+(P.model_hash?` (${P.model_hash})`:"");
+      rows.push(["模型", full,
+        '<span class="cpv" data-tip="点击复制" data-cp="'+esc(full)+'">'+esc(full)+'</span>']);
+    }
+    /* 出图尺寸：`size` 是潜变量源头的基础尺寸（= 写回 EmptyLatentImage 的值），
+       `size_out` 只在链路上真的挂了放大节点时才有。两者不同就把成品标出来 ——
+       只显示基础尺寸会让「1536×864 的图」看着像 1536×864，实际 PNG 是 2304×1296。 */
+    if(P.size) rows.push(["出图尺寸",P.size+(P.size_out&&P.size_out!==P.size?" → "+P.size_out:"")]);
+    /* 出表时这四项由表格按段承载 —— 留着会出现「两套互相矛盾的值」。 */
+    if(!needTable){
+      if(P.sampler) rows.push(["采样器",P.sampler+(P.scheduler?` / ${P.scheduler}`:"")]);
+      if(P.steps!=null) rows.push(["步数",P.steps]);
+      if(P.cfg!=null) rows.push(["CFG",P.cfg]);
+      if(P.seed!=null) rows.push(["Seed",P.seed]);
+      /* G2（2026-12-01）：重绘幅度只在 i2i（≠1）时出现 —— t2i 恒为 1，显示出来
+         只是噪音；多段图这一段由表格下的窄注承载（各段各自的值），因为顶层的
+         P.denoise 只代表主采样器那一段。 */
+      if(P.denoise!=null && Number(P.denoise)!==1) rows.push(["重绘幅度",P.denoise]);
+    }
+    /* Guidance 与 CLIP 跳层挂在条件链上、不按段变化，所以不受 needTable 影响。 */
+    if(P.guidance!=null) rows.push(["Guidance",P.guidance]);
+    if(P.clip_skip!=null) rows.push(["CLIP 跳层",P.clip_skip]);
+    if(P.wfk) rows.push(["工作流",({t2i:"文生图",i2i:"图生图",cn:"ControlNet"}[P.wfk]||P.wfk)]);
+    /* V47（2026-10-08）：LoRA **不再**拼成单行塞进字段表。
+       原来把 loras 用逗号拼成一个字符串值 —— 实测 4 个 LoRA 拼出 179 字符，
+       而面板内容宽仅 ~300px（#side 340px 减内边距），换行成一坨且权重淹没在文本里；
+       ⚠️ 本注释**刻意不写出那个被删掉的拼接表达式**：它含 join/comma 字样，
+          留在注释里会让「源码里不得再拼单行」这类子串断言**假命中**
+          （本项目「注释冒充代码」的老坑，M1 门禁已因此误报过一轮）。
+       更根本的是它走 .mdl 网格（左 70px 字段名），LoRA 被当**单个值**渲染，天然分行不了。
+       改法：升格为独立区块（metaLoras），一条一行 + 权重右锚徽章（见 viewer.css .lorabox 组）。
+       ⚠️ 数据形态：parsed.loras 是 list[str]，元素形如 "名字.safetensors (0.8)" ——
+          权重是**尾部括号里的文本**，不是结构化字段（server.py 的 _strength_fmt 已拍平）。
+          所以这里必须正则回拆，而不是改后端（后端格式被索引/搜索/导出多处依赖，不动）。
+       ⚠️ 正则用**非贪婪 + 锚定结尾**：LoRA 名字本身可能含括号（如 "foo (v2).safetensors (0.8)"），
+          贪婪会把名字里的括号吃掉；`^(.*?)\s*\(([\d.]+)\)$` 只认**最后一组纯数字括号**，
+          且 `([\d.]+)` 限定数字/点，名字里的 "(v2)" 不会误判成权重。 */
+    const loraBox = (P.loras&&P.loras.length) ? legacyMetaLoras(P.loras) : "";
+    let body = rows.length
+      ? '<dl class="mdl">'+rows.map(r=>'<div class="mrow"><dt>'+esc(r[0])+'</dt><dd>'
+          +(r[2]!=null ? r[2]
+            : '<span class="cpv" data-tip="点击复制" data-cp="'+esc(r[1])+'">'+esc(r[1])+'</span>')
+          +'</dd></div>').join("")+'</dl>'
+      : "";
+    /* 模型区块 / 采样表排在字段之后、提示词之前 —— 与定稿时的实物一致
+       （出图尺寸在上，模型与采样链路两块相邻，靠段号上下对应）。 */
+    if(STAGES) body += legacyMetaModelBox(STAGES, P.model_hash);
+    if(STAGES && needTable) body += legacyMetaSampTable(STAGES, P._sampler_order_ambiguous);
+    /* 2026-11-07：正向为空但链路是打标/反推节点 ⇒ 换成「为什么读不到」的说明块
+       （有缓存则附一块明确标注的缓存）；两者都没有时 metaRuntimePrompt 返回空串，
+       与旧行为完全一致。
+       2026-11-08：正向非空但只读到一部分（positive_partial）时，提示块跟在正文后面
+       —— 只显示那半截而不解释，用户会当成全部；标题也标「（不完整）」，免得
+       「复制正向提示词」被当成本图配方拿去重跑。 */
+    const _pTitle = P.positive_partial ? "正向提示词（不完整）" : "正向提示词";
+    body += (P.positive
+        ? legacyMetaFold(_pTitle,P.positive,1)+metaRuntimePrompt(P)
+        : metaRuntimePrompt(P))
+      + legacyMetaFold("负向提示词",P.negative) + loraBox;
+    if(body) h+='<section class="mcard"><div class="k mh">生成参数'
+      +(P.source?' · '+esc(P.source):"")+'</div>'+body+'</section>';
+  }
+  /* ③ 原始数据 */
+  let raw="";
+  const rawKeys=["prompt","workflow"];
+  for(const k of rawKeys){
+    if(m[k]==null) continue;
+    let pretty=m[k];
+    try{ pretty=JSON.stringify(JSON.parse(m[k]),null,2); }catch(e){}
+    raw+='<details><summary>'+k+'（原始 JSON）</summary><pre>'+esc(pretty)+'</pre></details>';
+  }
+  if(m.parameters) raw+='<details><summary>parameters（原始文本）</summary><pre>'+esc(m.parameters)+'</pre></details>';
+  for(const k in m){ if(rawKeys.includes(k)||k==="IHDR"||k==="parameters") continue;
+    raw+='<div class="k">'+esc(k)+'</div><pre>'+esc(String(m[k]).slice(0,2000))+'</pre>'; }
+  if(raw) h+='<section class="mcard"><div class="k mh">原始数据</div>'+raw+'</section>';
+  /* 用 += 而非 =：总览是任何文件都该看到的，不能被一句空态文案冲掉。
+     E5-7（2026-09-23）：**「读失败」与「本来就没有」必须分开说** —— 此前两种情形都打
+     「没有内嵌生成信息」，把「我们读不到」讲成了「这张图本来就没有配方」（与事实相反）。
+     服务端在 png_meta 读失败时登记旁路状态，API 回带 metaError；这里据此换一句话。 */
+  /* 2026-11-08：空态从一行灰字（.row，与「大小 / 修改时间」同级）升格为 .mnote 黄框。
+     理由：这一句是「这张图没有配方」—— 属于**结论**而不是一条元信息，平铺在总览下面
+     会被当成普通字段略过；同一套 .mnote 已在「提示词读不出来的四种成因」里用熟，
+     颜色 / 左边线 / 圆角都走既有令牌，不新增视觉语言。读失败那条同步升级为红框（.bad），
+     保持「同样是读不到」看起来是同一类东西。 */
+  if(!hasGenMeta(j)) h+= (j && j.metaError)
+    ? '<div class="mnote bad"><b>元数据读取失败</b><span class="sub">'+esc(j.metaError)
+      +' —— 文件可能正被其它程序占用，稍后可重试</span></div>'
+    : '<div class="mnote"><b>这张图没有内嵌生成信息</b>'
+      +'<span class="sub">提示词 / 模型 / 参数都不在文件里 —— 截图、二次导出或压缩转发会把它们剥掉</span></div>';
+  meta.innerHTML=h;
+  bindLoraLinks(meta, P);
+  /* 折叠按钮：状态写回全局记忆（切图沿用） */
+  meta.querySelectorAll(".mfbtn").forEach(b=>b.onclick=()=>{
+    const box=b.closest(".mfold"); if(!box) return;
+    const on=box.classList.toggle("open"); META_FOLD=on;
+    b.textContent=on?"收起":"展开";
+    /* 2026-11-07：缓存块是**按字符**折叠的（不靠 max-height），点开要把预览换成全文。
+       别的折叠块没有 data-full，这里取到 null 就跳过 —— 原行为一个字节都不变。 */
+    const pre=box.querySelector("pre[data-full]");
+    if(pre) pre.textContent = on ? pre.dataset.full : pre.dataset.prev;
+  });
+  $("#btnOpen").style.display=m.prompt?"":"none";
+  $("#btnDlWF").style.display=m.prompt?"":"none";
+  // 「复制 prompt」复制的是解析后的正向提示词 → 没有它就别显示（避免给出会报错的死按钮）。
+  const _pos=((P&&P.positive)||"").trim();
+  $("#btnCopy").dataset.cp=_pos;
+  setIcoLabel($("#btnCopy"), "copy", "复制提示词");   /* 批次 B：图标槽从 ICO 取，取代旧的字符勾 */
+  /* 2026-10-31：显隐不再单看「有没有提示词」，还要看详情面板收没收起
+     （面板展开时右侧已有「复制正向提示词」）。mvLbSyncCopy 内部顺带重算顶栏收纳 ——
+     上面刚改过 #btnOpen / #btnDlWF 的 display，多算一次正好把「⋯」同步过来。 */
+  mvLbSyncCopy();
+  /* V14：两个复制入口都走 copyText，成功后由它给触发元素一次成功色微反馈 */
+  meta.querySelectorAll("a.cp").forEach(a=>a.onclick=()=>copyText(a.dataset.cp, a));
+  meta.querySelectorAll(".cpv").forEach(el=>el.onclick=()=>copyText(el.dataset.cp, el));  // 参数逐项点击复制
+}
+
+/* 皮肤分派：只在这一处决定「谁来画详情栏」。 */
+function renderMeta(j,it){
+  const dark = document.documentElement.getAttribute("data-skin")==="darkroom";
+  return dark ? renderMetaDarkroom(j,it) : renderMetaClassic(j,it);
 }
 
 /* ---------------- 缩放：滚轮缩放 / 拖拽平移 / 双击 100% ↔ 适应 ---------------- */

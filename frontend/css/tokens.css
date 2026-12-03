@@ -6,54 +6,84 @@
 
 :root{
   color-scheme:dark;     /* 原生控件（select 下拉等）跟随深色主题渲染 */
-  /* ============ 1. 颜色 · 深色主题（暗房校准中性炭灰） ============ */
-  --bg:#111113;          /* 主背景（最深，零冷蓝偏色） */
-  --panel:#17171A;       /* 卡片 / 模块 / 顶栏 / 侧栏 / 底栏 */
-  --panel2:#1F1F23;      /* 抬升面：控件底色 / 悬停 / 卡片内部分割 */
-  --panel3:#26262A;      /* 悬停加深 / 按下 */
-  --input-bg:#0D0D0F;    /* 输入框、深色内嵌元素 */
-  --sunken:#0D0D0F;      /* 内凹面：占位底 / 破图底（extras.js 用到） */
-  --tip-bg:#242428;      /* 气泡底 */
-  --tip-tx:#EAEAE8;      /* 气泡文字 */
-  --border:#26262A;      /* 标准边框 */
-  --border2:#36363C;     /* 悬停边框 / 强分割 */
-  --tx:#EAEAE8;          /* 主文本 */
-  --tx2:#A6A6A2;         /* 次要文本：路径 / 元数据 / 按钮标签 */
-  --tx3:#90908C;         /* 静默文本：占位符 / 计数 / 说明（全五底 ≥4.70:1 达 WCAG AA） */
-  --d-ac:#2F62D6;        /* 主强调色·底色用途：精准光学蓝，白字实测 5.47:1 达 AA */
-  --d-ac2:#2552BF;       /* 强调色·悬停 / 按下（底色用途，白字 6.91:1） */
-  --d-ac-tx:#8FB0FF;     /* 主强调色·文字/图标用途（全五底 ≥7.05:1） */
-  --d-ac2-tx:#A9C3FF;    /* 强调色文字·次要 / 悬停态文字 */
+  /* ============ 1. 颜色 · 深色主题（规范 2.1~2.4） ============ */
+  --bg:#12141A;          /* 主背景（最深） */
+  --panel:#181B24;       /* 卡片 / 模块 / 顶栏 / 侧栏 / 底栏 */
+  --panel2:#1F222C;      /* 抬升面：控件底色 / 悬停 / 卡片内部分割 */
+  --panel3:#262B38;      /* 悬停加深 / 按下 */
+  --input-bg:#0F1116;    /* 输入框、深色内嵌元素 */
+  --sunken:#0F1116;      /* 内凹面：占位底 / 破图底（extras.js 用到） */
+  /* 提示气泡（V31 第①步）：浮层配色**独立成令牌** —— 与 --panel3 值相同但语义不同
+     （气泡是浮在最上层的临时层，V20 主题包要能单独调它），深 / 亮各一套。
+     对比度实算（门禁双向实测）：深色 --tip-tx(#E4E7EB) 压 --tip-bg(#262B38) = 11.40:1；
+     亮色 --tip-tx(#FFFFFF) 压 --tip-bg(#161A22) = 17.43:1，均达 WCAG AA（>=4.5:1）。 */
+  --tip-bg:#262B38;      /* 气泡底 */
+  --tip-tx:#E4E7EB;      /* 气泡文字 */
+  --border:#2A2F3C;      /* 标准边框 */
+  --border2:#3A4152;     /* 悬停边框 / 强分割 */
+  --tx:#E4E7EB;          /* 主文本 */
+  --tx2:#A1A7B3;         /* 次要文本：路径 / 元数据 / 按钮标签 */
+  --tx3:#8A93A3;         /* 静默文本：占位符 / 计数 / 说明（V2.9.2：#727A8A 对比度仅约 4.0:1，提到 ~5.0:1 达 WCAG AA） */
+  /* ⚠️ 深色调色板先落成**不被主题覆盖的锚点** --d-*，--ac* 在深色段只是别名。
+     为什么不能直接写「--s-ac-tx:var(--ac2-tx)」了事：自定义属性在**同一个元素上**
+     按层叠后的值消解 —— 亮色主题在 html 上把 --ac2-tx 改深，#s-ac-tx 会跟着变深，
+     于是固定深色区（#cmp / #vidBar）拿到的是亮色取值（2026-10-18 实测：本该 #94B8FA，
+     实际 #254FBC）。锚点只有写成字面量才真的「亮色主题下不动」。 */
+  --d-ac:#3B6BE0;        /* 主强调色·底色用途：按钮底 / 分页选中 / 选中块
+                            （取深值，保证白字压上去达 WCAG AA 4.5:1。现值实测 4.81 达标；
+                             注释里的 4.49 是换色前的 #306CFC，别照它去"修"一个已经达标的值） */
+  --d-ac2:#2F5FD0;       /* 强调色·悬停 / 按下（底色用途）。深色主题里悬停取【更深】而非更亮：
+                            亮度本就逼近「白字达标」的上限，再亮白字就掉到 AA 以下 */
+  --d-ac-tx:#7CA6F5;     /* 主强调色·文字/图标用途（键名 / 选项卡 / 链接 / 图标）。
+                            ⚠️ 与 --ac 分开的原因：底色要够深才压得住白字，文字要够亮才看得清，
+                            同一个值满足不了两头（实测 #306CFC 白字 4.49、当文字 3.83，两边都不达标） */
+  --d-ac2-tx:#94B8FA;    /* 强调色文字·次要 / 悬停态文字 */
   --ac:var(--d-ac); --ac2:var(--d-ac2);
   --ac-tx:var(--d-ac-tx); --ac2-tx:var(--d-ac2-tx);
-  /* C2-P1-1：强调色派生一律经 color-mix 从 --ac / --d-ac 现算，不写裸 RGB 三元组，
-     确保切换 5 套强调色时所有半透明选中/光晕/焦点派生自动联动。 */
-  --ac-soft:color-mix(in srgb,var(--ac) 14%,transparent);
-  --ac-a45:color-mix(in srgb,var(--ac) 35%,transparent);
-  --glass-edge-dark:0 0 0 transparent;
-  --select-chev-dark:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%2390908C' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5 6 7.5 9 4.5'/%3E%3C/svg%3E");
-  --surface-glass:rgba(24,24,28,.96);
+  /* C2-P1-1（2026-10-18）：强调色的**唯一真相来源**就是上面四个 --ac* 值。
+     所有「同一色相 + 不同 alpha」的派生色一律用 color-mix 从 --ac 现算，不再写裸 RGB 三元组 ——
+     此前 20 处裸字面量（--ac-soft / --tl-ring / --ring-soft / --s-active / --s-ac-soft /
+     --brand-grad / --glow-ac / --s-ac…）在换强调色时会漏改，且**深色段与亮色段行为分叉**：
+     亮色段的 --s-active / --s-ac-soft 本来就写的是 var(--ac-soft)（自动跟随），深色段却是裸值。
+     color-mix 在本项目已有先例（dialogs.css 的热力条分级），不是新引入的语法。 */
+  --ac-soft:color-mix(in srgb,var(--ac) 16%,transparent);
+  --ac-a45:color-mix(in srgb,var(--ac) 45%,transparent);   /* 品牌方块光晕 */
+  --glass-edge-dark:inset 0 1px 0 rgba(255,255,255,.07);
+  --select-chev-dark:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%238A93A3' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5 6 7.5 9 4.5'/%3E%3C/svg%3E");
+  --surface-glass:color-mix(in srgb,var(--panel2) 82%,transparent);
   --glass-edge:var(--glass-edge-dark);
-  --hairline:color-mix(in srgb,var(--border) 72%,transparent);
-  --sel-glow:color-mix(in srgb,var(--ac) 18%,transparent);
+  --hairline:color-mix(in srgb,var(--border) 68%,transparent);
+  --sel-glow:color-mix(in srgb,var(--ac) 28%,transparent);
   --select-chev:var(--select-chev-dark);
   --on-ac:#FFFFFF;       /* 强调色上的文字 */
-  --gold:#E2BE68;        /* 收藏星标 */
-  --hov:rgba(255,255,255,.045);
-  --prs:rgba(255,255,255,.085);
-  --code-bg:#0D0D0F; --code-tx:#C8C8C4;
-  --dir-grad:#1A1A1E;    /* 目录卡片哑光底 */
+  --gold:#E8C46A;        /* 收藏星标（规范未定义，沿用项目语义） */
+  --hov:rgba(255,255,255,.05);
+  --prs:rgba(255,255,255,.09);
+  --code-bg:#0F1116; --code-tx:#C2CFDC;
+  --dir-grad:#1B2030;    /* 目录卡片渐变底 */
   --canvas:#000;         /* 图片画布：纯黑，保证看图取色准 */
-  --card-letterbox:#141417;
-  --lb-bg:rgba(9,9,11,.985);             /* 大图区底色 */
-  --cmp-bg:rgba(10,10,12,.99);
-  --lb-top-bg:rgba(19,19,22,.96);        /* 大图顶栏底色 */
-  --stage-glow:0 0 44px rgba(0,0,0,.55); /* 大图图片投影 */
-  --ovl-chip-bg:rgba(var(--ovl-rgb),.74);   /* 压在图片上的小胶囊底 */
-  --err-fill:#261514;
-  --tl-line:#34343A;
+  /* B1（2026-10-31 · UI 审查 1）：缩略图留边从 --canvas 里**拆出来**。
+     问题：object-fit:contain 的缩略图留边也用 --canvas(=纯黑)，一屏 20+ 张卡里
+     横图竖图各留一条粗黑边，远看像"一排大小不一的黑相框"——这是首屏最刺眼的观感问题。
+     判据：--canvas 的纯黑是「大图区取色准」的硬需求，缩略图根本不用来取色，
+     一个令牌绑两个语义，改哪个都会误伤另一个。
+     取值：#15181F —— 落在 --bg(#12141A) 与 --panel(#181B24) 之间。
+     比纯黑亮足够多（黑框感消失），又比卡片底略暗（图片区在卡内轻微内凹、边界不糊）。 */
+  --card-letterbox:#15181F;
+  --lb-bg:rgba(8,9,12,.985);             /* 大图区底色（V2.7：亮色主题下转浅灰） */
+  /* 对比页 #cmp 容器底色（批次 A · U5 收口）：此前写死在 viewer.css，
+     而同作用域的内部令牌早已在下方「固定深色区」整组重映射 ⇒ 口径不一致。
+     取值仍是近黑（对比页刻意不跟随亮色主题：并排看图取色更准）。 */
+  --cmp-bg:rgba(10,11,14,.99);
+  --lb-top-bg:rgba(18,20,26,.94);        /* 大图顶栏底色（V2.7：亮色主题下改白） */
+  --stage-glow:0 0 44px rgba(0,0,0,.55); /* 大图图片投影（亮底上改用浅投影） */
+  --ovl-chip-bg:rgba(var(--ovl-rgb),.72);   /* 压在图片上的小胶囊底（如缩放角标） */
+  --err-fill:#2A1614;
+  /* 时间轴（V2.8.5）：竖轴强调条 / 时间点圆点 / 右侧日期索引栏宽度。
+     硬编码颜色在浅色模式下会看不见，所以这里定义 + 亮色段重映射。 */
+  --tl-line:#3A4152;
   --tl-dot:var(--ac-tx);
-  --tl-ring:color-mix(in srgb,var(--ac) 18%,transparent);
+  --tl-ring:color-mix(in srgb,var(--ac) 20%,transparent);
   --tl-index-w:calc(104px*var(--fsx));
   --tl-rail-w:calc(var(--sp-3) + 8px*var(--fsx) + var(--sp-2));  /* V29 时间轴左侧竖轴轨道宽 */
   /* 批次 D：两个偏置量本身变令牌（照 V25「消灭半令牌」的做法）——
@@ -83,8 +113,8 @@
      此前 6 处裸色，亮色主题下还要各写一遍覆盖规则。收进令牌后覆盖规则直接删掉，
      因为自定义属性会继承到 ::-webkit-scrollbar 伪元素。
      不直接引用 --border2：滚动条由系统绘制，取值沿用既有观感更稳。 */
-  --sb-thumb:#36363C;
-  --sb-thumb-hover:#4A4A52;
+  --sb-thumb:#3A4152;
+  --sb-thumb-hover:#4A5265;
 
   /* ============ 1d. 叠层色 · 压在图片 / 画布上的元素（V25） ============
      这一组**刻意不跟主题**：它们底下是照片或画布，不是 UI 面板。
@@ -245,8 +275,8 @@
   --r-pill:999px;  /* 胶囊：搜索框 / chips / 角标 */
   /* 卡片层刻度（UI-03 · 2026-10-23）：只服务 .card。
      为什么不直接改 --r-lg —— 它同时被菜单 / 面板 / 小卡片共用，改一处会连带改掉十几处形状。 */
-  --card-r:calc(6px*var(--fsx));    /* 暗房印样片框圆角：收敛大圆角，减少对构图四角的裁切感 */
-  --card-line:#222226;              /* 卡片静止描边：光学中性细线 */
+  --card-r:calc(10px*var(--fsx));   /* 卡片圆角：8 → 10（配合 1px 描边，圆角要略大才不显锐） */
+  --card-line:#232733;              /* 卡片静止描边：压 --panel 1.16:1、压 --bg 1.25:1（看得出卡在哪，又不成表格框） */
   --h-ctl:calc(28px*var(--fsx));       /* 标准控件高度 */
   --h-ctl-sm:calc(24px*var(--fsx));    /* 紧凑控件 */
   --top-h:calc(38px*var(--fsx));       /* 顶栏高度（V2.7 调整：64→44→38，压薄头部） */
@@ -305,10 +335,18 @@
 
   /* ============ 5b. 视觉特效（V24） ============
      模糊 / 品牌渐变 / 强调光晕 —— 这三样此前只差没进体系，换一次配色要手工翻 5 个文件。 */
-  --blur-md:0px;   /* 去毛玻璃：浮层改用高不透明哑光面板，避免彩图透底发脏 */
-  --blur-lg:0px;
-  --brand-grad:var(--d-ac);  /* C2-P1-1：品牌主色由 --d-ac 派生，随强调色切换联动 */
-  --glow-ac:none;
+  --blur-md:6px;   /* 菜单 / 视频条：要透出背后画面，但不能糊到读不清字 */
+  --blur-lg:8px;   /* 批量条：浮在网格之上，透得比菜单更多一些 */
+  --brand-grad:linear-gradient(135deg,var(--d-ac),var(--d-ac2));
+  /*  ↑ 品牌方块渐变（侧栏品牌块 / 桌面壳标题栏方块）。
+       C2-P1-1：此前写死 #3B6BE0 → #2A55C8，换强调色不会跟随（本令牌的注释本身就写着
+       「换强调色时不必手工同步这处 RGB」，但值是裸字面量 ⇒ 注释与实现不符）。现改为从
+       --ac / --ac2 派生：**跟随强调色，但仍不跟随主题**是做不到的（--ac 本身随主题变），
+       所以这里承认它会随主题走一档 —— 亮色主题下 --ac 更深（#2F5FD0），品牌块随之略深，
+       与「强调色 = 品牌色」的语义一致。
+       ⚠️ 桌面壳页有一份**同名副本**（`tauri-app/frontend/style.css:16`，跨源 iframe 读不到本文件），
+          改这里必须同步改那边 —— 壳内只有深色，那边同步为 var(--ac) 派生即可。 */
+  --glow-ac:0 2px 10px var(--ac-a45);
   /*  ↑ 品牌方块投影 = 强调色光晕。不跟主题：方块本身是品牌标识，亮色主题下也是同一块深蓝。
        单独成令牌是为了「换强调色时不必手工同步这处 RGB」。 */
   /* P1-30（2026-09-20）· 阴影刻度自检：
@@ -380,22 +418,30 @@
   --bar-err:inset 3px 0 0 var(--err);
 
   /* ============ 6. 字体 ============ */
-  --font:"Segoe UI Variable Text","Segoe UI","PingFang SC","Microsoft YaHei UI","Microsoft YaHei",system-ui,-apple-system,sans-serif;
-  --mono:"Cascadia Mono","JetBrains Mono",Consolas,monospace;
+  --font:Inter,"Segoe UI",Roboto,"Helvetica Neue","Microsoft YaHei",system-ui,-apple-system,sans-serif;
+  --mono:Consolas,"Cascadia Mono",monospace;
+  /* 数字排版（V2.9.2 U7）：tabular=等宽数字（1 与 8 同宽），lining=等高数字（不降基线）。
+     计数 / 统计用它后纵向可对齐、位数变化时不左右跳；字体不支持时自动回退，不破坏布局。
+     用法：font-variant-numeric:var(--num)（不要再写死 tabular-nums）。 */
   --num:tabular-nums lining-nums;
   --fsx:1;             /* 全局字号缩放（左栏「字体大小」滑块，1=默认） */
 
-  /* ============ 7. 固定深色侧栏（光学中性炭灰） ============ */
-  --s-bg:#17171A;      /* 侧栏底 */
-  --s-panel:#1F1F23;   /* 侧栏控件 / 悬停 */
-  --s-active:color-mix(in srgb,var(--d-ac) 13%,transparent);
-  --s-border:#26262A; --s-border2:#36363C;
-  --s-tx:#EAEAE8; --s-tx2:#A6A6A2; --s-tx3:#90908C;
-  /* C2-P1-1：固定深色侧栏与对比页/视频条均锚定深色强调基准 --d-*，不写裸字面量，
-     确保 5 套强调色在深色区与亮色区同源联动（且 9211558 的 --s-ac-tx 保持亮字可读）。 */
-  --s-ac:var(--d-ac-tx); --s-ac2:var(--d-ac); --s-ac-soft:color-mix(in srgb,var(--d-ac) 16%,transparent);
+  /* ============ 7. 固定深色侧栏（项目既有设计：侧栏始终深色） ============ */
+  --s-bg:#181B24;      /* 侧栏底 */
+  --s-panel:#1F222C;   /* 侧栏控件 / 悬停 */
+  /* --s-panel2 已删除（V2.13.0 优化批 1）：原文取值与 --panel3 完全一致（#262B38），
+     唯一引用点是 #cmp/#vidBar 亮色块里那条冗余映射 `--panel3:…`，随该块一并清理。 */
+  --s-active:color-mix(in srgb,var(--d-ac) 14%,transparent);
+  --s-border:#2A2F3C; --s-border2:#3A4152;
+  --s-tx:#E4E7EB; --s-tx2:#A1A7B3; --s-tx3:#8A93A3;
+  /* C2-P1-1：深色段此前是裸值（--s-ac:#7CA6F5 / --s-ac2:#3B6BE0 / --s-ac-soft:rgba(59,107,224,.18)），
+     而亮色段同名令牌写的是 var(--ac*)（见下方 #left 作用域）⇒ 换强调色时亮色跟随、深色不跟随。
+     现在两侧同源：@dark 引用**深色锚点** --d-*（不是 --ac*！见上面第 27 行那段说明：
+     引用 --ac* 会被亮色主题在同一元素上带深，固定深色区就失真了），
+     @light 由 #left / #leftTgl 作用域重映射到亮色 --ac* 族。 */
+  --s-ac:var(--d-ac-tx); --s-ac2:var(--d-ac); --s-ac-soft:color-mix(in srgb,var(--d-ac) 18%,transparent);
   --s-ac-tx:var(--d-ac2-tx); --s-ac2-tx:var(--d-ac-tx);
-  --s-chip:rgba(255,255,255,.07);   /* 侧栏计数底 */
+  --s-chip:rgba(255,255,255,.08);   /* 侧栏计数胶囊底（亮色下反转为深色叠色） */
 
   /* ============ 8. 层级刻度（V5） ============
      全站 z-index 的唯一来源。**新写浮层必须从下面挑一档，禁止再写裸数字。**
@@ -459,38 +505,68 @@ html[data-theme="light"]{
      负控实证：临时改成乙值 → 门禁从 31 PASS / 0 FAIL 变 29 / 2（--gold 2.90、--tx3 4.21）。
      真要拉开面层级，只能抬亮 panel2 或重配 tx3 / gold，**不要再动 panel3**。
      判据在 tests/contrast_wcag_check.py 的两条「静态令牌 × 五底求最差」断言里。 */
-  --bg:#F4F4F1; --panel:#FFFFFF; --panel2:#ECECE8; --panel3:#E2E2DD;
-  --surface-glass:rgba(255,255,255,.97);
-  --glass-edge:0 0 0 transparent;
-  --hairline:color-mix(in srgb,var(--border) 82%,transparent);
-  --sel-glow:color-mix(in srgb,var(--ac) 16%,transparent);
-  --select-chev:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%235C5C58' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5 6 7.5 9 4.5'/%3E%3C/svg%3E");
-  --input-bg:#F0F0EC; --sunken:#E7E7E2;
-  --tip-bg:#18181A; --tip-tx:#FFFFFF;
-  --border:#E2E2DD; --border2:#CECEC7;
-  --card-line:#E6E6E1;
-  /* 暗房暖档案纸亮色 5 底（panel/bg/panel2/panel3/sunken）全量对比度实测：
-     --tx3(#5C5C58) 对最深面 panel3(#E2E2DD) ≥ 5.19:1，--warn-tx(#855A0E) ≥ 4.66:1，全部达 WCAG AA。 */
-  --tx:#18181A; --tx2:#575754; --tx3:#5C5C58;
-  --ac:#2653BF; --ac2:#1E44A3;
-  --ac-soft:color-mix(in srgb,var(--ac) 10%,transparent);  /* C2-P1-1：亮色选中淡底由 --ac 现算 */
-  --ac-tx:#2653BF; --ac2-tx:#1E44A3;
+  --bg:#F4F6FA; --panel:#FFFFFF; --panel2:#EDF0F6; --panel3:#E1E6F0;
+  --surface-glass:color-mix(in srgb,var(--panel) 88%,transparent);
+  --glass-edge:inset 0 1px 0 rgba(255,255,255,.75);
+  --hairline:color-mix(in srgb,var(--border) 78%,transparent);
+  --sel-glow:color-mix(in srgb,var(--ac) 22%,transparent);
+  --select-chev:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%235E6674' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5 6 7.5 9 4.5'/%3E%3C/svg%3E");
+  --input-bg:#F4F6FA; --sunken:#E8EBF2;
+  --tip-bg:#161A22; --tip-tx:#FFFFFF;      /* 提示气泡（V31 第①步）：亮色走深底浅字，与面板拉开层次 */
+  --border:#E2E6EF; --border2:#CFD6E4;
+  --card-line:#E6EAF2;   /* UI-03：亮色卡片静止描边（压白卡 1.14:1、压 #F4F6FA 底 1.09:1） */
+  --tx:#161A22; --tx2:#5A6272; --tx3:#5E6674;
+  /* V19（2026-09-18）：亮色 --tx3 原为 #767E8E —— 压在白底上只有 **4.08:1**，低于 AA 的 4.5:1。
+     深色那份在 V2.9.2 就修过了（见本文件上方 --tx3 的注释），亮色这份当时漏了。
+     改为 #646C7A：白底 5.29:1、浅灰面板 4.89:1，两个底都留有余量。
+     C1（2026-12-01）：V19 那轮只验了 --bg / --panel 两个底，**漏了 --panel3**（全站悬停/选中底）
+     —— #646C7A 压 #E1E6F0 只有 **4.23:1**，低于 4.5。计数/说明文字在 hover 行上正好落在这一档。
+     改为 #5E6674：白底 5.79:1、--bg 5.35、--panel2 5.07、--panel3 **4.62**、--sunken 4.85，全档达标。
+     代价：与 --tx2(#5A6272) 的层次差从 0.78 收到 0.32（同为灰阶，白底 5.79 vs 6.13）。
+     这是"静默文本必须先满足 AA"的必然结果 —— 不要再为了拉开层次把它提亮回去。 */
+  --ac:#2F5FD0; --ac2:#254FBC;
+  --ac-soft:color-mix(in srgb,var(--ac) 12%,transparent);   /* C2-P1-1：亮色 alpha 档不同，仍由 --ac 现算 */
+  /* 亮色主题里 --ac 本身就够深（对白卡 5.72:1），底色与文字两用途可共用；
+     --ac2 特意取得【比 --ac 更深】：它当悬停色，浅底上悬停要变深才看得清
+     （现状 --ac2 反而更亮，导致面板/面包屑/标签建议等 10 处文字只有 2.97:1） */
+  --ac-tx:#2F5FD0; --ac2-tx:#254FBC;
   --on-ac:#FFFFFF;
-  --gold:#9E6E08;
-  --hov:rgba(20,20,18,.045); --prs:rgba(20,20,18,.085);
-  --code-bg:#F0F0EC; --code-tx:#2C2C2A;
-  --dir-grad:#F2F2EE; --canvas:#DEDED8; --err-fill:#FDECEA;
-  --card-letterbox:#EAEAE5;
-  --lb-bg:#ECECE8;
-  --stage-glow:0 6px 22px rgba(20,20,18,.14);
-  --ovl-chip-bg:rgba(255,255,255,.88);
+  /* C1（2026-12-01）：收藏星标是**非文字图形**，适用 WCAG 1.4.11 的 3:1，不是 4.5:1。
+     原 #C08A12 压 --bg 只有 2.82 —— 连 3:1 都不到，星标在白卡和浅灰底上都发糊。
+     候选 #B07A0F 在 --bg / --panel 达标（3.44 / 3.73），但压 --panel3 只有 **2.98**（卡片刻 hover 时
+     星标就落在这一档）—— 所以没取它，改取 #A8760A：全底 ≥3.19（bg 3.69 / panel 3.99 /
+     panel2 3.50 / panel3 3.19 / sunken 3.34）。深色那份 #E8C46A 压深底 10.99，无需改。 */
+  --gold:#A8760A;
+  --hov:rgba(16,18,24,.05); --prs:rgba(16,18,24,.09);
+  --code-bg:#F4F6FA; --code-tx:#2A3A4A;
+  --dir-grad:#EAEEF7; --canvas:#DCDEE4; --err-fill:#FDECEA;
+  /* 亮色留边：原 --canvas(#DCDEE4) 是偏灰的，白卡里一片灰框。
+     取 --panel2(#EDF0F6)：比卡片纯白略暗（图边界仍可见），又轻到不像"框"。 */
+  --card-letterbox:#EDF0F6;
+  --lb-bg:#EDF0F6;                       /* 大图区底色：浅灰画布，白图也看得出边界 */
+  --stage-glow:0 6px 22px rgba(16,18,24,.16);
+  --ovl-chip-bg:rgba(255,255,255,.86);
+  /* A4（2026-10-30 · UI 美化 A 组）：亮色主题下压图元素**不换底色** —— 底下是照片不是面板，
+     白字必须始终压得住（这条原则见上方 --ovl-* 组的说明，不要推翻）。
+     这里只把渐变的 62% 锚点降一档（.72 → .66）：亮色界面本身是浅灰底，
+     同一档压暗在白卡/浅底上会显得比深色主题更重。最底边仍由 --cap-veil-deep(.88) 兜底。
+     ⚠️ 这个值同样是实机对比度订正的：第一版 .58 时纯白图上白字只有 **3.54:1**（低于 AA）。 */
   --cap-veil:rgba(var(--ovl-rgb),.66);
-  --ok:#2A7B44;  --ok-tx:#226A38;  --ok-bg:rgba(42,123,68,.11);   --ok-bd:rgba(42,123,68,.38);
-  --warn:#946612;--warn-tx:#855A0E;--warn-bg:rgba(148,102,18,.11);--warn-bd:rgba(148,102,18,.38);
-  --err:#C7352A; --err-tx:#B52D23; --err-bg:rgba(199,53,42,.10);  --err-bd:rgba(199,53,42,.36);
-  --err-2:#A3281F;
+  /* 状态色（V23）：亮色主题才是真正必须分叉的地方 ——
+     原值当文字压在浅底上全部不达标（实测 @app 背景 #F4F6FA）：
+       --ok 3.99 / --warn 4.24 / --err 4.44，AA 要求 4.5。
+     所以 -tx 各自压深到刚好达标（ok 4.83 / warn 4.80 / err 4.82）。
+     底色用途的 --ok/--warn/--err 保持原值不变（圆点 / 进度条 / 色带都还是它们）。 */
+  --ok:#2F8A4C;  --ok-tx:#2A7B44;  --ok-bg:rgba(47,138,76,.12);   --ok-bd:rgba(47,138,76,.40);
+  --warn:#9A6D15;--warn-tx:#8F6514;--warn-bg:rgba(154,109,21,.12); --warn-bd:rgba(154,109,21,.40);
+  --err:#D13B2E; --err-tx:#C7382C; --err-bg:rgba(209,59,46,.10);   --err-bd:rgba(209,59,46,.38);
+  /* 危险色悬停：浅底上必须**更深**才看得出悬停（深色主题那边是更亮）。 */
+  --err-2:#B02F24;
+  /* 危险色实心底上的文字：浅色主题下 --err 已经是深红 #D13B2E，
+     再压深棕黑只有 4.01:1（不达标）—— 必须翻成白字，4.80:1。
+     这是 V23 顺带修掉的一个真实可访问性缺陷（回收站角标 / 危险实心按钮）。 */
   --on-err:#FFFFFF;
-  --sb-thumb:#C6C6BF; --sb-thumb-hover:#AEAEA6;
+  --sb-thumb:#C6CDDA; --sb-thumb-hover:#AEB7C8;
   /* 亮底上同色系文本压深，保持 4.5:1 以上对比度 */
   /* ⚠️ **P1-23（2026-09-20）**：这里原为 Tailwind **600 档**（#15803D 等），配合下方
      `-bg` 未被亮色覆盖的深色取值，组合实测只有 **4.24:1**（AA 要求 4.5）。
@@ -514,39 +590,39 @@ html[data-theme="light"]{
   --mask-strong:rgba(16,18,24,.62);
   --mask-normal:rgba(16,18,24,.42);
   --mask-drawer:rgba(16,18,24,.46);
-  --tl-line:#CECEC7; --tl-ring:color-mix(in srgb,var(--ac) 16%,transparent);
-  --sh-1:0 1px 2px rgba(20,20,18,.06), 0 2px 8px rgba(20,20,18,.05);
-  --sh-2:0 8px 24px rgba(20,20,18,.12);
-  --sh-3:0 18px 52px rgba(20,20,18,.18);
-  --sh-tl-head:0 2px 10px rgba(20,20,18,.12);
-  --sh-drawer:-10px 0 26px rgba(20,20,18,.14);
-  --sh-xs:0 1px 2px rgba(20,20,18,.09);
-  --sh-drawer-side:0 0 40px rgba(20,20,18,.16);
+  --tl-line:#CFD6E4; --tl-ring:color-mix(in srgb,var(--ac) 16%,transparent);   /* --tl-dot 基值 var(--ac-tx) 在亮色下自动等于 #2F5FD0，无需再覆盖 */
+  --sh-1:0 1px 2px rgba(16,18,24,.06), 0 2px 8px rgba(16,18,24,.05);
+  --sh-2:0 8px 24px rgba(16,18,24,.14);
+  --sh-3:0 18px 60px rgba(16,18,24,.20);
+  --sh-tl-head:0 2px 10px rgba(16,18,24,.14);
+  --sh-drawer:-10px 0 26px rgba(16,18,24,.16);
+  --sh-xs:0 1px 2px rgba(16,18,24,.10);
+  --sh-drawer-side:0 0 40px rgba(16,18,24,.18);
 }
 
 html[data-accent="violet"]{
-  --d-ac:#6E52D4; --d-ac2:#5D42BF; --d-ac-tx:#B5A2FF; --d-ac2-tx:#C9BBFF;
+  --d-ac:#7C5CE6; --d-ac2:#6A48D8; --d-ac-tx:#B39DFF; --d-ac2-tx:#C7B8FF;
 }
 html[data-accent="emerald"]{
-  --d-ac:#1B7A62; --d-ac2:#14634E; --d-ac-tx:#5BC4A8; --d-ac2-tx:#7DD6BE;
+  --d-ac:#1B855B; --d-ac2:#15704C; --d-ac-tx:#4ED49B; --d-ac2-tx:#74E2B2;
 }
 html[data-accent="amber"]{
-  --d-ac:#9E600A; --d-ac2:#854E06; --d-ac-tx:#E5A94C; --d-ac2-tx:#F0C178;
+  --d-ac:#A86208; --d-ac2:#8F5205; --d-ac-tx:#F2B44B; --d-ac2-tx:#F7C978;
 }
 html[data-accent="rose"]{
-  --d-ac:#BA3A62; --d-ac2:#A12E53; --d-ac-tx:#EF86A6; --d-ac2-tx:#F5A4BC;
+  --d-ac:#C93B6B; --d-ac2:#B22E5B; --d-ac-tx:#F484A8; --d-ac2-tx:#F8A3BF;
 }
 html[data-theme="light"][data-accent="violet"]{
-  --ac:#5D42BF; --ac2:#4D34A8; --ac-tx:var(--ac); --ac2-tx:var(--ac2);
+  --ac:#6644CC; --ac2:#5535B8; --ac-tx:var(--ac); --ac2-tx:var(--ac2);
 }
 html[data-theme="light"][data-accent="emerald"]{
-  --ac:#156652; --ac2:#0F5241; --ac-tx:var(--ac); --ac2-tx:var(--ac2);
+  --ac:#15734E; --ac2:#105E3F; --ac-tx:var(--ac); --ac2-tx:var(--ac2);
 }
 html[data-theme="light"][data-accent="amber"]{
-  --ac:#8C5006; --ac2:#734004; --ac-tx:var(--ac); --ac2-tx:var(--ac2);
+  --ac:#945406; --ac2:#7B4504; --ac-tx:var(--ac); --ac2-tx:var(--ac2);
 }
 html[data-theme="light"][data-accent="rose"]{
-  --ac:#A82C54; --ac2:#8E2245; --ac-tx:var(--ac); --ac2-tx:var(--ac2);
+  --ac:#B82B5A; --ac2:#9C214A; --ac-tx:var(--ac); --ac2-tx:var(--ac2);
 }
 
 /* ---------- 固定深色区域：对比页 / 视频条 ----------
@@ -562,7 +638,10 @@ html[data-theme="light"] #vidBar{
   --input-bg:var(--s-panel);
   color-scheme:dark;
   --ac:var(--d-ac); --ac2:var(--d-ac2); --ac-soft:color-mix(in srgb,var(--ac) 16%,transparent);
-  /* 固定深色区沿用 --s-ac-tx（与 origin/main 9211558 保持一致，避免亮色主题下对比页强调文字变暗） */
+  /* 固定深色区必须用 --s-* 那套（文字色 #94B8FA，比 --d-ac-tx 的 #7CA6F5 更亮）。
+     PR #3 曾顺手换成 --d-ac-tx，对比页/视频条在亮色主题下强调文字随之变暗，
+     被 accent_theme_check 第 3 组抓出。--s-ac-tx 本身即 var(--d-ac2-tx)，
+     所以 5 套强调色依然联动，不存在「换回 --s-* 就不跟随预设」的问题。 */
   --ac-tx:var(--s-ac-tx); --ac2-tx:var(--s-ac2-tx);
   --ring-solid:var(--ac);
   --ring-soft:color-mix(in srgb,var(--ac) 38%,transparent);
@@ -576,15 +655,18 @@ html[data-theme="light"] #vidBar{
 /* 对比页 / 视频条即使在亮色主题下也保持深色（并排看图取色更准） */
 html[data-theme="light"] #cmp,
 html[data-theme="light"] #vidBar{
-  --panel:#17171A; --panel2:#1F1F23; --panel3:#26262A;
-  --surface-glass:rgba(24,24,28,.96);
+  --panel:#181B24; --panel2:#1F222C; --panel3:#262B38;
+  --surface-glass:color-mix(in srgb,var(--panel2) 82%,transparent);
   --glass-edge:var(--glass-edge-dark);
   --select-chev:var(--select-chev-dark);
-  --border:#26262A; --border2:#36363C;
-  --tx:#EAEAE8; --tx2:#A6A6A2; --tx3:#90908C;
-  --code-bg:#0D0D0F; --code-tx:#C8C8C4; --canvas:#000;
-  --card-letterbox:#141417;
-  --cmp-bg:rgba(10,10,12,.99);
+  --border:#2A2F3C; --border2:#3A4152;
+  --tx:#E4E7EB; --tx2:#A1A7B3; --tx3:#8A93A3;
+  --code-bg:#0F1116; --code-tx:#C2CFDC; --canvas:#000;
+  --card-letterbox:#15181F;   /* B1：与深色主题同值 —— 固定深色区里也保持一致 */
+  /* U5 收口：容器底色也**显式**声明为深色 —— 让「对比页恒深色」这条语义可读，
+     而不是靠「没在这里写所以落在 :root 的近黑值上」这种隐式行为。
+     （--lb-* 不在此列：#lb 是跟随主题的区域，见下方单独一段。） */
+  --cmp-bg:rgba(10,11,14,.99);
 }
 
 
@@ -612,7 +694,7 @@ html[data-theme="light"] #leftTgl{
      --lb-top-bg  #lb-top 底色（viewer.css 引用）
      --ovl-chip-bg / --stage-glow 见 :root 与亮色根作用域，无需在此重复 */
 html[data-theme="light"] #lb{
-  --lb-bg:#ECECE8;      /* 暖灰画布：白底图也看得出边界 */
+  --lb-bg:#EDF0F6;      /* 浅灰画布：白底图也看得出边界 */
 }
 html[data-theme="light"] #lb-top{
   --lb-top-bg:#FFFFFF;

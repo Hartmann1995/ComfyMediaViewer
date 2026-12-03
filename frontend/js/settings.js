@@ -576,6 +576,27 @@ if(fsRange){
   mq.addEventListener("change",()=>{ if(pref==="auto") apply(pref); });
 })();
 
+/* 2c-1. 界面风格（皮肤）：经典版（默认）/ 暗房版
+   皮肤只决定 <html data-skin> 的值，具体样式在 css/skin-darkroom.css 里。
+   切换后必须通知一次 resize：#side 宽度、网格列宽、大图舞台尺寸都跟着皮肤变，
+   不重算会留着上一套皮肤的几何（和改字号同理）。 */
+(function setupSkin(){
+  const sel=$("#skinSel"); if(!sel) return;
+  const apply=name=>{
+    const use = (typeof window.mvSetSkin==="function")
+      ? window.mvSetSkin(name)
+      : (document.documentElement.setAttribute("data-skin",name), name);
+    window.dispatchEvent(new Event("resize"));
+    return use;
+  };
+  sel.value = document.documentElement.getAttribute("data-skin") || "classic";
+  sel.onchange=()=>{
+    const use = apply(sel.value);
+    sel.value = use;                       // 非法值被规范化时把下拉纠正回来
+    toast(`界面风格：${use==="darkroom"?"暗房版":"经典版"}`);
+  };
+})();
+
 /* 2c-2. 强调色 */
 (function setupAccent(){
   const row=$("#accentRow"); if(!row) return;

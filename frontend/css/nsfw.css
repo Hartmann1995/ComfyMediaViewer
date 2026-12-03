@@ -190,21 +190,34 @@ body.list-view #grid .card .nv-eye .iico{width:calc(14px*var(--fsx));height:calc
 #nsfwCtl{display:flex;align-items:center;flex:none}
 .seg-nsfw{gap:calc(2px*var(--fsx))}
 .nsfw-lbl{display:inline-flex;align-items:center;gap:calc(4px*var(--fsx));
-  height:calc(22px*var(--fsx));padding:0 calc(6px*var(--fsx));margin-left:1px;
-  background:transparent;border-radius:var(--r-sm);
-  color:var(--tx3);font-size:var(--fs-meta);font-weight:var(--fw-normal);
-  letter-spacing:0;white-space:nowrap;cursor:default;user-select:none}
-.nsfw-lbl .ic{display:flex;align-items:center;justify-content:center;color:var(--err-tx);filter:none}
+  height:calc(22px*var(--fsx));padding:0 calc(8px*var(--fsx));margin-left:1px;
+  background:var(--err-bg);border-radius:calc(4px*var(--fsx));
+  color:var(--err-tx);font-size:var(--fs-meta);font-weight:var(--fw-semi);
+  letter-spacing:var(--ls-tight);white-space:nowrap;cursor:default;user-select:none}
+.nsfw-lbl .ic{display:flex;align-items:center;justify-content:center}
 .nsfw-lbl .iico{width:calc(12px*var(--fsx));height:calc(12px*var(--fsx))}
+/* δ-1（用户反馈「成人内容这几个字太显眼」）：
+   ① 文案「成人内容」→「敏感内容」（见 index.html / settings.js）—— 不在这一层。
+   ② 红眼睛**保留**（它是「这排按钮管的是被挡住的图」的颜色语义锚点，删掉就丢了指向），
+      但把饱和降到 60%：满饱和的 --err 红在浅底工具条上过于抢眼，是整个顶栏最跳的元素。
+      用 filter:saturate(.6) 而不是换一个更灰的红令牌 —— 令牌还要给卡片眼睛/大图眼睛共用，
+      那里需要保持满饱和以示「危险」，只在这里收，作用域最小。
+      ⚠️ 只挂 .ic（红眼睛图标）不挂整块标签：文字已经是 --err-tx 的浅红，
+      再叠 filter 会连文字一起发灰，反而读不清。
+      ⚠️ 这里刻意是 filter:none —— 基础（就绪）态红眼**本色满饱和**：
+      「正在保护」要靠本色红来讲。降饱和只发生在「未检测」态（下方 .undetected），
+      那里引擎虽在、却一次没跑过，红眼不该冒充「正在拦」。 */
+.nsfw-lbl .ic{filter:none}
 .nsfw-lbl:hover .ic{filter:none}
 
-/* 三档按钮：与 #viewSeg / #flowSeg 统一为静默分段控件，不再用满饱和蓝块抢夺画布焦点 */
-.seg-nsfw .segbtn{width:auto;min-width:calc(40px*var(--fsx));height:calc(22px*var(--fsx));
-  padding:0 calc(9px*var(--fsx));font-size:var(--fs-meta);font-weight:var(--fw-normal);
-  letter-spacing:0;border-radius:var(--r-sm)}
+/* 三档按钮：auto 宽（28px 放两个汉字太挤），选中态用主色实底 + 白字 ——
+   比全局那层「浅浅一块」清楚得多，一眼能看出现在停在哪一档。 */
+.seg-nsfw .segbtn{width:auto;min-width:calc(44px*var(--fsx));height:calc(22px*var(--fsx));
+  padding:0 calc(11px*var(--fsx));font-size:var(--fs-meta);font-weight:var(--fw-semi);
+  letter-spacing:var(--ls-tight);border-radius:calc(4px*var(--fsx))}
 .seg-nsfw .segbtn:hover{color:var(--tx)}
-.seg-nsfw .segbtn.on{background:var(--panel);color:var(--tx);font-weight:var(--fw-semi);box-shadow:var(--sh-xs)}
-.seg-nsfw .segbtn.on:hover{background:var(--panel);color:var(--tx)}
+.seg-nsfw .segbtn.on{background:var(--ac);color:var(--on-ac);box-shadow:none}
+.seg-nsfw .segbtn.on:hover{background:var(--ac2);color:var(--on-ac)}
 
 /* 未就绪的两态（V2.12.6）——
    用户实报的假成功：装了引擎但**一次没跑过检测**时，控件是好的、点了有反应、
@@ -221,17 +234,29 @@ body.list-view #grid .card .nv-eye .iico{width:calc(14px*var(--fsx));height:calc
 
    两态互斥（见 settings.js 的 nsfwSyncUI，由同一次调用分派）。 */
 
-/* ---- 未检测：琥珀图标提醒（去大块黄底） ---- */
-#nsfwCtl.undetected .nsfw-lbl{background:transparent;color:var(--tx3)}
-#nsfwCtl.undetected .nsfw-lbl .ic{color:var(--warn-tx);filter:saturate(.6)}
+/* ---- 未检测：琥珀提醒 ---- */
+#nsfwCtl.undetected .nsfw-lbl{background:var(--warn-bg);color:var(--warn-tx)}
+/* 红眼**保留降饱和 60%**（δ-1 的基线），不写 filter:none ——
+   未检测态不是「就绪」，红眼不该回到满饱和冒充「正在拦」；
+   也不是 noengine 的 saturate(0)（那是「引擎都不在」）。
+   ⚠️ 破损修复（δ-2c 顺带）：这一行曾变成 filter:none，门禁 A6 +
+   两条实测断言（未检测态 ic.filter 含 saturate(0.6) 且不含 saturate(0)）就是钉它的。 */
+#nsfwCtl.undetected .nsfw-lbl .ic{filter:saturate(.6)}
 #nsfwCtl.undetected .segbtn{cursor:pointer}
+/* ⚠️ 不整组 opacity 降透明度 —— 没跑过检测时三档本身是**该点**的（点了给引导），
+   压暗会被读成「也是灰的、不能点」，和 noengine 混成一回事。 */
 #nsfwCtl.undetected .nsfw-lbl{cursor:pointer}
 
-/* ---- 引擎不可用：整组置灰并收紧宽度（不隐藏，保留说明入口） ---- */
+/* ---- 引擎不可用：整组置灰 + 红眼去色（**不隐藏**）----
+   用户得知道有这个东西，以及为什么用不了。 */
 #nsfwCtl.noengine{opacity:.45}
-#nsfwCtl.noengine .seg-nsfw .segbtn{min-width:calc(34px*var(--fsx));padding:0 calc(6px*var(--fsx));cursor:not-allowed}
+#nsfwCtl.noengine .segbtn{cursor:not-allowed}
 #nsfwCtl.noengine .nsfw-lbl{cursor:help}
-#nsfwCtl.noengine .nsfw-lbl .ic{color:var(--tx3);filter:saturate(0)}
+/* 红眼去色：saturate(0) 把 --err 的红色抽干成灰。
+   ⚠️ 刻意**不**同时降 brightness —— 整组已经 opacity:.45，再压会连形状都看不清，
+      「有这个东西」的告知目的就丢了。这里只要它「不再是红的」。
+   ⚠️ 规则必须排在 .nsfw-lbl .ic{filter:saturate(.6)} 之后，否则被后者覆盖（同权重后者赢）。 */
+#nsfwCtl.noengine .nsfw-lbl .ic{filter:saturate(0)}
 /* 未就绪态下，hover 不该把灰眼睛又「点亮」回红（.nsfw-lbl:hover .ic{filter:none} 会这么干） */
 #nsfwCtl.noengine .nsfw-lbl:hover .ic{filter:saturate(0)}
 #nsfwCtl.undetected .nsfw-lbl:hover .ic{filter:saturate(.6)}
