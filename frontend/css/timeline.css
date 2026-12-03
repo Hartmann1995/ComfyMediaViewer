@@ -53,10 +53,9 @@
   transition:background-color var(--dur-fast) var(--ease-std),color var(--dur-fast) var(--ease-std)}
 #tlIndex .ti:hover{background:var(--hov);color:var(--tx)}
 #tlIndex .ti.on{background:var(--ac-soft);color:var(--ac2-tx);font-weight:var(--fw-semi)}
-#tlIndex .ti.on::before{content:"";flex:none;width:calc(3px*var(--fsx));height:calc(12px*var(--fsx));
+#tlIndex .ti.on::before{content:"";flex:none;width:2px;height:calc(12px*var(--fsx));
   margin-left:calc(-1*var(--sp-2));margin-right:calc(var(--sp-1) - var(--tl-dot-gap));
-  background:var(--tl-dot);border-radius:var(--r-pill);
-  box-shadow:0 0 0 calc(2px*var(--fsx)) var(--tl-ring)}
+  background:var(--tl-dot);border-radius:0;box-shadow:none}
 #tlIndex .ti .ti-d{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #tlIndex .ti .ti-n{flex:0 0 auto;color:var(--tx3);font-variant-numeric:tabular-nums}
 #tlIndex .ti.on .ti-n{color:var(--ac2-tx)}
@@ -97,9 +96,8 @@ body.timeline #grid .card.tl-full{margin-left:calc(-1*var(--tl-rail-w))}
 #grid .card.tl-head{position:sticky;top:0;z-index:var(--z-lift);border-color:var(--border2);
   box-shadow:var(--sh-tl-head)}
 /* V29：原 3px 竖条 -> 时间点圆点（--tl-dot 实心 + --tl-ring 光晕），圆心即竖线所在 x */
-#grid .card.tl-head .tl-rail{flex:none;width:calc(8px*var(--fsx));height:calc(8px*var(--fsx));
-  background:var(--tl-dot);border-radius:var(--r-pill);
-  box-shadow:0 0 0 calc(3px*var(--fsx)) var(--tl-ring)}
+#grid .card.tl-head .tl-rail{flex:none;width:calc(6px*var(--fsx));height:calc(6px*var(--fsx));
+  background:var(--tl-dot);border-radius:var(--r-pill);box-shadow:none}
 #grid .card.tl-head .tl-ttl{flex:none;font-size:var(--fs-sm);font-weight:var(--fw-semi);color:var(--tx);
   white-space:nowrap}
 #grid .card.tl-head .tl-sub{flex:1 1 auto;min-width:0;font-size:var(--fs-meta);color:var(--tx3);

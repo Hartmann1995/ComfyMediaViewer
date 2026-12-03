@@ -920,11 +920,12 @@ function metaCountChip(txt){
    且第一个 .ptxt 必须是正向提示词正文（copy_prompt_check「所见即所复制」）。
    第三参 showCount：只有「正向提示词」传 true（用户只要正向；负向保持原样，
    要一起显示改调用处即可）。 */
-function metaFold(title, txt, showCount){
+function metaFold(title, txt, showCount, kind){
   if(!txt) return "";
   const long = metaTextLines(txt) > META_FOLD_LINES;
   const open = META_FOLD && long;
-  return '<div class="mfold'+(long?(open?" open":""):" short")+'">'
+  const k = kind || (showCount ? "pos" : "neg");
+  return '<div class="mfold'+(long?(open?" open":""):" short")+'" data-kind="'+k+'">'
     +'<div class="mfhd"><span>'+esc(title)+'</span>'
       +(showCount ? metaCountChip(txt) : "")
       +(long?'<button type="button" class="mfbtn" data-fold="1">'+(open?"收起":"展开")+'</button>':"")
@@ -934,17 +935,10 @@ function metaFold(title, txt, showCount){
     +'</div>';
 }
 
-/* 2026-11-03：多段采样流的两个区块 —— 模型列表 + 采样链路表。
-   上一版（方案 B）把第 2 段起做成「主行下面的灰小字注解」（`2› 短名`），问题在**位置**：
-   模型被关在字段表的 dd 里（值列只有 ~216px），第二段起只能缩着写，字重字号还和主行
-   不一致 ⇒ 看着像「一条信息 + 几条补充」，不像一条流。现在升格为独立区块：
-     · 模型：一段一行、全名、段号方块（与下面采样表共用同一套段号）；
-     · 采样链路：序号 / 采样器 / [尺寸] / 步 / CFG / 种子 —— 靠**列对齐**读，
-       不再堆成每段两行（6 段时 6 行，而不是 12 行）。
-   ⚠️ 只在「段与段真有差异」时才出表：参数完全一致时沿用字段表那四行，
-      单模型图与「多段但参数相同」的图外观一个像素都不变。
-   数据：parsed.models = [{name, stage, sampler?, scheduler?, steps?, cfg?, seed?, w?, h?}]，
-   后端只在 ≥2 段时才写 ⇒ 单模型图这里拿到 undefined，走原样分支。 */
+/* 单段 / 多段采样流水卡：统一为同一套发丝线分段卡视觉语言。
+   数据：parsed.models = [{name, stage, sampler?, scheduler?, steps?, cfg?, seed?, denoise?, w?, h?}]，
+   后端只在 ≥2 段时写入；多段各段参数不同时走 metaStageFlow，共享参数时走 metaModelBox + metaSamplingBody，
+   单段直接走 metaSamplingBody。 */
 function metaStageHas(o){
   return ["sampler","scheduler","steps","cfg","seed","denoise"].some(k=>o[k]!=null && o[k]!=="");
 }
@@ -952,12 +946,59 @@ function metaStageSig(o){
   return ["sampler","scheduler","steps","cfg","seed","denoise"].map(k=>o[k]==null?"":o[k]).join("\u0001");
 }
 
-/* 模型区块：段号 + 全名（+ 第一段的 hash）。全名不再退化成短名 —— 一段一行放得下。 */
-function metaModelBox(list, hash){
+function normDim(s){
+  return String(s||"").replace(/\s+/g,"").replace(/[×X]/g,"x").toLowerCase();
+}
+
+/* 单段 / 共享采样参数卡（与多段采样流水卡同构：顶行模型名、中行采样器+步数/CFG、底行 Seed + 可选差异微标） */
+function metaSamplingBody(P, opts){
+  const cell=v=>(v==null||v==="")?"—":String(v);
+  const sp=(P.sampler||"")+(P.scheduler?" / "+P.scheduler:"");
+  const hasMid=!!(sp||P.steps!=null||P.cfg!=null);
+  const tags=[];
+  if(opts.showSize){
+    const szTxt=opts.hasUp?(P.size+" → "+P.size_out):P.size;
+    tags.push('<span class="st-tag cpv" data-tip="点击复制" data-cp="'+esc(szTxt)+'">'+esc(szTxt)+'</span>');
+  }
+  if(P.denoise!=null && Number(P.denoise)!==1) tags.push('<span class="st-tag st-dn">重绘 '+esc(String(P.denoise))+'</span>');
+  if(P.guidance!=null) tags.push('<span class="st-tag">Guidance '+esc(String(P.guidance))+'</span>');
+  if(P.clip_skip!=null) tags.push('<span class="st-tag">CLIP '+esc(String(P.clip_skip))+'</span>');
+  const hasSeed=P.seed!=null && P.seed!=="";
+  const hasFoot=hasSeed||tags.length>0;
+  const showModel=opts.showModel && !!P.model;
+  if(!showModel && !hasMid && !hasFoot) return "";
+  let inner="";
+  if(showModel){
+    const full=P.model+(P.model_hash?` (${P.model_hash})`:"");
+    inner+='<div class="st-top">'
+      +'<span class="nm cpv" data-tip="'+esc(full)+'（点击复制）" data-cp="'+esc(full)+'">'+esc(P.model)+'</span>'
+      +(P.model_hash?'<span class="hs">'+esc(P.model_hash)+'</span>':"")
+      +'</div>';
+  }
+  if(hasMid){
+    const mParts=[];
+    if(P.steps!=null) mParts.push('<span class="st-kv"><b>'+esc(cell(P.steps))+'</b><i>步</i></span>');
+    if(P.cfg!=null) mParts.push('<span class="st-kv"><i>CFG</i><b>'+esc(cell(P.cfg))+'</b></span>');
+    inner+='<div class="st-mid">'
+      +(sp?'<span class="st-sp cpv" data-tip="'+esc(sp)+'（点击复制）" data-cp="'+esc(sp)+'">'+esc(sp)+'</span>':'<span class="st-sp">—</span>')
+      +(mParts.length?'<span class="st-metrics">'+mParts.join("")+'</span>':"")
+      +'</div>';
+  }
+  if(hasFoot){
+    inner+='<div class="st-foot">'
+      +(hasSeed?'<span class="st-sd cpv" data-tip="点击复制种子" data-cp="'+esc(String(P.seed))+'"><i>Seed</i><span>'+esc(String(P.seed))+'</span></span>':"")
+      +(tags.length?'<span class="st-tags">'+tags.join("")+'</span>':"")
+      +'</div>';
+  }
+  return '<div class="st-item st-single">'+inner+'</div>';
+}
+
+/* 模型区块（仅在多段但各段参数完全一致时独立显示）：可把共享采样参数收进同一张发丝线卡片 */
+function metaModelBox(list, hash, sharedItemHtml){
   const row=(o,i)=>{
     const nm=String(o.name||"");
     const cp=esc((i===0&&hash)?(nm+" ("+hash+")"):nm);
-    return '<div class="a1row'+(i===0?" first":"")+'">'
+    return '<div class="a1row st-c'+(i%4)+'">'
       +'<span class="sno">'+esc(String(o.stage||i+1))+'</span>'
       +'<span class="nm cpv" data-tip="'+esc(nm+(i===0&&hash?" ("+hash+")":""))+'（点击复制）"'
         +' data-cp="'+cp+'">'+esc(nm)+'</span>'
@@ -966,44 +1007,56 @@ function metaModelBox(list, hash){
   };
   return '<div class="mbx"><div class="lh"><span>模型</span>'
     +'<span class="cnt">'+list.length+' 段</span></div>'
-    +list.map(row).join("")+'</div>';
+    +'<div class="st-list">'+list.map(row).join("")+(sharedItemHtml||"")+'</div></div>';
 }
 
-/* 采样链路表。尺寸列**按情况出现**：各段尺寸一致时是 5 列（宽松好看，这也是常态）；
-   只有真的不一致（hires 两段 1216×832 → 1824×1248）才加第 6 列 —— 实测 6 列时
-   种子必须给到 80px、采样器列只剩 ~92px（`dpmpp_2m/karras` 刚好卡满），为少数图
-   让所有图都挤成 6 列不划算。缺失值一律 —（不猜、不拿第 1 段的值顶）。 */
-function metaSampTable(list, ambiguous){
+/* 多段采样一体化流水卡（2 段 / 3 段 / N 段）：
+   每段分三层：顶行「段号 + 完整模型名」、中行「采样器 + 步数/CFG」、底行「Seed + 可选尺寸/重绘微标」，
+   既避免模型名被尺寸/重绘胶囊挤断，也让 2/3/N 段保持统一节奏与竖向对齐。 */
+function metaStageFlow(list, hash, ambiguous){
   const sizes=list.map(o=>(o.w&&o.h)?(o.w+"×"+o.h):"");
-  const sizeCol=new Set(sizes).size>1;
+  const showSize=new Set(sizes.filter(Boolean)).size>1;
   const cell=v=>(v==null||v==="")?"—":String(v);
-  const head='<div class="sgr head"><span></span><span>采样器</span>'
-    +(sizeCol?'<span class="sz">尺寸</span>':"")
-    +'<span class="n">步</span><span class="n">CFG</span><span class="sd">种子</span></div>';
-  const body=list.map((o,i)=>{
-    const sp=(o.sampler||"")+(o.scheduler?"/"+o.scheduler:"");
-    return '<div class="sgr">'
-      +'<span class="i">'+esc(String(o.stage||i+1))+'</span>'
-      +'<span class="sp" data-tip="'+esc(sp?sp+"（点击复制）":"未读到")+'"'
-        +' data-cp="'+esc(sp)+'">'+esc(cell(sp))+'</span>'
-      +(sizeCol?'<span class="sz">'+esc(cell(sizes[i]))+'</span>':"")
-      +'<span class="n">'+esc(cell(o.steps))+'</span>'
-      +'<span class="n">'+esc(cell(o.cfg))+'</span>'
-      +'<span class="sd cpv" data-tip="点击复制" data-cp="'+esc(cell(o.seed))+'">'
-        +esc(cell(o.seed))+'</span></div>';
+  const items=list.map((o,i)=>{
+    const nm=String(o.name||"");
+    const cpNm=esc((i===0&&hash)?(nm+" ("+hash+")"):nm);
+    const sp=(o.sampler||"")+(o.scheduler?" / "+o.scheduler:"");
+    const hasDn=o.denoise!=null && o.denoise!=="" && Number(o.denoise)!==1;
+    const sz=showSize && sizes[i] ? '<span class="st-tag">'+esc(sizes[i])+'</span>' : "";
+    const dn=hasDn ? '<span class="st-tag st-dn">重绘 '+esc(String(o.denoise))+'</span>' : "";
+    const hs=(i===0&&hash) ? '<span class="hs">'+esc(hash)+'</span>' : "";
+    const sd=cell(o.seed);
+    const hasTags=!!(sz||dn);
+    const hasFoot=(sd!=="—")||hasTags;
+    return '<div class="st-item st-c'+(i%4)+'">'
+      +'<div class="st-top">'
+        +'<span class="sno">'+esc(String(o.stage||i+1))+'</span>'
+        +'<span class="nm cpv" data-tip="'+esc(nm+(i===0&&hash?" ("+hash+")":""))+'（点击复制）"'
+          +' data-cp="'+cpNm+'">'+esc(nm||"—")+'</span>'
+        +hs
+      +'</div>'
+      +'<div class="st-mid">'
+        +'<span class="st-sp'+(sp?" cpv":"")+'" data-tip="'+esc(sp?sp+"（点击复制）":"未读到")+'"'
+          +(sp?' data-cp="'+esc(sp)+'"':"")+'>'+esc(cell(sp))+'</span>'
+        +'<span class="st-metrics">'
+          +'<span class="st-kv"><b>'+esc(cell(o.steps))+'</b><i>步</i></span>'
+          +'<span class="st-kv"><i>CFG</i><b>'+esc(cell(o.cfg))+'</b></span>'
+        +'</span>'
+      +'</div>'
+      +(hasFoot
+        ? '<div class="st-foot">'
+            +(sd!=="—"
+              ? '<span class="st-sd cpv" data-tip="点击复制种子" data-cp="'+esc(sd)+'"><i>Seed</i><span>'+esc(sd)+'</span></span>'
+              : '')
+            +(hasTags ? '<span class="st-tags">'+sz+dn+'</span>' : '')
+          +'</div>'
+        : '')
+      +'</div>';
   }).join("");
-  /* G2/G3（2026-12-01）：denoise **不进列**。面板内容宽约 300px，现在已经是
-     5~6 列（带尺寸时 6 列，采样器列只剩 ~92px），再加一列会把采样器名挤成省略号。
-     改成表下一行窄注，只列 denoise≠1 的段 —— hires 第二段 0.55 这类信息不丢，
-     而 t2i 图（全段 denoise=1）一个像素都不变。 */
-  const _dns = list.map((o,i)=>({i:i+1,v:o.denoise}))
-    .filter(o=>o.v!=null && o.v!=="" && Number(o.v)!==1);
-  const note = _dns.length
-    ? '<div class="sgnote">'+_dns.map(o=>'第 '+o.i+' 段 重绘 '+esc(String(o.v))).join(' · ')+'</div>'
-    : "";
-  return '<div class="sgtab'+(sizeCol?" v1":"")+'"><div class="lh"><span>'
-    +(ambiguous?"采样节点（顺序未确定）":"采样链路")+'</span></div>'
-    +head+body+'</div>'+note;
+  return '<div class="sgtab st-flow"><div class="lh"><span>'
+    +(ambiguous?"采样节点（顺序未确定）":"采样链路")+'</span>'
+    +'<span class="cnt">'+list.length+' 段</span></div>'
+    +'<div class="st-list">'+items+'</div></div>';
 }
 
 /* V47（2026-10-08）：LoRA 结构化区块 —— 一条一行 + 权重右锚徽章。
@@ -1012,6 +1065,30 @@ function metaSampTable(list, ambiguous){
       省略后 hover 能看全 —— 否则用户只知道「有这么个 LoRA」却读不出是哪个。
    ⚠️ 复制走 data-cp（沿用 .cpv 的既有复制机制）：点名字复制**完整原文**（含权重），
       避免「省略号看起来像名字的一部分」。 */
+function metaLoraWeight(s){
+  if(!s) return "";
+  const v = parseFloat(s);
+  if(!Number.isFinite(v)) return '<span class="lora-st" data-wt="zero">'+esc(s)+'</span>';
+  const a = Math.abs(v);
+  if(a < 1e-6){
+    return '<span class="lora-st" data-wt="zero" data-tip="零权重（未生效）">'+esc(s)+'</span>';
+  }
+  if(v > 1){
+    const base = Math.min(88, Math.max(25, Math.round(100 / v)));
+    return '<span class="lora-st" data-wt="over" style="--base:'+base+'%" data-tip="高权重（超出 1.0 基准）">'+esc(s)+'</span>';
+  }
+  if(v > 0){
+    const w = Math.min(1, Math.max(0.08, v)).toFixed(2);
+    return '<span class="lora-st" data-wt="pos" style="--w:'+w+'">'+esc(s)+'</span>';
+  }
+  if(v < -1){
+    const base = Math.min(88, Math.max(25, Math.round(100 / a)));
+    return '<span class="lora-st" data-wt="neg-over" style="--base:'+base+'%" data-tip="强负向权重（低于 -1.0）">'+esc(s)+'</span>';
+  }
+  const w = Math.min(1, Math.max(0.08, a)).toFixed(2);
+  return '<span class="lora-st" data-wt="neg" style="--w:'+w+'" data-tip="负向权重（反向抑制）">'+esc(s)+'</span>';
+}
+
 function metaLoras(list){
   const items = list.map(x=>{
     const s0 = String(x||"").trim();
@@ -1020,11 +1097,12 @@ function metaLoras(list){
   }).filter(o=>o.n);
   if(!items.length) return "";
   return '<div class="lorabox">'
-    + '<div class="lh"><span>LoRA</span><span class="cnt">'+items.length+'</span></div>'
+    + '<div class="lh"><span>LoRA</span><span class="cnt">'+items.length+'</span>'
+      + '<span class="lh-cols"><span class="lh-w" data-tip="权重刻度：蓝 0~1 · 蓝+橙 >1 加强 · 红 <0 负向">权重</span><span class="lh-s" data-tip="跳转到 Civitai 模型页：R = civitai.red · C = civitai.com">Civitai ↗</span></span></div>'
     + items.map(o=>
         '<div class="lora-row">'
           + '<span class="lora-nm cpv" data-tip="点击复制" data-cp="'+esc(o.n+(o.s?" ("+o.s+")":""))+'">'+esc(o.n)+'</span>'
-          + (o.s ? '<span class="lora-st">'+esc(o.s)+'</span>' : "")
+          + metaLoraWeight(o.s)
           + '<span class="lora-sites">' + ['red', 'com'].map(site=>
               '<a class="lora-civitai" data-host="civitai.'+site+'" data-name="'+esc(o.n)+'" href="'+esc(loraSearchUrl(o.n, 'civitai.'+site))+'" target="_blank" rel="noopener noreferrer" title="在 C 站查找该 LoRA" aria-label="在 C 站查找该 LoRA">'+(site==='red'?'R':'C')+'</a>').join('') + '</span>'
         + '</div>').join("")
@@ -1087,98 +1165,92 @@ function metaRuntimePrompt(P){
   return h;
 }
 
-/* V8 · 三层卡片：① 总览（定义列表左右对齐）② 生成参数（+ 长提示词折叠）③ 原始数据（<details>）。 */
+/* 12 列参数铭牌行打包：保证每一行所有格子的列宽之和恒等于 12，不留空洞 */
+function packSpecRows(items){
+  const lines=[], cur={arr:[], used:0};
+  const flush=()=>{
+    if(!cur.arr.length) return;
+    const sum=cur.arr.reduce((a,x)=>a+x.w,0);
+    let rem=12;
+    cur.arr.forEach((x,idx)=>{
+      const sp=(idx===cur.arr.length-1)?rem:Math.max(2,Math.round(x.w*12/sum));
+      x.span=sp; rem-=sp;
+    });
+    lines.push(...cur.arr);
+    cur.arr=[]; cur.used=0;
+  };
+  for(const it of items){
+    if(it.w>=12){ flush(); it.span=12; lines.push(it); continue; }
+    if(cur.used+it.w>12) flush();
+    cur.arr.push(it); cur.used+=it.w;
+    if(cur.used>=12) flush();
+  }
+  flush();
+  return lines;
+}
+
+/* V8 · 三层检视分段：① 总览（紧凑 EXIF 条）② 生成参数（12 列铭牌矩阵 + 正负提示词 + LoRA）③ 原始数据。 */
 function renderMeta(j,it){
   const m=j.meta||{}, P=j.parsed; let h="";
-  /* ① 总览 —— 原来是一行「A ｜ B ｜ C」流水，现在拆成两列对齐 */
-  const info=[["修改时间",fmtTime(it.mtime),""],["大小",fmtSize(it.size),""]];
-  if(it.type==="image"&&m.IHDR) info.push(["尺寸",m.IHDR,""]);
-  if(it.type==="video") info.push(["视频",S.vidInfo||"读取视频信息…","vidinfo"]);
-  h+='<section class="mcard"><div class="k mh">总览</div><dl class="mdl">'
-    +info.map(r=>'<div class="mrow"><dt>'+esc(r[0])+'</dt><dd'+(r[2]?' class="'+r[2]+'"':"")
-      +'>'+esc(r[1])+'</dd></div>').join("")
+  /* ① 总览：尺寸 / 大小 / 修改时间收进紧凑 EXIF 信息条，不再占 4 行 */
+  const ov=[];
+  if(it.type==="image"&&m.IHDR) ov.push({k:"尺寸", v:m.IHDR, cls:"mono", w:4});
+  ov.push({k:"大小", v:fmtSize(it.size), cls:"mono", w:3});
+  ov.push({k:"修改时间", v:fmtTime(it.mtime), cls:"mono", w:5});
+  if(it.type==="video") ov.push({k:"视频", v:S.vidInfo||"读取视频信息…", cls:"vidinfo", w:12});
+  const ovPacked=packSpecRows(ov);
+  h+='<section class="mcard mcard-ov"><div class="k mh">总览</div><dl class="mdl mdl-grid">'
+    +ovPacked.map(r=>'<div class="mrow" style="--sp:'+r.span+'"><dt>'+esc(r.k)+'</dt><dd'
+      +(r.cls?' class="'+r.cls+'"':"")+'>'+esc(r.v)+'</dd></div>').join("")
     +'</dl></section>';
   /* ② 生成参数 */
   if(P){
-    const rows=[];
-    /* 2026-11-03：多段采样流（先底模出图、再换模型精修/放大）要把每段模型都显示出来。
-       单模型图：**一个像素都不变** —— 仍是字段表里的「模型」行（全名 + hash + 点击复制）。
-       多段图：模型升格为独立区块（metaModelBox），采样参数差异用表格承载（metaSampTable）。
-       数据：parsed.models = [{name, stage, ...}]，**后端只在 ≥2 段时才写** ⇒ 单模型图这里
-       拿到的是 undefined，走的分支与旧版完全一致。 */
     const MDLS=P.models||[];
     const STAGES=MDLS.length>1?MDLS:null;
-    /* 出不出采样表，三条：① 至少两段读到了参数（否则没得比）；
-       ② 每段都读到了 ⇒ 四者签名全等就**不出表**（沿用字段表那四行，外观不变）；
-       ③ 只要有一段读不到 ⇒ 出表（缺的显示 —），因为「不显示」会被读成「和第一段一样」。 */
     let needTable=false;
     if(STAGES){
       const withP=STAGES.filter(metaStageHas);
       needTable = withP.length>=2
         && (withP.length<STAGES.length || new Set(STAGES.map(metaStageSig)).size>1);
     }
-    if(P.model && !STAGES){
-      const full=P.model+(P.model_hash?` (${P.model_hash})`:"");
-      rows.push(["模型", full,
-        '<span class="cpv" data-tip="点击复制" data-cp="'+esc(full)+'">'+esc(full)+'</span>']);
-    }
-    /* 出图尺寸：`size` 是潜变量源头的基础尺寸（= 写回 EmptyLatentImage 的值），
-       `size_out` 只在链路上真的挂了放大节点时才有。两者不同就把成品标出来 ——
-       只显示基础尺寸会让「1536×864 的图」看着像 1536×864，实际 PNG 是 2304×1296。 */
-    if(P.size) rows.push(["出图尺寸",P.size+(P.size_out&&P.size_out!==P.size?" → "+P.size_out:"")]);
-    /* 出表时这四项由表格按段承载 —— 留着会出现「两套互相矛盾的值」。 */
-    if(!needTable){
-      if(P.sampler) rows.push(["采样器",P.sampler+(P.scheduler?` / ${P.scheduler}`:"")]);
-      if(P.steps!=null) rows.push(["步数",P.steps]);
-      if(P.cfg!=null) rows.push(["CFG",P.cfg]);
-      if(P.seed!=null) rows.push(["Seed",P.seed]);
-      /* G2（2026-12-01）：重绘幅度只在 i2i（≠1）时出现 —— t2i 恒为 1，显示出来
-         只是噪音；多段图这一段由表格下的窄注承载（各段各自的值），因为顶层的
-         P.denoise 只代表主采样器那一段。 */
-      if(P.denoise!=null && Number(P.denoise)!==1) rows.push(["重绘幅度",P.denoise]);
-    }
-    /* Guidance 与 CLIP 跳层挂在条件链上、不按段变化，所以不受 needTable 影响。 */
-    if(P.guidance!=null) rows.push(["Guidance",P.guidance]);
-    if(P.clip_skip!=null) rows.push(["CLIP 跳层",P.clip_skip]);
-    if(P.wfk) rows.push(["工作流",({t2i:"文生图",i2i:"图生图",cn:"ControlNet"}[P.wfk]||P.wfk)]);
-    /* V47（2026-10-08）：LoRA **不再**拼成单行塞进字段表。
-       原来把 loras 用逗号拼成一个字符串值 —— 实测 4 个 LoRA 拼出 179 字符，
-       而面板内容宽仅 ~300px（#side 340px 减内边距），换行成一坨且权重淹没在文本里；
-       ⚠️ 本注释**刻意不写出那个被删掉的拼接表达式**：它含 join/comma 字样，
-          留在注释里会让「源码里不得再拼单行」这类子串断言**假命中**
-          （本项目「注释冒充代码」的老坑，M1 门禁已因此误报过一轮）。
-       更根本的是它走 .mdl 网格（左 70px 字段名），LoRA 被当**单个值**渲染，天然分行不了。
-       改法：升格为独立区块（metaLoras），一条一行 + 权重右锚徽章（见 viewer.css .lorabox 组）。
-       ⚠️ 数据形态：parsed.loras 是 list[str]，元素形如 "名字.safetensors (0.8)" ——
-          权重是**尾部括号里的文本**，不是结构化字段（server.py 的 _strength_fmt 已拍平）。
-          所以这里必须正则回拆，而不是改后端（后端格式被索引/搜索/导出多处依赖，不动）。
-       ⚠️ 正则用**非贪婪 + 锚定结尾**：LoRA 名字本身可能含括号（如 "foo (v2).safetensors (0.8)"），
-          贪婪会把名字里的括号吃掉；`^(.*?)\s*\(([\d.]+)\)$` 只认**最后一组纯数字括号**，
-          且 `([\d.]+)` 限定数字/点，名字里的 "(v2)" 不会误判成权重。 */
+    const ovDim=(it.type==="image"&&m.IHDR)?m.IHDR:"";
+    const hasUp=!!(P.size&&P.size_out&&normDim(P.size_out)!==normDim(P.size));
+    /* 总览已展示与 IHDR 相同的尺寸时不再重复，仅在有放大过程或与文件尺寸不一致（如视频/裁切）时补充显示 */
+    const showSize=!!(P.size && (hasUp || !ovDim || normDim(P.size)!==normDim(ovDim)));
+    const wfMap={t2i:["文生图","t2i"],i2i:["图生图","i2i"],cn:["ControlNet","cn"]};
+    const wfMeta=P.wfk?(wfMap[P.wfk]||[P.wfk,"other"]):null;
     const loraBox = (P.loras&&P.loras.length) ? metaLoras(P.loras) : "";
-    let body = rows.length
-      ? '<dl class="mdl">'+rows.map(r=>'<div class="mrow"><dt>'+esc(r[0])+'</dt><dd>'
-          +(r[2]!=null ? r[2]
-            : '<span class="cpv" data-tip="点击复制" data-cp="'+esc(r[1])+'">'+esc(r[1])+'</span>')
-          +'</dd></div>').join("")+'</dl>'
-      : "";
-    /* 模型区块 / 采样表排在字段之后、提示词之前 —— 与定稿时的实物一致
-       （出图尺寸在上，模型与采样链路两块相邻，靠段号上下对应）。 */
-    if(STAGES) body += metaModelBox(STAGES, P.model_hash);
-    if(STAGES && needTable) body += metaSampTable(STAGES, P._sampler_order_ambiguous);
-    /* 2026-11-07：正向为空但链路是打标/反推节点 ⇒ 换成「为什么读不到」的说明块
-       （有缓存则附一块明确标注的缓存）；两者都没有时 metaRuntimePrompt 返回空串，
-       与旧行为完全一致。
-       2026-11-08：正向非空但只读到一部分（positive_partial）时，提示块跟在正文后面
-       —— 只显示那半截而不解释，用户会当成全部；标题也标「（不完整）」，免得
-       「复制正向提示词」被当成本图配方拿去重跑。 */
+    let body="";
+    if(STAGES && needTable){
+      /* 多段异参数：仅有非重复的全局补充（放大尺寸 / Guidance / CLIP 跳层）时才在链路之上出铭牌条 */
+      const specs=[];
+      if(showSize) specs.push({k:"出图尺寸", v:P.size+(hasUp?" → "+P.size_out:""), cls:"mono", w:hasUp?12:5});
+      if(P.guidance!=null) specs.push({k:"Guidance", v:P.guidance, cls:"mono", w:4});
+      if(P.clip_skip!=null) specs.push({k:"CLIP 跳层", v:P.clip_skip, cls:"mono", w:4});
+      const packed=packSpecRows(specs);
+      if(packed.length){
+        body+='<dl class="mdl mdl-grid">'+packed.map(r=>'<div class="mrow has-cp" style="--sp:'+r.span+'"><dt>'+esc(r.k)+'</dt><dd'
+          +(r.cls?' class="'+r.cls+'"':"")+'><span class="cpv" data-tip="点击复制" data-cp="'+esc(r.v)+'">'+esc(r.v)+'</span></dd></div>').join("")+'</dl>';
+      }
+      body+=metaStageFlow(STAGES, P.model_hash, P._sampler_order_ambiguous);
+    }else if(STAGES){
+      /* 多模型共享同一套采样参数：模型行 + 共享采样参数收进同一张发丝线卡片 */
+      const sharedItem=metaSamplingBody(P, {showModel:false, showSize, hasUp});
+      body+=metaModelBox(STAGES, P.model_hash, sharedItem);
+    }else{
+      /* 单段采样：与多段采样卡完全同构，紧凑清晰、不重复显示出图尺寸 */
+      const singleItem=metaSamplingBody(P, {showModel:true, showSize, hasUp});
+      if(singleItem) body+='<div class="st-list st-solo">'+singleItem+'</div>';
+    }
     const _pTitle = P.positive_partial ? "正向提示词（不完整）" : "正向提示词";
     body += (P.positive
-        ? metaFold(_pTitle,P.positive,1)+metaRuntimePrompt(P)
+        ? metaFold(_pTitle,P.positive,1,"pos")+metaRuntimePrompt(P)
         : metaRuntimePrompt(P))
-      + metaFold("负向提示词",P.negative) + loraBox;
-    if(body) h+='<section class="mcard"><div class="k mh">生成参数'
-      +(P.source?' · '+esc(P.source):"")+'</div>'+body+'</section>';
+      + metaFold("负向提示词",P.negative,0,"neg") + loraBox;
+    if(body) h+='<section class="mcard"><div class="k mh"><span>生成参数'
+      +(P.source?' · '+esc(P.source):"")+'</span>'
+      +(wfMeta?'<span class="wf-pill wf-'+esc(wfMeta[1])+'">'+esc(wfMeta[0])+'</span>':"")
+      +'</div>'+body+'</section>';
   }
   /* ③ 原始数据 */
   let raw="";

@@ -773,6 +773,7 @@ function _card(i){
     inner=`<video preload="metadata" muted playsinline data-src="${fileURL(it.path, it)}#t=0.001"></video>`;
   }
   const ext=(it.name.split(".").pop()||"?").toUpperCase();
+  d.dataset.ext=ext.toLowerCase();
   /* 尺寸就地渲染：渲染时 metaMap 已加载就直接填角标，翻页/瀑布流续载的卡片不再依赖
      patchCardDim 的一次性回填（旧逻辑只补首屏，后面翻页全是空） */
   const mm0=S.metaMap && S.metaMap[it.path];

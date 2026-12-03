@@ -1085,7 +1085,7 @@ function buildFavNav(){
      统一走 `esc(String(...))`，并且「只渲染数字形态」，非数字一律不渲染计数。 */
   const _cnt = (v) => (typeof v === "number" && isFinite(v)) ? esc(String(v)) : "";
   let h='<div class="litem" data-cat="*"><span class="ic">'+ico("starFill","filled")+'</span><span class="nm">全部收藏</span>'
-    +(totalFav===null?"":'<span class="cnt">'+_cnt(totalFav)+'</span>')+'</div>';
+    +(totalFav===null?"":'<span class="cnt'+(totalFav===0?" z":"")+'">'+_cnt(totalFav)+'</span>')+'</div>';
   for(const c of catList())
     h+='<div class="litem" data-cat="'+esc(c.name)+'" data-tip="'
       +(c.name==="默认"?"兜底分类（未分类的收藏都在这里）":"右键：重命名 / 删除")+'">'
@@ -1184,7 +1184,7 @@ function buildWfNav() {
   nav.innerHTML = rows.map(([k, ic, nm, n, tip]) =>
     `<div class="litem${WFK === k ? " on" : ""}" data-w="${k}" data-tip="${esc(tip)}">`
     + `<span class="ic">${ico(ic)}</span><span class="nm">${nm}</span>`
-    + `<span class="cnt">${n == null ? "…" : n}</span></div>`).join("");
+    + `<span class="cnt${n === 0 ? " z" : ""}">${n == null ? "…" : n}</span></div>`).join("");
   nav.querySelectorAll(".litem").forEach(el => el.onclick = () => setWfk(el.dataset.w));
 }
 
@@ -1500,7 +1500,7 @@ function buildLibNav(){
   nav.innerHTML=rows.map(([k,ic,nm,cnt,on,tip])=>
     '<div class="litem'+(on?" on":"")+'" data-k="'+k+'" data-tip="'+esc(tip)+'">'
       +'<span class="ic">'+ico(ic)+'</span><span class="nm">'+nm+'</span>'
-      +'<span class="cnt">'+esc(String(cnt))+'</span></div>').join("");
+      +'<span class="cnt'+(cnt===0||cnt==="0"?" z":"")+'">'+esc(String(cnt))+'</span></div>').join("");
   nav.querySelectorAll(".litem").forEach(el=>el.onclick=()=>setLibFilter(el.dataset.k));
 }
 async function setLibFilter(kind){

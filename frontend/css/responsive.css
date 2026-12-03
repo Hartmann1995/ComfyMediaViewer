@@ -15,12 +15,13 @@ body.nav-open #navBack{display:block}
   #left.collapsed{width:min(86vw,calc(300px*var(--fsx)));padding:var(--sp-3) 0 var(--sp-4);
     border-right:1px solid var(--border);overflow-y:auto;margin-left:0}   /* 抽屉模式下「折叠」由开合取代；
     margin-left:0 必须留：宽屏的折叠位移是负 margin，若不清掉，「宽屏折叠 → 缩窗 → 开抽屉」会把抽屉推出屏外 */
-  #leftTgl{position:fixed;left:0;top:calc(var(--top-h) + var(--sp-3));z-index:var(--z-raise);
-    /* 基础规则的 translateX(calc(var(--left-w) - 1px)) 是宽屏贴侧栏右缘用的；
-       窄屏把手由 left 定位（抽屉模式），必须清零，否则会被推右 259px 跑出可视区。 */
-    transform:none;
+  #leftTgl{position:absolute;left:var(--sp-2);top:var(--sp-1);z-index:var(--z-raise);
+    transform:none;background:var(--panel2);border-color:var(--border);
     transition:left var(--dur-base) var(--ease-std),color var(--dur-fast)}
-  body.nav-open #leftTgl{left:min(86vw,calc(300px*var(--fsx)))}
+  body.nav-open #leftTgl{position:fixed;top:var(--sp-1);
+    left:calc(min(86vw,calc(300px*var(--fsx))) - var(--h-ctl) - var(--sp-2));
+    background:transparent;border-color:transparent}
+  #gridBar{padding-left:calc(var(--h-ctl) + var(--sp-3))}
   /* 顶栏只留：面包屑 / 搜索 / 更多 */
   /* C1-P1-2（2026-10-18）：此前这里把 #crumbs 一并 display:none，与 #left 变抽屉
      （translateX(-103%)）叠加 ⇒ 窄窗口下**根目录名完全消失**：
@@ -62,7 +63,7 @@ body.nav-open #navBack{display:block}
   .tagchip{padding-right:calc(2px*var(--fsx))}
   .tagchip .x{width:calc(32px*var(--fsx));height:calc(32px*var(--fsx))}
   #top{height:auto;min-height:var(--top-h);padding:var(--sp-2)}
-  #qbox{height:calc(40px*var(--fsx));border-radius:var(--r-pill)}
+  #qbox{height:calc(40px*var(--fsx));border-radius:var(--r-md)}
   /* B4（2026-10-28）：窄屏给卡片一个 150px 下限，别让密集档位把格子挤成一团。
      ⚠️ 这条规则原来写在 layout.css 的 620 断点里，**从来没生效过** ——
         `#grid` 在 gallery.css:12 也有同权重声明，而 gallery.css 后加载 ⇒ 一直是它赢。
@@ -103,7 +104,9 @@ body.nav-open #navBack{display:block}
      gap 走 --sp-2 → --sp-1，内边距走 --pad-page → --sp-2。
      后者与下面 `#top` 的窄屏处理同源（同一条策略，不是新发明）。
      排序下拉沿用底栏的紧凑箭头留位，避免 620px / 150% 时批量按钮单独换行。 */
-  #gridBar{gap:var(--sp-1);padding-left:var(--sp-2);padding-right:var(--sp-2)}
+  #leftTgl{width:calc(40px*var(--fsx));height:calc(40px*var(--fsx));min-height:calc(40px*var(--fsx))}
+  body.nav-open #leftTgl{left:calc(min(86vw,calc(300px*var(--fsx))) - calc(40px*var(--fsx)) - var(--sp-2))}
+  #gridBar{gap:var(--sp-1);padding-left:calc(40px*var(--fsx) + var(--sp-3));padding-right:var(--sp-2)}
   #gridBar .glbl{display:none}
   #gridBar #sort{max-width:calc(130px*var(--fsx));padding-inline:var(--sp-1) calc(20px*var(--fsx));
     background-position:right calc(5px*var(--fsx)) center}

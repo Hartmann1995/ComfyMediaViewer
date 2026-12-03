@@ -26,15 +26,18 @@ body.flow #perPage,body.flow .pgjump{display:none}
 /* 侧栏顶部品牌（吸顶，字号取规范 H1 20px 的收敛值 15px，避免与 7 个分区抢视线） */
 /* 修复：#left 顶部 padding 已移除，品牌块自然位即吸顶位，滚动全程零位移（不上下浮动） */
 #sideBrand{position:sticky;top:0;z-index:var(--z-ctl);display:flex;align-items:center;gap:var(--sp-2);
-  padding:var(--sp-3) var(--sp-3) var(--sp-2);
-  background:var(--s-bg);border-bottom:1px solid var(--s-border)}
-#sideBrand .cube{width:calc(26px*var(--fsx));height:calc(26px*var(--fsx));border-radius:var(--r-md);flex:none;
-  background:var(--brand-grad);display:flex;align-items:center;justify-content:center;
-  color:var(--on-ac);font-size:calc(11px*var(--fsx));font-weight:var(--fw-bold);letter-spacing:var(--ls-tight);
-  box-shadow:var(--glow-ac)}
-#sideBrand .nm{font-size:var(--fs-lg);color:var(--s-tx);font-weight:var(--fw-semi);white-space:nowrap;
-  overflow:hidden;text-overflow:ellipsis}
-#sideBrand .ver{opacity:.5;font-size:var(--fs-micro);font-weight:var(--fw-normal);margin-left:var(--sp-1)}
+  height:calc(var(--h-ctl) + var(--sp-1)*2 + 1px);
+  padding:0 calc(var(--h-ctl) + var(--sp-3)) 0 var(--sp-3);
+  background:var(--s-bg);border-bottom:1px solid var(--hairline)}
+#sideBrand .cube{width:calc(20px*var(--fsx));height:calc(20px*var(--fsx));border-radius:0;flex:none;
+  background:transparent;display:flex;align-items:center;justify-content:center;
+  color:var(--s-tx2);box-shadow:none}
+#sideBrand .cube svg{width:100%;height:100%;display:block}
+#sideBrand .cube .cube-core{fill:var(--ac-soft);stroke:var(--ac-tx);transition:fill var(--dur-fast) var(--ease-std)}
+#sideBrand:hover .cube .cube-core{fill:color-mix(in srgb,var(--ac) 30%,transparent)}
+#sideBrand .nm{font-size:var(--fs-body);color:var(--s-tx);font-weight:var(--fw-semi);letter-spacing:-.01em;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#sideBrand .ver{opacity:.5;font-family:var(--mono);font-size:var(--fs-micro);font-weight:var(--fw-normal);margin-left:var(--sp-1)}
 /* B11（2026-10-27）：原来这里（以及 900 / 620 断点、responsive.css 的 480 断点）各有
    一条 `#top .brand` —— 但顶栏里没有 `.brand`：品牌块是侧栏的 `#sideBrand`、
    Tauri 标题条的是 `.tb-brand`。四条全是幽灵规则，删掉零视觉变化。 */
@@ -56,8 +59,11 @@ body.flow #perPage,body.flow .pgjump{display:none}
   font-size:var(--fs-ui);color:var(--tx2);padding:0 var(--sp-2);flex:none}
 #top .tbtn{font-size:0;width:var(--h-ctl);padding:0;justify-content:center;border-radius:var(--r-md);color:var(--tx2)}
 #top .tbtn .ic{font-size:0;display:flex;align-items:center;justify-content:center}
-#top .tbtn .iico{width:calc(18px*var(--fsx));height:calc(18px*var(--fsx))}
+#top .tbtn .iico{width:calc(18px*var(--fsx));height:calc(18px*var(--fsx));
+  transition:transform var(--dur-fast) var(--ease-out)}
 #top .tbtn:hover{background:var(--panel3);color:var(--tx)}
+#top .tbtn:hover .iico{transform:scale(1.08)}
+#top .tbtn:active .iico{transform:scale(.94)}
 #top .tbtn.on{color:var(--ac-tx);background:var(--ac-soft)}
 /* 顶栏「刷新」：点击后在位旋转，给「正在重扫」一个即时回声（底栏同时报状态） */
 #top .tbtn.spin{color:var(--ac-tx);background:var(--ac-soft)}
@@ -70,29 +76,29 @@ body.flow #perPage,body.flow .pgjump{display:none}
 /* ---------- 一体式搜索框 ---------- */
 #qbox{display:flex;gap:0;align-items:center;flex:1 1 auto;min-width:0;max-width:calc(560px*var(--fsx));
   margin:0 auto;height:var(--h-ctl);background:var(--input-bg);border:1px solid var(--border);
-  border-radius:calc(var(--h-ctl)/2);overflow:hidden;
+  border-radius:var(--r-md);overflow:hidden;
   transition:border-color var(--dur-fast) var(--ease-std),box-shadow var(--dur-fast) var(--ease-std)}
 #qbox:hover{border-color:var(--border2)}
 #qbox:focus-within{border-color:var(--ac2);box-shadow:var(--ring)}
 .qwrap{position:relative;display:flex;flex:1;min-width:0;align-self:stretch}
 .qico{position:absolute;left:calc(10px*var(--fsx));top:50%;transform:translateY(-50%);
-  display:flex;color:var(--tx3);pointer-events:none}
-/* 批次 B（2026-10-06）：原先这里用两个伪元素手绘「圆 + 矩形手柄」当放大镜 ——
-   纯 CSS 画法跨浏览器渲染有差异，且是全站唯一不走 ICO 的图标。改由 setupIcons 填空槽。 */
+  display:flex;color:var(--tx3);pointer-events:none;
+  transition:color var(--dur-fast) var(--ease-std),transform var(--dur-fast) var(--ease-out)}
+#qbox:focus-within .qico{color:var(--ac-tx);transform:translateY(-50%) scale(1.08)}
 .qico .iico{width:calc(13px*var(--fsx));height:calc(13px*var(--fsx))}
-#qmode{font-size:var(--fs-sm);width:calc(76px*var(--fsx));height:100%;min-height:0;flex:none;
-  padding:0 calc(22px*var(--fsx)) 0 var(--sp-3);background-color:transparent;
-  background-position:right calc(7px*var(--fsx)) center;
+#qmode{font-size:var(--fs-sm);width:calc(74px*var(--fsx));height:100%;min-height:0;flex:none;
+  padding:0 calc(20px*var(--fsx)) 0 calc(10px*var(--fsx));background-color:transparent;
+  background-position:right calc(6px*var(--fsx)) center;
   border:0;border-right:1px solid var(--hairline);border-radius:0;color:var(--tx2)}
 #qmode:hover,#qmode:focus{color:var(--tx);border-right-color:var(--hairline);box-shadow:none}
 #qmode option{background:var(--panel);color:var(--tx)}
 #q{width:100%;min-width:0;height:100%;min-height:0;font-size:var(--fs-ui);
   background:transparent;border:0;border-radius:0;box-shadow:none;
-  padding:0 calc(28px*var(--fsx)) 0 calc(30px*var(--fsx))}
+  padding:0 calc(26px*var(--fsx)) 0 calc(30px*var(--fsx))}
 .qkbd{position:absolute;right:var(--sp-2);top:50%;transform:translateY(-50%);
   padding:0 calc(4px*var(--fsx));border:1px solid var(--hairline);border-radius:var(--r-sm);
-  background:var(--panel2);color:var(--tx3);font-family:var(--mono);font-size:var(--fs-meta);
-  pointer-events:none;opacity:.7;transition:opacity var(--dur-fast) var(--ease-std)}
+  background:transparent;color:var(--tx3);font-family:var(--mono);font-size:var(--fs-meta);
+  pointer-events:none;opacity:.6;transition:opacity var(--dur-fast) var(--ease-std)}
 #qbox:focus-within .qkbd,#q:not(:placeholder-shown) + .qkbd{opacity:0}
 /* B2（2026-10-30）：原 `#fit{font-size:var(--fs-sm);height:var(--h-ctl-sm);min-height:var(--h-ctl-sm)}`
    已删除 —— #fit 不再是「缩略图：适应」按钮，而是设置面板里的 **.seg 分段控件容器**。
@@ -100,12 +106,21 @@ body.flow #perPage,body.flow .pgjump{display:none}
    自适应高度）。高度现在归 `.seg-wide .segbtn`（settings.css）管。 */
 /* H2（2026-10-07）：原为 `#filter,#sort` —— `#filter` 幽灵控件已从 DOM 删除，规则随之收窄 */
 #sort{font-size:var(--fs-sm);height:var(--h-ctl);max-width:calc(130px*var(--fsx))}
-#recwrap{display:flex;align-items:center;gap:var(--sp-1);font-size:var(--fs-ui);color:var(--tx2);
-  cursor:pointer;flex:none;user-select:none}
-/* 2026-11-08：含子文件夹 + 「隐藏的文件夹」入口同一行。
-   按钮平时低调（--tx3、透明底），hover/聚焦才提亮 —— 它是设置类入口，
-   不该跟旁边的浏览控件抢视线；但要**常驻**，否则右键是唯一的发现路径。 */
-.rec-row{display:flex;align-items:center;gap:var(--sp-1);flex:none}
+#recwrap{display:flex;align-items:center;gap:var(--sp-2);font-size:var(--fs-sm);color:var(--tx2);
+  cursor:pointer;flex:none;user-select:none;transition:color var(--dur-fast) var(--ease-std)}
+#recwrap:hover{color:var(--tx)}
+#rec{appearance:none;-webkit-appearance:none;margin:0;flex:none;
+  width:calc(14px*var(--fsx));height:calc(14px*var(--fsx));vertical-align:0;
+  border:1px solid var(--border2);border-radius:calc(3px*var(--fsx));
+  background:var(--panel2);cursor:pointer;display:inline-flex;align-items:center;justify-content:center;
+  transition:background-color var(--dur-fast) var(--ease-std),border-color var(--dur-fast) var(--ease-std)}
+#rec:hover{border-color:var(--tx3)}
+#rec:checked{background:var(--ac);border-color:var(--ac);
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23FFFFFF' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 6.2 4.8 8.5 9.5 3.5'/%3E%3C/svg%3E");
+  background-repeat:no-repeat;background-position:center;background-size:calc(10px*var(--fsx)) calc(10px*var(--fsx))}
+#rec:focus-visible{outline:none;box-shadow:var(--ring)}
+.rec-row{display:flex;align-items:center;gap:var(--sp-1);min-height:calc(24px*var(--fsx));
+  padding:0 calc(2px*var(--fsx));flex:none}
 .rec-hide{margin-left:auto;flex:none;display:inline-flex;align-items:center;justify-content:center;
   width:calc(22px*var(--fsx));height:calc(22px*var(--fsx));padding:0;
   border:1px solid transparent;border-radius:var(--r-sm);background:transparent;color:var(--tx3);
@@ -151,12 +166,16 @@ body.flow #perPage,body.flow .pgjump{display:none}
    `.grow` 在 #tlBar / `.set-hd` 里另有规则（timeline.css / settings.css），不受影响。 */
 #gridBar .grow{display:none}
 #gridBar #nsfwCtl{margin-left:auto}
-#gridBar select{height:var(--h-ctl);font-size:var(--fs-sm)}
+#gridBar select{height:var(--h-ctl);font-size:var(--fs-sm);background-color:var(--panel);border-color:var(--hairline)}
+#gridBar select:hover{border-color:var(--border2)}
 #gridBar #sort{max-width:calc(160px*var(--fsx))}
 #gridBar .gbtn{width:var(--h-ctl);height:var(--h-ctl);min-height:var(--h-ctl);padding:0;display:flex;
   align-items:center;justify-content:center;color:var(--tx3);border-radius:var(--r-md)}
 #gridBar .gbtn .ic{display:flex;align-items:center;justify-content:center}
+#gridBar .gbtn .iico,.segbtn .iico{transition:transform var(--dur-fast) var(--ease-out)}
 #gridBar .gbtn:hover{background:var(--panel3);color:var(--tx)}
+#gridBar .gbtn:hover .iico,.segbtn:hover .iico{transform:scale(1.08)}
+#gridBar .gbtn:active .iico,.segbtn:active .iico{transform:scale(.94)}
 #gridBar .gbtn.on{background:var(--ac-soft);color:var(--ac2-tx)}
 /* 分段控件（网格｜列表） */
 .seg{display:flex;align-items:center;gap:calc(2px*var(--fsx));padding:1px;border-radius:var(--r-md);
@@ -187,7 +206,7 @@ body.flow #perPage,body.flow .pgjump{display:none}
    降权靠颜色与底色，不靠缩小。
    ⚠️ 只限定在 #gridBar 内 —— 设置面板的密度档位同样是 .seg，
       那里是主控件，透明底会让它失去"可点"的暗示（别把降权做成全局）。 */
-#gridBar .seg{background:transparent;border-color:var(--border)}
+#gridBar .seg{background:color-mix(in srgb,var(--panel) 60%,transparent);border-color:var(--hairline)}
 
 /* ---------- 底栏分页（规范 7：分页居中、每页数量右对齐） ----------
    结构：[‹] [页码 .pgnums（横向滚动）] [›]；左右箭头固定在两端，
@@ -200,7 +219,7 @@ body.flow #perPage,body.flow .pgjump{display:none}
 #pager .pgnums::-webkit-scrollbar{display:none}
 #pager button{min-width:calc(24px*var(--fsx));width:auto;height:calc(24px*var(--fsx));
   min-height:calc(24px*var(--fsx));padding:0 var(--sp-1);font-size:var(--fs-sm);
-  color:var(--tx2);border-radius:var(--r-pill);line-height:var(--lh-none);font-variant-numeric:tabular-nums;
+  color:var(--tx2);border-radius:var(--r-sm);line-height:var(--lh-none);font-variant-numeric:tabular-nums;
   flex:none}
 /* 页码与省略号等宽：同一屏下槽位数恒定（个数由 JS 按可用宽度算，见 settings.js 的
    pagerSlots()），三个分支总长都等于槽位数 —— 翻页时整行宽度不变，居中后不会左右抖 */
@@ -424,9 +443,10 @@ html.rc-tags-type #listHead .lh-type,html.rc-tags-type body.list-view #grid .car
 html.rc-dim-size #listHead .lh-dim,html.rc-dim-size body.list-view #grid .card .lv-dim,
 html.rc-dim-size #listHead .lh-size,html.rc-dim-size body.list-view #grid .card .lv-size{display:none}
 /* 目录行：列表里也压成一行 */
-body.list-view #grid .card.dir{flex-direction:row;justify-content:flex-start;height:calc(48px*var(--fsx));
+body.list-view #grid .card.dir{flex-direction:row;align-items:center;justify-content:flex-start;
+  height:calc(48px*var(--fsx));padding:0 var(--sp-2);
   aspect-ratio:auto;gap:calc(10px*var(--fsx))}
-body.list-view #grid .card.dir .fic{font-size:calc(20px*var(--fsx));
+body.list-view #grid .card.dir .fic{margin-bottom:0;font-size:calc(20px*var(--fsx));
   width:auto;height:auto;background:transparent;transform:none}
 body.list-view #grid .card.dir .fic .iico{width:calc(20px*var(--fsx));height:calc(20px*var(--fsx))}
 body.list-view #grid .card.dir .dn{flex:1 1 auto;max-width:none;text-align:left}
@@ -493,103 +513,77 @@ body.list-view #grid .card.dir .dc{flex:0 0 auto;color:var(--tx3)}
    ⇒ 现在只在动画期挂 will-change，动画结束随类一起移除，不常驻图层。 */
 #left.side-anim{will-change:transform}
 
-/* 区块：统一左右内边距，区块之间用发丝线分隔 */
+/* 区块：统一左右内边距，区块之间用极细发丝线分隔 */
 #left .lsec{display:flex;flex-direction:column;min-height:0;padding:0 var(--sp-3)}
-#left .lsec + .lsec{margin-top:var(--sp-3);padding-top:var(--sp-3);
+#left .lsec + .lsec{margin-top:var(--sp-3);padding-top:var(--sp-2);
+  border-top:1px solid var(--hairline)}
+#left .lsec.grp-first{margin-top:var(--sp-4);padding-top:var(--sp-3);
   border-top:1px solid var(--border)}
-/* 组间节奏（V2.9.2 U7）：7 个分区按语义分两组 —— nav 定位（位置 / 库 / 生成参数）
-   与 org 组织（收藏 / 标签 / 格式 / 其他）。原 cfg 组（外观与操作）已整块搬进
-   设置抽屉，侧栏只留纯浏览分区，分组数随之由三组降为两组。
-   （H4 · 2026-10-06：org 组末块由「筛选」更名为「其他」—— 模型 / 采样器 / 分辨率
-     已迁进「生成参数」（H1 · 2026-10-07 该区由「工作流类型」更名为「生成参数」），
-     该区只留时间范围 + 标记状态。分组/顺序不变，故 .grp-first 不动。）
-   CSS 无法表达「前一个兄弟的分组不同」，所以用 .grp-first 标记组首块：
-   组内 = 发丝线 + 12px，组间 = 20px 大留白 + 亮一档发丝线（--border2）。
-   靠接近性分组，而不是给每组加框加底 —— 侧栏本来就窄，再堆容器会更挤。
-   折叠态由后面的 .collapsed 规则覆盖间距（只留分组线，保持可辨）。 */
-#left .lsec.grp-first{margin-top:var(--sp-5);padding-top:var(--sp-4);
-  border-top:1px solid var(--border2)}
-/* 全局首块（位置）：上方是品牌条，不再补线补间距 */
-#left .lsec.grp-first.grp-lead{margin-top:0;padding-top:0;border-top:none}
+/* 全局首块（位置）：上方是品牌条，补轻微呼吸间距 */
+#left .lsec.grp-first.grp-lead{margin-top:var(--sp-2);padding-top:0;border-top:none}
 
-/* 区块标题（规范 H2 的收敛值：13px/600；16px 会让 7 个分区挤掉一屏） */
-#left h4{font-size:var(--fs-ui);letter-spacing:var(--ls-tight);color:var(--tx2);
-  font-weight:var(--fw-semi);margin:0 0 var(--sp-2);user-select:none;display:flex;align-items:center;
+/* 区块标题：11px 静默结构标题，移除装饰性蓝竖条，靠字号与明度建立主次 */
+#left h4{font-size:calc(11px*var(--fsx));letter-spacing:var(--ls-wide);color:var(--tx3);
+  font-weight:var(--fw-semi);margin:0 0 var(--sp-1);user-select:none;display:flex;align-items:center;
   gap:var(--sp-1);flex:none;position:sticky;top:0;z-index:var(--z-cap);background:var(--panel);
-  padding:var(--sp-1) 0;border-radius:var(--r-sm)}
-#left h4::before{content:"";width:calc(3px*var(--fsx));height:calc(12px*var(--fsx));border-radius:1px;
-  background:var(--ac);flex:none}
+  padding:calc(3px*var(--fsx)) var(--sp-1);border-radius:var(--r-sm);cursor:pointer}
 #left h4 span:first-child{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#left h4 .ghost{padding:0 var(--sp-1);height:calc(22px*var(--fsx));min-height:calc(22px*var(--fsx));
-  font-size:var(--fs-micro);flex:none;display:inline-flex;align-items:center;justify-content:center}
-#left h4 .ghost .iico{width:calc(13px*var(--fsx));height:calc(13px*var(--fsx))}
-/* 区块可收起：点标题收起/展开，状态记在 localStorage（mv.sidecol），刷新后保持 */
-#left h4{cursor:pointer}
-#left h4:hover{color:var(--tx);background:var(--panel2)}
+#left h4 .ghost{padding:0 var(--sp-1);height:calc(20px*var(--fsx));min-height:calc(20px*var(--fsx));
+  font-size:calc(11px*var(--fsx));flex:none;display:inline-flex;align-items:center;justify-content:center}
+#left h4 .ghost .iico{width:calc(12px*var(--fsx));height:calc(12px*var(--fsx))}
+#left h4:hover{color:var(--tx2);background:var(--panel2)}
 #left h4:focus-visible{outline:none;color:var(--tx);background:var(--panel2);
-  box-shadow:var(--ring-in)}   /* 等效替代：2px 强调色内描边（U8 口径统一为 2px） */
-/* 组间层次（V2.9.2 U7）：只靠「标题明度 + 强调条不透明度」做一档主次，
-   不动字号、不改条宽 —— 分区字号一旦分档，13px 与 12px 混排反而更乱；
-   条宽改粗细也会让标题左缘参差。让视线先落在检索路径（nav）上，
-   组织类（org）退半档，需要时找得到但不抢注意力。
-   （原 cfg 档的 --tx3 / 2px 细条已随该组一并删除，本就无元素匹配。） */
-#left .lsec[data-grp="nav"] h4{color:var(--tx)}
-#left .lsec[data-grp="org"] h4::before{opacity:.85}
-/* 2026-11-16：分区标题右侧的「口径标注」——「库 · 全库」「位置 · 当前 N 项」。
-   标题 spans:first-child 已 flex:1 吃掉剩余宽度，标注必须 flex:none 不参与压缩；
-   空内容（顶层不显示当前目录数时）用 :empty 摘掉，免得白占一个 gap。 */
-#left h4 .lh-note{flex:none;font-size:var(--fs-micro);font-weight:var(--fw-semi);
+  box-shadow:var(--ring-in)}
+#left .lsec[data-grp="nav"] h4{color:var(--tx3)}
+#left h4 .lh-note{flex:none;font-size:calc(11px*var(--fsx));font-weight:var(--fw-normal);
   color:var(--tx3);letter-spacing:0;white-space:nowrap;font-variant-numeric:var(--num)}
 #left h4 .lh-note:empty{display:none}
-/* V4 批次 4：折叠箭头改用图标槽（伪元素塞不进 svg） */
-#left h4 .secar{flex:none;color:var(--tx3);display:flex;align-items:center;justify-content:center;
-  transition:transform var(--dur-fast) var(--ease-std)}
-#left h4 .secar .iico{width:calc(11px*var(--fsx));height:calc(11px*var(--fsx))}
+#left h4 .secar{flex:none;color:var(--tx3);opacity:.65;display:flex;align-items:center;justify-content:center;
+  transition:transform var(--dur-fast) var(--ease-std),opacity var(--dur-fast) var(--ease-std)}
+#left h4:hover .secar{opacity:1}
+#left h4 .secar .iico{width:calc(10px*var(--fsx));height:calc(10px*var(--fsx))}
 #left .lsec.collapsed > *:not(h4){display:none}
 #left .lsec.collapsed{margin-top:var(--sp-2);padding-top:var(--sp-2)}
 #left .lsec.collapsed h4{margin-bottom:0}
 #left .lsec.collapsed h4 .secar{transform:rotate(-90deg)}
 
-#left .lbox{display:flex;flex-direction:column;gap:var(--sp-2);padding:0}
+#left .lbox{display:flex;flex-direction:column;gap:var(--sp-1);padding:0}
 #left .lbox.lbox-in{margin-top:var(--sp-2)}
 #left .subh{font-size:var(--fs-micro);color:var(--tx3);letter-spacing:var(--ls-tight);display:flex;
   align-items:center;gap:var(--sp-1);padding:calc(2px*var(--fsx)) calc(2px*var(--fsx)) 0}
-#left .subh::after{content:"";flex:1;height:1px;background:var(--border)}
+#left .subh::after{content:"";flex:1;height:1px;background:var(--hairline)}
 #left .lbox select,#left #rootSel{width:100%;min-width:0;max-width:none}
+#left .lbox select{background-color:var(--panel2);border-color:var(--hairline);color:var(--tx2);font-size:var(--fs-sm)}
+#left .lbox select:hover{border-color:var(--border2);color:var(--tx)}
+#left .lbox select:focus{border-color:var(--ac2);color:var(--tx)}
 
 /* ---------- 常用目录：自定义下拉 ----------
    原生 <select> 未展开时 hover 不显示 title，多个同名 output 无法区分；
    改为自定义 listbox：按钮/菜单项均可 hover 显示完整路径，同名项自动附加父目录名后缀 */
 #left .rs-wrap{position:relative;display:block}
-#left .rs-btn{display:flex;align-items:center;gap:var(--sp-1);width:100%;
+#left .rs-btn{display:flex;align-items:center;gap:var(--sp-2);width:100%;
   min-width:0;height:var(--h-ctl);min-height:var(--h-ctl);padding:0 var(--sp-2);
   font:inherit;font-size:var(--fs-ui);color:var(--tx);text-align:left;
-  background:var(--panel2);border:1px solid var(--border);border-radius:var(--r-sm);
+  background:var(--panel2);border:1px solid var(--hairline);border-radius:var(--r-sm);
   cursor:pointer;transition:border-color var(--dur-fast),background var(--dur-fast)}
-#left .rs-btn:hover{background:var(--panel3)}
+#left .rs-btn:hover{background:var(--panel3);border-color:var(--border2)}
 #left .rs-btn:focus-visible,#left .rs-btn[aria-expanded="true"]{outline:none;
   border-color:var(--ac2);box-shadow:var(--ring)}
-#left .rs-ico{flex:none;font-size:var(--fs-sm);opacity:.85}
+#left .rs-ico{flex:none;font-size:var(--fs-sm);color:var(--ac-tx);display:flex;align-items:center;opacity:.9}
 #left .rs-txt{flex:1;min-width:0;display:flex;align-items:baseline;gap:var(--sp-1);overflow:hidden}
 #left .rs-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #left .rs-suf{flex:none;font-size:var(--fs-micro);color:var(--tx3);white-space:nowrap}
-/* A 方案（2026-10-07）：根目录**总数**从 #sideNav 根行挪到这里（原那行已删）。
-   flex:none + nowrap —— 窄栏时优先压缩 `.rs-name`（它自带 ellipsis），数字不被切；
-   与 `.rs-suf`（同名根目录的后缀）并列时也不互相抢位。 */
-#left .rs-hint{flex:none;font-size:var(--fs-micro);color:var(--tx3);white-space:nowrap}
+#left .rs-hint{flex:none;font-size:var(--fs-micro);color:var(--tx3);white-space:nowrap;font-variant-numeric:var(--num)}
 #left .rs-car{flex:none;color:var(--tx3);display:flex;align-items:center;justify-content:center;
   transition:transform var(--dur-fast)}
 #left .rs-car .iico{width:calc(11px*var(--fsx));height:calc(11px*var(--fsx))}
 #left .rs-btn[aria-expanded="true"] .rs-car{transform:rotate(180deg)}
 #rootMenu{position:fixed;z-index:var(--z-menu2);min-width:calc(190px*var(--fsx));
   max-width:calc(380px*var(--fsx));
-  /* 高度上限跟着视口走（V2.9.2 修复）：8 个常用目录 + 分隔 +「选择文件夹…」约 400px，
-     原先写死的 340px 会把末尾一两项裁到可视区外 —— 不是滚动不到，是 elementFromPoint
-     真的点不到，用户表现为「切不到某个目录」。60vh 在 720p 上约 432px 够放。 */
   max-height:min(74vh, calc(600px*var(--fsx)));
   display:flex;flex-direction:column;overflow:hidden;
   padding:0;background:var(--surface-glass);border:1px solid var(--border2);
-  border-radius:var(--r-md);backdrop-filter:blur(var(--blur-md));box-shadow:var(--sh-2),var(--glass-edge);
+  border-radius:var(--r-md);box-shadow:var(--sh-2);
   animation:popIn var(--dur-fast) var(--ease-out)}
 /* 只有目录列表滚动，底部入口不参与滚动 */
 #rootMenu .rm-list{display:flex;flex-direction:column;min-height:0;
@@ -641,39 +635,52 @@ body.list-view #grid .card.dir .dc{flex:0 0 auto;color:var(--tx3)}
 #left .densWrap .dlabel{font-size:var(--fs-micro);color:var(--tx2);letter-spacing:var(--ls-tight)}
 #left .densWrap .dval{font-size:var(--fs-micro);color:var(--ac-tx);font-variant-numeric:tabular-nums}
 #left .densWrap .dtick{display:flex;justify-content:space-between;font-size:calc(9.5px*var(--fsx));color:var(--tx3);padding:0 1px}
-/* 左栏折叠把手：贴左栏右缘，收起后自动贴到最左，始终可点 */
-#leftTgl{position:absolute;top:calc(var(--top-h) + var(--sp-3));left:0;z-index:var(--z-raise);
-  width:calc(20px*var(--fsx));height:calc(56px*var(--fsx));display:flex;align-items:center;justify-content:center;
-  font-size:calc(9px*var(--fsx));color:var(--tx3);background:var(--panel2);border:1px solid var(--border);
-  border-left:none;border-radius:0 var(--r-lg) var(--r-lg) 0;cursor:pointer;padding:0;
-  /* 定位改用 transform（2026-10-20）：left 是布局属性，逐帧过渡会**带动 #content 重排**
-     —— 实测它一台机器上独占 46 次布局 / 4.8~6.2ms，是当时唯一残留的布局来源。
-     现在 left 固定 0，位移由 transform 承担，动画期纯合成。 */
-  transform:translateX(calc(var(--left-w) - 1px));
-  transition:color var(--dur-fast)}
-#leftTgl .iico{width:calc(12px*var(--fsx));height:calc(12px*var(--fsx))}
-#leftTgl:hover{color:var(--tx);background:var(--panel3)}
-/* 动画期：与 #left 同节奏位移（同样由 Web Animations 驱动），只挂 will-change */
+/* 左栏折叠开关：平齐停靠于侧栏顶角；收起后平齐落入工具条最左，不侵入画布 */
+#leftTgl{position:absolute;top:var(--sp-1);left:calc(var(--left-w) - var(--h-ctl) - var(--sp-2));z-index:var(--z-raise);
+  width:var(--h-ctl);height:var(--h-ctl);min-height:0;display:flex;align-items:center;justify-content:center;
+  font-size:calc(9px*var(--fsx));color:var(--tx3);background:transparent;border:1px solid transparent;
+  border-radius:var(--r-sm);cursor:pointer;padding:0;transform:none;
+  transition:color var(--dur-fast),background-color var(--dur-fast),border-color var(--dur-fast)}
+#leftTgl .iico{width:calc(14px*var(--fsx));height:calc(14px*var(--fsx))}
+#leftTgl:hover{color:var(--tx);background:var(--panel2);border-color:var(--border)}
 #leftTgl.side-anim{will-change:transform}
-/* 收起后贴视口最左，需要一条左边线。用 inset 阴影而不是 border-left：
-   border 会让按钮宽度 +1px ⇒ 收起那一帧按钮自身抖一下（原先就有的起手微跳）；阴影不占布局。 */
-#left.collapsed~#leftTgl{transform:translateX(0);box-shadow:inset 1px 0 0 var(--border)}
+#left.collapsed~#leftTgl{left:var(--sp-2);background:var(--panel2);border-color:var(--border);box-shadow:none}
+#left.collapsed~#content #gridBar{padding-left:calc(var(--h-ctl) + var(--sp-3))}
 
-/* ---------- 侧栏导航条目（规范 5.1：默认无底 / 悬停浅底 / 选中白字加粗 + 左侧强调条） ---------- */
+/* ---------- 侧栏导航条目（语义微色图标 + 柔和渐变选中底 + 微移触感） ---------- */
 .litem{display:flex;align-items:center;gap:var(--sp-2);padding:0 var(--sp-2);
-  border-radius:var(--r-md);cursor:pointer;color:var(--tx2);min-height:var(--h-ctl);white-space:nowrap;
-  font-size:var(--fs-ui);transition:background-color var(--dur-base) var(--ease-std),color var(--dur-base) var(--ease-std)}
+  border:1px solid transparent;
+  border-radius:var(--r-sm);cursor:pointer;color:var(--tx2);min-height:var(--h-ctl);white-space:nowrap;
+  font-size:var(--fs-ui);transition:background-color var(--dur-fast) var(--ease-std),color var(--dur-fast) var(--ease-std),border-color var(--dur-fast) var(--ease-std)}
 .litem:hover{background:var(--panel2);color:var(--tx)}
-.litem.on{background:var(--s-active);color:var(--tx);font-weight:var(--fw-semi);
-  box-shadow:var(--bar-ac)}
+.litem.on{background:linear-gradient(90deg,color-mix(in srgb,var(--ac) 16%,transparent),color-mix(in srgb,var(--ac) 5%,transparent));
+  border-color:color-mix(in srgb,var(--ac) 24%,transparent);
+  color:var(--tx);font-weight:var(--fw-semi);box-shadow:none}
+.litem.on .ic{color:var(--ac-tx);opacity:1}
+/* 解决「库→全部」与「生成参数→全部 / 标签→全部图片」多主高亮冲突：默认「不限」项退为安静中性态，具体筛选项才点亮强调色 */
+#wfNav .litem[data-w=""].on,
+#tagNav .litem[data-t="__clear__"].on{background:var(--panel2);border-color:var(--hairline);color:var(--tx);font-weight:var(--fw-semi)}
+#wfNav .litem[data-w=""].on .ic,
+#tagNav .litem[data-t="__clear__"].on .ic{color:var(--tx2)}
 .litem .ic{width:calc(18px*var(--fsx));display:flex;align-items:center;justify-content:center;
-  text-align:center;font-size:var(--fs-sm);flex:none;opacity:.9}
-.litem .ic .iico{width:calc(16px*var(--fsx));height:calc(16px*var(--fsx))}
+  text-align:center;font-size:var(--fs-sm);flex:none;opacity:.82;
+  transition:transform var(--dur-fast) var(--ease-out),color var(--dur-fast) var(--ease-std),opacity var(--dur-fast) var(--ease-std)}
+.litem:hover .ic{opacity:1;transform:translateX(1px)}
+.litem .ic .iico{width:calc(15px*var(--fsx));height:calc(15px*var(--fsx))}
+/* 克制语义微着色：仅染细线图标，帮助快速扫读分类 */
+#libNav .litem[data-k="image"]:not(.on) .ic{color:var(--tg-blue-tx)}
+#libNav .litem[data-k="video"]:not(.on) .ic{color:var(--tg-purple-tx)}
+#libNav .litem[data-k="workflow"]:not(.on) .ic{color:var(--tg-teal-tx)}
+#libNav .litem[data-k="marked"]:not(.on) .ic{color:var(--tg-yellow-tx)}
+#wfNav .litem[data-w="t2i"]:not(.on) .ic{color:var(--tg-blue-tx)}
+#wfNav .litem[data-w="i2i"]:not(.on) .ic{color:var(--tg-teal-tx)}
+#wfNav .litem[data-w="cn"]:not(.on) .ic{color:var(--tg-orange-tx)}
 .litem .nm,.tlvl .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.litem .cnt{margin-left:auto;font-size:var(--fs-micro);color:var(--tx3);background:var(--panel2);
-  border-radius:var(--r-pill);padding:0 var(--sp-1);min-width:calc(34px*var(--fsx));text-align:center;
+.litem .cnt{margin-left:auto;font-size:var(--fs-micro);color:var(--tx3);background:transparent;
+  border-radius:0;padding:0;min-width:calc(24px*var(--fsx));text-align:right;
   font-variant-numeric:var(--num);flex:none}
-.litem.on .cnt{color:var(--tx2);background:var(--s-chip)}
+.litem.on .cnt{color:var(--tx2);background:transparent}
+.litem .cnt.z,#tagNav .tlvl .c.z{opacity:.42}
 .litem .star{margin-left:auto;font-size:var(--fs-sm);color:var(--gold);display:none}
 /* 卡片标记角标（⚑ + 状态）：与收藏角标同层，靠左放置避免互相遮挡 */
 /* A2（2026-10-30 · UI 美化 A 组）：形态收到统一规格（高度 / 圆角 / 字号 / 内距），
