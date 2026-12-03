@@ -410,20 +410,32 @@ body.solo #btnRefresh{display:none !important}
    原来的「RED ↗」「COM ↗」占面板内容宽 23%，且每行重复两个蓝色箭头 —— 视觉噪音大、
    把名字挤到只剩 ~16 个汉字。现在固定约 44px，两站仍各自可点、各自可聚焦；
    站点全称与实际状态（直达版本 / 按名搜索）写在 title 与 aria-label 里。
-   箭头用 ::after 装饰（不占 DOM、不可点），点击区只属于两个字母格。 */
-#meta .lora-sites{display:inline-flex;flex:none;align-items:stretch;
-  height:calc(17px*var(--fsx));border:1px solid var(--border2);
-  border-radius:calc(5px*var(--fsx));overflow:hidden;font-size:var(--fs-micro);line-height:1}
-#meta .lora-sites::after{content:"↗";display:inline-flex;align-items:center;
-  padding:0 calc(4px*var(--fsx)) 0 calc(3px*var(--fsx));color:var(--ac-tx);opacity:.7}
+   箭头用 ::after 装饰（不占 DOM、不可点），点击区只属于两个字母格。
+
+   ⚠️ 2026-12-01 撤掉胶囊外壳：上述 `[R│C] ↗` 在 8 行重复下右边缘成了「栅栏」——
+   外边框 + 中间 1px 分隔线 + 装饰箭头三层叠在一起；而那个 ↗ 点不动，
+   在任何界面里都表示「新窗口打开」，点了没反应比不放箭头更误导。
+   现在退成 `R · C` 两个小字（--tx3 静默），hover 才升到 --ac-tx：
+   DOM、data-host、链接、title/aria-label、[data-state] 状态标记**一律不变**，
+   改的只是外壳与配色 —— 实测省 12.3px 给名字（fsx=1 / 面板 300px），视觉上也不再抢戏。 */
+#meta .lora-sites{display:inline-flex;flex:none;align-items:center;
+  column-gap:calc(5px*var(--fsx));font-size:var(--fs-micro);line-height:1;color:var(--tx3)}
 #meta .lora-civitai{flex:none;display:inline-flex;align-items:center;justify-content:center;
-  min-width:calc(15px*var(--fsx));padding:0 calc(2px*var(--fsx));color:var(--ac-tx);
-  text-decoration:none;white-space:nowrap}
-#meta .lora-civitai+.lora-civitai{border-left:1px solid var(--border2)}
-#meta .lora-civitai:hover{background:var(--panel3);text-decoration:none}
+  min-width:calc(15px*var(--fsx));min-height:calc(17px*var(--fsx));
+  padding:0 calc(2px*var(--fsx));color:inherit;
+  text-decoration:none;white-space:nowrap;transition:color .12s ease}
+/* 中点绝对定位落在列间空隙里：不占布局 ⇒ C 格仍靠 min-width 居中，不会右偏；
+   若写成普通伪元素，C 的内容宽会多出「·」的宽，每次都是肉眼可见的 1~2px 偏移。 */
+#meta .lora-civitai+.lora-civitai{position:relative}
+#meta .lora-civitai+.lora-civitai::before{content:"·";position:absolute;top:50%;
+  right:calc(100% + calc(1px*var(--fsx)));transform:translateY(-50%);
+  color:var(--tx3);opacity:.55;pointer-events:none}
+#meta .lora-civitai:hover{color:var(--ac-tx);text-decoration:none}
 /* 只有「确认没匹配上、只能按名搜」才变淡 —— 匹配成功不改变外观，避免打开瞬间闪一下 */
 #meta .lora-civitai[data-state="search"]{opacity:.7}
-#meta .lora-civitai:focus-visible{outline:2px solid var(--ac);outline-offset:-2px}
+/* 无外壳后 -2px 的 inset 轮廓会压在字上，改成外扩 1px 才看得出焦点 */
+#meta .lora-civitai:focus-visible{outline:2px solid var(--ac);outline-offset:1px;
+  border-radius:calc(3px*var(--fsx))}
 #meta .lora-nm{flex:1;min-width:0;font-size:var(--fs-meta);color:var(--tx2);
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
   direction:rtl;text-align:left;unicode-bidi:plaintext}
