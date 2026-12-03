@@ -638,7 +638,11 @@ html[data-theme="light"] #vidBar{
   --input-bg:var(--s-panel);
   color-scheme:dark;
   --ac:var(--d-ac); --ac2:var(--d-ac2); --ac-soft:color-mix(in srgb,var(--ac) 16%,transparent);
-  --ac-tx:var(--d-ac-tx); --ac2-tx:var(--d-ac2-tx);
+  /* 固定深色区必须用 --s-* 那套（文字色 #94B8FA，比 --d-ac-tx 的 #7CA6F5 更亮）。
+     PR #3 曾顺手换成 --d-ac-tx，对比页/视频条在亮色主题下强调文字随之变暗，
+     被 accent_theme_check 第 3 组抓出。--s-ac-tx 本身即 var(--d-ac2-tx)，
+     所以 5 套强调色依然联动，不存在「换回 --s-* 就不跟随预设」的问题。 */
+  --ac-tx:var(--s-ac-tx); --ac2-tx:var(--s-ac2-tx);
   --ring-solid:var(--ac);
   --ring-soft:color-mix(in srgb,var(--ac) 38%,transparent);
   --ring:0 0 0 3px var(--ring-soft),0 0 0 1px var(--ring-solid);
