@@ -207,11 +207,12 @@ function renameFavCatDialog(oldName){
         return;
       }
       if(Array.isArray(S.extraCats)) S.extraCats=S.extraCats.filter(x=>x!==oldName);
-      /* 正在看这个分类 ⇒ 把筛选状态跟到新名下，否则当前视图会空掉 */
-      if((S.filters.favcat||"*")===oldName){
-        if(favMode) setFavCatFilter(nm, true);       // setter 内部会重新拉 fav_view
-        else S.filters.favcat=nm;
-      }
+      /* 正在看这个分类 ⇒ 把筛选状态跟到新名下，否则当前视图会空掉。
+         ⚠️ 必须走 setter：直接写 `S.filters.favcat` 会跳过 syncFiltersUI()，
+         筛选条上的「收藏分类：旧名」就留在那儿不动（h2_ghostctl A10 咬到的正是这一处）。
+         wantFav 传 favMode：在收藏夹视图里要按新分类重拉 /api/fav_view，
+         目录视图里 setter 走 applyFilter()，净效果与原来的静默改状态一致。 */
+      if((S.filters.favcat||"*")===oldName) setFavCatFilter(nm, favMode);
       await refreshFavCats();
       if(typeof buildFavNav==="function") buildFavNav();
       const n=r.moved|0;

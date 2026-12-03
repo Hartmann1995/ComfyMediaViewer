@@ -1941,9 +1941,10 @@ window.closeLb=function(){
       const row=document.createElement("div"); row.className="set-row";
       const sp=document.createElement("span");
       sp.textContent=rel;
-      /* 悬停给完整绝对路径：清单里存的是相对根的串，光看名字未必分得清是哪一层 */
-      sp.title=rootTxt ? (rootTxt+"\\"+String(rel).replace(/\//g,"\\")) : String(rel);
-      sp.setAttribute("data-tip", sp.title);
+      /* 悬停给完整绝对路径：清单里存的是相对根的串，光看名字未必分得清是哪一层。
+         只写 data-tip —— 之前 title 和 data-tip 同时写，悬停会同时弹出原生提示与自绘气泡。 */
+      const fullPath = rootTxt ? (rootTxt+"\\"+String(rel).replace(/\//g,"\\")) : String(rel);
+      sp.setAttribute("data-tip", fullPath);
       const b=document.createElement("b");
       const btn=document.createElement("button");
       btn.className="sm"; btn.type="button"; btn.textContent="恢复";
@@ -2140,7 +2141,9 @@ window.closeLb=function(){
     const repoEl = document.getElementById("setRepoUrl");
     if(repoEl){
       repoEl.textContent = repoUrl.replace(/^https?:\/\//, "") || "—";
-      repoEl.title = repoUrl;
+      /* 全程走 data-tip（自绘气泡）：原生 title 会和气泡双显，见 v4_batchD2 的 B2 判据。
+         地址为空时不写（data-tip="" 在 show() 里直接 return，不会冒出空气泡）。 */
+      if(repoUrl) repoEl.dataset.tip = repoUrl; else delete repoEl.dataset.tip;
     }
     document.querySelectorAll("[data-about-open]").forEach(b=>{
       const key = b.dataset.aboutOpen;

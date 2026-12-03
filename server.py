@@ -16535,6 +16535,12 @@ def _restart_env():
     env = os.environ.copy()
     for k in [k for k in env if k == "_MEIPASS2" or k.startswith("_PYI_")]:
         env.pop(k, None)
+    # 2026-12-03：告诉新进程「这次是旧进程主动交班」。
+    # 没有这个标志，新进程启动时会先撞上旧进程**还持有**的单实例互斥量、以及仍在
+    # 监听的端口 ⇒ 判定「已有实例在运行」直接 exit 0；而旧进程在下面 1.5s 的存活
+    # 观察里看到它退出 ⇒ 判定重启失败、关掉监听这一步都不做 ⇒ **重启按钮永远点不动**
+    # （p0fix_shell H2b 实测：新进程 rc=0 秒退，旧进程 20s 不退出）。
+    env["CMV_RESTART_HANDOFF"] = "1"
     return env
 
 
@@ -17368,7 +17374,10 @@ def main():
     _lan_tok = _lan_cookie_token(_st0) if _lan_on else ""
 
     # —— 单实例：目标端口段上已有本程序实例 → 唤起它的浏览器，本进程退出 ——
-    if not _lan_on:                 # 手机访问模式不参与单实例合并（端口要能被手机直连）
+    # 2026-12-03：重启交接过来的子进程必须**跳过**这段合并逻辑 —— 它看到的「已有
+    #   实例」正是正要退场的旧进程。跳过之后它会在下面等旧进程释放端口再绑回去。
+    _handoff = os.environ.get("CMV_RESTART_HANDOFF") == "1"
+    if not _lan_on and not _handoff:                 # 手机访问模式不参与单实例合并（端口要能被手机直连）
         # 4.3-10：先抢进程级互斥量。抢不到说明另一个进程正在启动或已在运行 ——
         # 等它把端口监听起来（最多 ~2.8s）再走下面的「唤起既有实例」分支，
         # 绝不允许「两个进程同时探测到没人监听」⇒ 各绑一个端口。
@@ -17425,6 +17434,13 @@ def main():
         root = default_root()
         if _is_volume_root(root):        # 极端：连探测出来的默认都是卷根（cwd 在盘根且无常用目录）
             log(f"[root] 探测到的默认目录仍是卷根 {root!r}，请用 --root 显式指定一个具体文件夹。")
+    # 2026-12-03：重启交接 —— 旧进程要「看到新进程活着」才肯关监听（A06），而新进程
+    #   现在跳过了单实例合并，会抢先 bind 而顺延到 +1 端口（用户页面就断在原端口）。
+    #   这里先等旧进程让出首选端口（最多 8s；旧进程的观察期是 1.5s，正常 <2s 就空）。
+    if _handoff and not _lan_on:
+        _dl = time.time() + 8.0
+        while time.time() < _dl and _port_listening(args.port):
+            time.sleep(0.05)
     with STATE_LOCK:
         STATE["root"] = str(Path(root).resolve())
         if _lan_on:

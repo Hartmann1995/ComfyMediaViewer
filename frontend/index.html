@@ -61,7 +61,7 @@
 <header id="top">
   <button id="btnUp" class="tbtn" data-tip="返回上级"><span class="ic"></span></button>
   <div id="crumbs"></div>
-  <span id="roChip" class="ro-chip" hidden title="手机 / 远程访问为只读模式：删除、换目录等操作需要在电脑上完成">只读</span>
+  <span id="roChip" class="ro-chip" hidden data-tip="手机 / 远程访问为只读模式：删除、换目录等操作需要在电脑上完成">只读</span>
   <div id="qbox">
     <!-- 2026-10-07（用户要求）：搜索范围**默认「提示词」** —— CMV 的核心价值就是按提示词找图，
          原名模式会让新用户第一眼以为这只是个「看文件名」的工具。
@@ -661,7 +661,7 @@
           <div class="set-gl">项目</div>
           <div class="about-repo">
             <!-- 地址由 /api/sysinfo 的 links 回填（单一来源在 server.py），HTML 不写死 -->
-            <code class="about-url" id="setRepoUrl" title="">—</code>
+            <code class="about-url" id="setRepoUrl">—</code>
             <div class="about-acts">
               <button class="sm" type="button" data-about-open="repo" disabled>在 GitHub 打开</button>
             </div>

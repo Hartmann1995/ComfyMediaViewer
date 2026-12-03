@@ -189,6 +189,10 @@ button.set-tgl[aria-checked="true"] .set-tgl-sw::after{left:calc(16px*var(--fsx)
 
 .accent-row{display:flex;align-items:center;gap:var(--sp-3);padding:var(--sp-1) 0}
 .acc-dot{width:calc(26px*var(--fsx));height:calc(26px*var(--fsx));min-height:0;padding:0;
+  /* --dot 由每个按钮的**行内** style 给（蓝/紫/青/金/粉），这里给缺省值：
+     ① 静态令牌审计看不到行内定义，会在「未定义变量」里报 --dot（2026-12-03 实测）；
+     ② 万一某个按钮忘了写行内值，圆点也不会变成透明洞。 */
+  --dot:var(--ac);
   border-radius:var(--r-pill);background:var(--dot);border:calc(2px*var(--fsx)) solid transparent;
   box-shadow:inset 0 1px 0 rgba(255,255,255,.25);
   transition:transform var(--dur-fast) var(--ease-out),box-shadow var(--dur-fast) var(--ease-std)}

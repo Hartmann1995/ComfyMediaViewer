@@ -1,7 +1,12 @@
 # 默认按文本处理，由 git 自动判定
-* text=auto
+# 2026-12-03：显式 eol=lf。原来只写 `text=auto`，在 Windows 上 checkout 会按
+# core.eol=native 落成 CRLF —— server.py 于是变成 17535 行全 CRLF（git status
+# 仍是干净的，因为索引里是 LF），但门禁 A0「server.py 仍是纯 LF」会全线翻红，
+# 且任何 `\n` 硬编码的静态判据都可能被多出来的 \r 咬到。
+* text=auto eol=lf
 
 # Windows 批处理必须是 CRLF，否则 cmd 解析会出错
+#（放在 eol=lf 之后声明，后者优先）
 *.bat text eol=crlf
 *.cmd text eol=crlf
 

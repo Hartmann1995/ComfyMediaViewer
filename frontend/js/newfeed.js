@@ -56,7 +56,7 @@
       + '<span class="nf-n" aria-live="polite"></span>'
       /* 收起按钮原来是个**没有内容的空 button**：既不显示任何图标，又被全局
          button 的 min-height/padding 撑到 28×24，把整个头部顶高。现在补图标并压尺寸。 */
-      + '<button class="nf-mini" type="button" title="收起到角落" aria-label="收起新图浮窗">'
+      + '<button class="nf-mini" type="button" data-tip="收起新图浮窗" aria-label="收起新图浮窗">'
       +   '<svg viewBox="0 0 12 12" aria-hidden="true">'
       +   '<path d="M3.2 6h5.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>'
       +   '</svg></button>'
