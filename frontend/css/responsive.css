@@ -47,7 +47,7 @@ body.nav-open #navBack{display:block}
 
 @media (max-width:620px){
   /* 触摸目标不小于约 40px */
-  #top .tbtn,#lb-top button,#lb-top select,#batchBar button,#filterChips button{
+  #top .tbtn,#lb-top button,#lb-top .acts select,#vidBar button,#vidBar select,#batchBar button,#filterChips button{
     min-height:calc(40px*var(--fsx))}
   /* B6（2026-10-28）：上面那 5 组只是「顶栏/大图条/批量条/筛选条」，**工具条与内容区没覆盖**：
      · #gridBar 的图标按钮与下拉是 --h-ctl = 28px（375px 宽屏上 5 个并排，指头一按就串行）；
@@ -62,6 +62,7 @@ body.nav-open #navBack{display:block}
   .tagchip{padding-right:calc(2px*var(--fsx))}
   .tagchip .x{width:calc(32px*var(--fsx));height:calc(32px*var(--fsx))}
   #top{height:auto;min-height:var(--top-h);padding:var(--sp-2)}
+  #qbox{height:calc(40px*var(--fsx));border-radius:var(--r-pill)}
   /* B4（2026-10-28）：窄屏给卡片一个 150px 下限，别让密集档位把格子挤成一团。
      ⚠️ 这条规则原来写在 layout.css 的 620 断点里，**从来没生效过** ——
         `#grid` 在 gallery.css:12 也有同权重声明，而 gallery.css 后加载 ⇒ 一直是它赢。
@@ -94,16 +95,18 @@ body.nav-open #navBack{display:block}
      同特异性写一遍即可（responsive.css 在 viewer.css 之后加载）。 */
   #side.hidden~#sideTgl{right:var(--sp-3)}
   #lbMid:has(> #side:not(.hidden)) #navR{right:var(--sp-2)}
-  #lbFilm{max-height:calc(72px*var(--fsx))}
+  #lbFilm{--film-max:calc(72px*var(--fsx))}
+  /* 视频条在窄屏换行时，底部仍要给胶片条开关留出点击空间。 */
+  #vidBar{bottom:calc(var(--sp-3) + 20px*var(--fsx))}
   /* 工具条：只剩视图/排序/批量，窄屏压缩间距即可 */
   /* 620 @150% 下工具条多了「敏感内容」三态控件 ⇒ 间距再收一档：
      gap 走 --sp-2 → --sp-1，内边距走 --pad-page → --sp-2。
      后者与下面 `#top` 的窄屏处理同源（同一条策略，不是新发明）。
-     ⚠️ 别去改 `#gridBar #sort` 的 max-width：下拉的自然宽本来就小于上限，
-     实测改成 96px 收不到任何像素（无效改动）。 */
+     排序下拉沿用底栏的紧凑箭头留位，避免 620px / 150% 时批量按钮单独换行。 */
   #gridBar{gap:var(--sp-1);padding-left:var(--sp-2);padding-right:var(--sp-2)}
   #gridBar .glbl{display:none}
-  #gridBar #sort{max-width:calc(130px*var(--fsx))}
+  #gridBar #sort{max-width:calc(130px*var(--fsx));padding-inline:var(--sp-1) calc(20px*var(--fsx));
+    background-position:right calc(5px*var(--fsx)) center}
   /* 底栏：页码可达 3 位数 × 10 个，只有中间的页码列表横向滚动，
      左右箭头与「每页数量」始终固定可见 */
   #bot{gap:var(--sp-2);padding:0 var(--sp-2);overflow:hidden}

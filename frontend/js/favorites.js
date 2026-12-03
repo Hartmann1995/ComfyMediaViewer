@@ -47,16 +47,16 @@ function fillCatSelect(sel, withAll){
    2026-10-31（用户实测）：`#lbCat` 框宽 91px，而选中「默认」时文字只占 24px ——
    整整 67px 是空白。原因不是 padding，而是原生 <select> 的**固有宽度取最长 option**
    （这里永远是「新建分类…」）撑出来的；显示哪一项它都那么宽。
-   修法：按当前选中项的文字实测宽度现算，`文字 + 24px（内边距 + 下拉箭头）`，
-   并按字号档位（--fsx）上下夹紧：下限 44px / 上限 140px。
+   修法：按当前选中项的文字宽度，加上包含箭头空间的内边距与边框，
+   并按字号档位（--fsx）夹在 56px 到 140px 之间。
    上限是必要的：分类名最长 20 字，不夹会把顶栏撑爆（那正是本批要修的病）。
    ⚠️ 只在 fillCatSelect 末尾与 change 之后调用；拖动字号滑块时由
       settings.js 的 applyFs 统一重算（--fsx 变了，量出来的宽就过期了）。 */
 function mvFitCatSelect(sel){
   sel = sel || document.getElementById("lbCat");
   if(!sel) return;
-  const fsx=parseFloat(getComputedStyle(document.documentElement)
-    .getPropertyValue("--fsx"))||1;
+  const style=getComputedStyle(sel);
+  const fsx=parseFloat(style.getPropertyValue("--fsx"))||1;
   const txt=(sel.selectedOptions && sel.selectedOptions[0])
     ? sel.selectedOptions[0].textContent : "";
   let tw=0;
@@ -65,15 +65,16 @@ function mvFitCatSelect(sel){
        font 由一堆令牌组合而来（字号走 --fsx），拼错一个字符量出来就是错的。 */
     const sp=document.createElement("span");
     sp.style.cssText="position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre";
-    sp.style.font=getComputedStyle(sel).font;
+    sp.style.font=style.font;
     sp.textContent=txt;
     document.body.appendChild(sp);
     tw=sp.getBoundingClientRect().width;
     sp.remove();
   }
-  const CHROME=16 + 18*fsx;   // 下拉箭头 ≈16px（固定，不随字号缩放）+ 左右内边距 ≈18px×fsx
-  const w=Math.min(140*fsx, Math.max(56*fsx, tw+CHROME));
-  sel.style.width=Math.round(w)+"px";
+  const chrome=parseFloat(style.paddingLeft)+parseFloat(style.paddingRight)
+    +parseFloat(style.borderLeftWidth)+parseFloat(style.borderRightWidth);
+  const w=Math.min(140*fsx, Math.max(56*fsx, Math.ceil(tw+chrome)));
+  sel.style.width=w+"px";
 }
 window.mvFitCatSelect=mvFitCatSelect;
 /* 新建分类弹窗（替代浏览器 prompt，部分浏览器会拦截 prompt）

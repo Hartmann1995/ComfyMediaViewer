@@ -48,6 +48,13 @@
      color-mix 在本项目已有先例（dialogs.css 的热力条分级），不是新引入的语法。 */
   --ac-soft:color-mix(in srgb,var(--ac) 16%,transparent);
   --ac-a45:color-mix(in srgb,var(--ac) 45%,transparent);   /* 品牌方块光晕 */
+  --glass-edge-dark:inset 0 1px 0 rgba(255,255,255,.07);
+  --select-chev-dark:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%238A93A3' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5 6 7.5 9 4.5'/%3E%3C/svg%3E");
+  --surface-glass:color-mix(in srgb,var(--panel2) 82%,transparent);
+  --glass-edge:var(--glass-edge-dark);
+  --hairline:color-mix(in srgb,var(--border) 68%,transparent);
+  --sel-glow:color-mix(in srgb,var(--ac) 28%,transparent);
+  --select-chev:var(--select-chev-dark);
   --on-ac:#FFFFFF;       /* 强调色上的文字 */
   --gold:#E8C46A;        /* 收藏星标（规范未定义，沿用项目语义） */
   --hov:rgba(255,255,255,.05);
@@ -499,6 +506,11 @@ html[data-theme="light"]{
      真要拉开面层级，只能抬亮 panel2 或重配 tx3 / gold，**不要再动 panel3**。
      判据在 tests/contrast_wcag_check.py 的两条「静态令牌 × 五底求最差」断言里。 */
   --bg:#F4F6FA; --panel:#FFFFFF; --panel2:#EDF0F6; --panel3:#E1E6F0;
+  --surface-glass:color-mix(in srgb,var(--panel) 88%,transparent);
+  --glass-edge:inset 0 1px 0 rgba(255,255,255,.75);
+  --hairline:color-mix(in srgb,var(--border) 78%,transparent);
+  --sel-glow:color-mix(in srgb,var(--ac) 22%,transparent);
+  --select-chev:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%235E6674' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5 6 7.5 9 4.5'/%3E%3C/svg%3E");
   --input-bg:#F4F6FA; --sunken:#E8EBF2;
   --tip-bg:#161A22; --tip-tx:#FFFFFF;      /* 提示气泡（V31 第①步）：亮色走深底浅字，与面板拉开层次 */
   --border:#E2E6EF; --border2:#CFD6E4;
@@ -572,7 +584,7 @@ html[data-theme="light"]{
   --tg-orange-bg:rgba(251,146,60,.12); --tg-green-bg:rgba(163,230,53,.12);
   --tg-blue-bg:rgba(96,165,250,.12);   --tg-red-bg:rgba(248,113,113,.12);
   --ring-soft:color-mix(in srgb,var(--ac) 42%,transparent);     /* P1-28：亮色下柔光层略深，与实色描边配合 */
-  --ring-solid:#1B3F9E;                /* P1-28：亮色下实色层再压深一档，保证任意底可见 */
+  --ring-solid:var(--ac2);
   /* P1-29：三套遮罩在亮色下统一改用**偏蓝灰**的深色（不用纯黑 —— 纯黑压在白面板上发脏），
      并把不透明度整体降一档（亮色界面对「压暗」的容忍度比暗色界面低）。 */
   --mask-strong:rgba(16,18,24,.62);
@@ -588,6 +600,31 @@ html[data-theme="light"]{
   --sh-drawer-side:0 0 40px rgba(16,18,24,.18);
 }
 
+html[data-accent="violet"]{
+  --d-ac:#7C5CE6; --d-ac2:#6A48D8; --d-ac-tx:#B39DFF; --d-ac2-tx:#C7B8FF;
+}
+html[data-accent="emerald"]{
+  --d-ac:#1B855B; --d-ac2:#15704C; --d-ac-tx:#4ED49B; --d-ac2-tx:#74E2B2;
+}
+html[data-accent="amber"]{
+  --d-ac:#A86208; --d-ac2:#8F5205; --d-ac-tx:#F2B44B; --d-ac2-tx:#F7C978;
+}
+html[data-accent="rose"]{
+  --d-ac:#C93B6B; --d-ac2:#B22E5B; --d-ac-tx:#F484A8; --d-ac2-tx:#F8A3BF;
+}
+html[data-theme="light"][data-accent="violet"]{
+  --ac:#6644CC; --ac2:#5535B8; --ac-tx:var(--ac); --ac2-tx:var(--ac2);
+}
+html[data-theme="light"][data-accent="emerald"]{
+  --ac:#15734E; --ac2:#105E3F; --ac-tx:var(--ac); --ac2-tx:var(--ac2);
+}
+html[data-theme="light"][data-accent="amber"]{
+  --ac:#945406; --ac2:#7B4504; --ac-tx:var(--ac); --ac2-tx:var(--ac2);
+}
+html[data-theme="light"][data-accent="rose"]{
+  --ac:#B82B5A; --ac2:#9C214A; --ac-tx:var(--ac); --ac2-tx:var(--ac2);
+}
+
 /* ---------- 固定深色区域：对比页 / 视频条 ----------
    （V2.7：左侧栏与大图区 #lb 均改为跟随主题，不再列入本组）
    把通用令牌就地重映射为深色取值，这样既有规则不用逐条改；
@@ -599,8 +636,12 @@ html[data-theme="light"] #vidBar{
      （同权重、位置在后 ⇒ 完全覆盖）。留在这里只会误导：读代码的人会以为这几个
      取值跟随主题的 --s-*，实际生效的是下面的固定深色值。已删。 */
   --input-bg:var(--s-panel);
-  --ac:var(--s-ac); --ac2:var(--s-ac2); --ac-soft:var(--s-ac-soft);
-  --ac-tx:var(--s-ac-tx); --ac2-tx:var(--s-ac2-tx);
+  color-scheme:dark;
+  --ac:var(--d-ac); --ac2:var(--d-ac2); --ac-soft:color-mix(in srgb,var(--ac) 16%,transparent);
+  --ac-tx:var(--d-ac-tx); --ac2-tx:var(--d-ac2-tx);
+  --ring-solid:var(--ac);
+  --ring-soft:color-mix(in srgb,var(--ac) 38%,transparent);
+  --ring:0 0 0 3px var(--ring-soft),0 0 0 1px var(--ring-solid);
   --on-ac:#FFFFFF;
   --gold:#E8C46A;
   --hov:rgba(255,255,255,.05); --prs:rgba(255,255,255,.09);
@@ -611,6 +652,9 @@ html[data-theme="light"] #vidBar{
 html[data-theme="light"] #cmp,
 html[data-theme="light"] #vidBar{
   --panel:#181B24; --panel2:#1F222C; --panel3:#262B38;
+  --surface-glass:color-mix(in srgb,var(--panel2) 82%,transparent);
+  --glass-edge:var(--glass-edge-dark);
+  --select-chev:var(--select-chev-dark);
   --border:#2A2F3C; --border2:#3A4152;
   --tx:#E4E7EB; --tx2:#A1A7B3; --tx3:#8A93A3;
   --code-bg:#0F1116; --code-tx:#C2CFDC; --canvas:#000;

@@ -555,7 +555,7 @@ if(fsRange){
   };
 }
 
-/* 2c. 主题：深色 / 亮色 / 跟随系统（大图页与对比页固定深色，见 CSS） */
+/* 2c. 主题：深色 / 亮色 / 跟随系统（对比页与视频条固定深色） */
 (function(){
   const sel=$("#themeSel"); if(!sel) return;
   const mq=window.matchMedia("(prefers-color-scheme: light)");
@@ -563,7 +563,7 @@ if(fsRange){
     const use = pref==="auto" ? (mq.matches?"light":"dark") : pref;
     document.documentElement.setAttribute("data-theme", use);
   };
-  let pref="dark";                               // 默认深色（设计规范的主题口径）；侧栏固定深色，见 tokens.css
+  let pref="dark";
   try{ pref=localStorage.getItem("mv.theme")||"dark"; }catch(_){}
   if(!["dark","light","auto"].includes(pref)) pref="light";
   sel.value=pref; apply(pref);
@@ -574,6 +574,46 @@ if(fsRange){
     toast(`主题：${{dark:"深色",light:"亮色",auto:"跟随系统"}[pref]}`);
   };
   mq.addEventListener("change",()=>{ if(pref==="auto") apply(pref); });
+})();
+
+/* 2c-2. 强调色 */
+(function setupAccent(){
+  const row=$("#accentRow"); if(!row) return;
+  const dots=Array.from(row.querySelectorAll(".acc-dot"));
+  const allowed=new Set(["blue","violet","emerald","amber","rose"]);
+  const root=document.documentElement;
+  const apply=name=>{
+    if(name==="blue") root.removeAttribute("data-accent");
+    else root.setAttribute("data-accent",name);
+    for(const dot of dots){
+      const selected=dot.dataset.accent===name;
+      dot.classList.toggle("on",selected);
+      dot.setAttribute("aria-checked",String(selected));
+      dot.tabIndex=selected ? 0 : -1;
+    }
+  };
+  let pref="blue";
+  try{ pref=localStorage.getItem("mv.accent")||"blue"; }catch(_){}
+  apply(allowed.has(pref) ? pref : "blue");
+
+  for(const dot of dots){
+    dot.addEventListener("click",()=>{
+      const name=dot.dataset.accent;
+      savePref("mv.accent",name);
+      apply(name);
+      toast("强调色："+dot.getAttribute("aria-label"));
+    });
+  }
+  row.addEventListener("keydown",e=>{
+    const step={ArrowRight:1,ArrowDown:1,ArrowLeft:-1,ArrowUp:-1}[e.key];
+    if(!step) return;
+    const index=dots.indexOf(e.target);
+    if(index<0) return;
+    e.preventDefault();
+    const next=dots[(index+step+dots.length)%dots.length];
+    next.focus();
+    next.click();
+  });
 })();
 
 /* 2d. 删除去向：应用内回收站 / Windows 回收站

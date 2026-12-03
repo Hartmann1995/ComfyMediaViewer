@@ -965,10 +965,9 @@ function showCatMenu(x, y, it, star){
     mk("取消收藏", ()=>{ closeCatMenu(); toggleFav(it, star); }, "danger", "x");
   }
   document.body.appendChild(m);
-  // 定位：避免超出视口
-  const r=m.getBoundingClientRect();
-  m.style.left=Math.max(4, Math.min(x, innerWidth-r.width-8))+"px";
-  m.style.top=Math.max(4, Math.min(y, innerHeight-r.height-8))+"px";
+  // 按入场动画结束后的尺寸贴边，与根目录菜单的定位一致。
+  m.style.left=Math.max(4, Math.min(x, innerWidth-m.offsetWidth-8))+"px";
+  m.style.top=Math.max(4, Math.min(y, innerHeight-m.offsetHeight-8))+"px";
   setTimeout(()=>{                       // 下一次点击/右键任意处即关闭
     document.addEventListener("click", closeCatMenu, {once:true});
     document.addEventListener("contextmenu", closeCatMenu, {once:true});
@@ -1078,9 +1077,8 @@ function popupMenu(x, y, items){
     m.appendChild(d);
   }
   document.body.appendChild(m);
-  const r=m.getBoundingClientRect();
-  m.style.left=Math.max(6,Math.min(x, innerWidth-r.width-8))+"px";
-  m.style.top=Math.max(6,Math.min(y, innerHeight-r.height-8))+"px";
+  m.style.left=Math.max(6,Math.min(x, innerWidth-m.offsetWidth-8))+"px";
+  m.style.top=Math.max(6,Math.min(y, innerHeight-m.offsetHeight-8))+"px";
   // 延迟一拍再挂关闭监听：否则「打开菜单的这一次点击」会立刻把菜单关掉
   setTimeout(()=>{
     document.addEventListener("click",closeCatMenu,{once:true});

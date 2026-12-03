@@ -94,11 +94,12 @@
   line-height:1.7;user-select:text}
 #stage .lb-fail .sub{margin-top:var(--sp-2);font-size:var(--fs-sm);color:var(--tx3);
   word-break:break-all}
-#navL,#navR{position:absolute;top:50%;transform:translateY(-50%);width:calc(44px*var(--fsx));
-  height:calc(72px*var(--fsx));min-height:0;display:flex;align-items:center;justify-content:center;
+#navL,#navR{position:absolute;top:50%;transform:translateY(-50%);width:calc(40px*var(--fsx));
+  height:calc(56px*var(--fsx));min-height:0;display:flex;align-items:center;justify-content:center;
   font-size:calc(24px*var(--fsx));color:var(--tx3);
-  background:transparent;border:none;border-radius:var(--r-lg)}
-#navL:hover,#navR:hover{color:var(--tx);background:var(--panel3)}
+  background:transparent;border:1px solid transparent;border-radius:var(--r-pill)}
+#navL:hover,#navR:hover{color:var(--tx);background:var(--surface-glass);border-color:var(--border2);
+  backdrop-filter:blur(var(--blur-md));box-shadow:var(--sh-2),var(--glass-edge)}
 #navL{left:var(--sp-2)}#navR{right:var(--sp-2);transition:right var(--dur-base) var(--ease-std)}
 #navL .iico,#navR .iico{width:calc(26px*var(--fsx));height:calc(26px*var(--fsx))}
 /* 详情面板展开时，#navR 定位锚定到照片舞台右缘(避开面板),与 #navL 对称。
@@ -174,7 +175,7 @@
 #meta .cpv:hover{color:var(--ac-tx);border-bottom-color:var(--ac)}
 #meta .vidinfo{color:var(--tx3)}
 #meta pre{background:var(--code-bg);border:1px solid var(--border);border-radius:var(--r-md);
-  padding:var(--sp-2);overflow:auto;max-height:calc(300px*var(--fsx));white-space:pre-wrap;
+  padding:var(--sp-2) var(--sp-3);overflow:auto;max-height:calc(300px*var(--fsx));white-space:pre-wrap;
   word-break:break-all;color:var(--code-tx);margin:0;font-family:var(--mono);
   font-size:var(--fs-meta);line-height:var(--lh-loose)}
 #meta details{margin:var(--sp-2) 0}
@@ -191,9 +192,12 @@
   background:linear-gradient(90deg,transparent,var(--hov),transparent);animation:skel var(--dur-loop) infinite}
 @keyframes skel{to{transform:translateX(100%)}}
 /* 预览栏：高度随视口自适应（不写死像素，兼容不同分辨率/DPI） */
-#lbFilm{--fh:clamp(64px,11vh,140px);height:var(--fh);flex:none;background:var(--canvas);
+#lbFilm{--film-max:calc(140px*var(--fsx));--fh:clamp(calc(64px*var(--fsx)),11vh,var(--film-max));
+  --film-thumb:calc(var(--fh) - var(--sp-2) - var(--sp-3) - 1px);
+  height:var(--fh);flex:none;background:var(--panel);
   border-top:1px solid var(--border);display:flex;align-items:center;gap:var(--sp-1);
-  padding:0 var(--sp-2);overflow-x:auto;transition:margin var(--dur-base) var(--ease-std);scrollbar-width:none}
+  padding:var(--sp-2) var(--sp-2) var(--sp-3);overflow-x:auto;
+  transition:margin var(--dur-base) var(--ease-std);scrollbar-width:none}
 #lbFilm::-webkit-scrollbar{display:none}   /* 隐藏横向滚动条，避免盖住缩略图底部；滚轮可横向滚动 */
 #lbFilm.off{display:none}
 /* 预览栏收起/展开开关（舞台右下角，收起后仍可点） */
@@ -210,16 +214,18 @@
 #lbMid:has(> #side:not(.hidden)) #filmTgl{right:calc(min(340px*var(--fsx),58vw) + var(--sp-2))}
 /* 详情面板展开时，预览栏截止到面板左缘，不延伸到面板下方 */
 #lb:has(#side:not(.hidden)) #lbFilm{margin-right:min(340px*var(--fsx),58vw)}
-/* 缩略格跟随栏高：占满栏内可用高度（上下各留 4px），宽度按 1:1 自适应 */
-#lbFilm .f{position:relative;flex:none;width:auto;height:calc(var(--fh) - var(--sp-1)*2);aspect-ratio:1/1;
+/* 缩略格和首尾占位共用尺寸，上下内边距给选中描边与光晕留空间。 */
+#lbFilm .f{position:relative;flex:none;width:auto;height:var(--film-thumb);aspect-ratio:1/1;
   background:var(--canvas);border-radius:var(--r-md);overflow:hidden;border:1px solid var(--border);
-  cursor:pointer;opacity:.72;transition:opacity var(--dur-fast)}
+  cursor:pointer;opacity:.72;transition:opacity var(--dur-fast),transform var(--dur-fast) var(--ease-out),
+  border-color var(--dur-fast) var(--ease-std),box-shadow var(--dur-fast) var(--ease-std)}
 #lbFilm .f:hover{opacity:1}
 /* P1-24（2026-09-20）：此前只有 :hover / .on 两态，**按下（:active）零反馈** ——
    「大图预览栏缩略格按下零反馈」。这里补一档：轻微收缩 + 描边，走 --dur-fast，
    与工程其它按钮的按下手感同口径（不用 transform:scale，避免缩略图重排带来的抖动）。 */
 #lbFilm .f:active{opacity:1;border-color:var(--ac2);box-shadow:var(--ring-line)}
-#lbFilm .f.on{border-color:var(--ac);box-shadow:var(--ring-line);opacity:1}
+#lbFilm .f.on{z-index:1;border-color:var(--ac);opacity:1;transform:translateY(calc(-2px*var(--fsx)));
+  box-shadow:0 0 0 calc(2px*var(--fsx)) var(--ac),0 var(--sp-1) var(--sp-3) var(--sel-glow)}
 #lbFilm .f img{width:100%;height:100%;object-fit:contain;display:block}
 /* V47（2026-10-08）：视频格子改为渲染真首帧（见 settings.js buildFilm），
    这里的 video 必须与 img 同款撑满；object-fit:cover 而非 contain —— 视频多为
@@ -234,7 +240,7 @@
   font-size:clamp(14px,1.8vh,26px);opacity:.4}
 #lbFilm .f .fb .iico{width:clamp(14px,1.8vh,26px);height:clamp(14px,1.8vh,26px)}
 /* 首尾隐形占位：让第一张/最后一张缩略图也能滚动到正中（宽度=半个视口-半格缩略图） */
-#lbFilm .fsp{flex:none;width:calc(50% - (var(--fh) - var(--sp-1)*2)/2);height:100%}
+#lbFilm .fsp{flex:none;width:calc(50% - var(--film-thumb)/2);height:100%}
 
 /* ---------- 对比视图 ---------- */
 /* U5 收口（批次 A）：容器底色从写死的 rgba(10,11,14,.99) 收进 --cmp-bg 令牌。
@@ -318,9 +324,10 @@ body.solo #btnRefresh{display:none !important}
    行高变大时折叠的仍然是 6 行，不会折错。原始数据仍走 <details>，可复制。
    ============================================================ */
 #meta .mcard{background:var(--panel2);border:1px solid var(--border);border-radius:var(--r-lg);
-  padding:var(--sp-2) var(--sp-3) var(--sp-3);margin:0 0 var(--sp-3)}
+  padding:var(--sp-2) var(--sp-3) var(--sp-3);margin:0 0 var(--sp-3);box-shadow:var(--glass-edge)}
 #meta .mcard:last-child{margin-bottom:0}
-#meta .mh{margin:0 0 var(--sp-1);color:var(--ac-tx);font-weight:var(--fw-semi);font-size:var(--fs-sm)}
+#meta .mh{margin:0 0 var(--sp-2);padding-bottom:var(--sp-1);border-bottom:1px solid var(--hairline);
+  color:var(--ac-tx);font-weight:var(--fw-semi);font-size:var(--fs-sm)}
 /* 列宽固定（不随内容 auto）——「总览」与「生成参数」是两张卡片，各自的 .mdl 是两个独立 grid；
    若用 auto，两卡的字段值左缘会差几像素。70px 容得下最长字段名「出图尺寸」（4 字）。 */
 #meta .mdl{margin:0;display:grid;grid-template-columns:calc(70px*var(--fsx)) minmax(0,1fr);
@@ -350,6 +357,9 @@ body.solo #btnRefresh{display:none !important}
 #meta .mfhd>.mfcnt{flex:none;font-size:var(--fs-micro);font-family:var(--mono);
   color:var(--tx3);opacity:.85;white-space:nowrap;letter-spacing:.02em}
 #meta .mfold>.ptxt{max-height:calc(6*var(--lh-loose)*1em);overflow:hidden}
+#meta .mfold:not(.short):not(.open) > .ptxt{
+  -webkit-mask-image:linear-gradient(to bottom,#000 72%,transparent);
+  mask-image:linear-gradient(to bottom,#000 72%,transparent)}
 #meta .mfold.short>.ptxt,#meta .mfold.open>.ptxt{max-height:none}
 #meta .mfact{text-align:right;margin:calc(2px*var(--fsx)) 0 var(--sp-1)}
 /* 2026-11-07：运行时生成的提示词（打标 / 反推节点）—— 只有解释，没有正文。

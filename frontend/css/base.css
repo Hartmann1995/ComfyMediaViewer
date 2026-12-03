@@ -101,7 +101,10 @@ input:not([type=checkbox]):not([type=radio]):not([type=range]),select{
   transition:border-color var(--dur-fast) var(--ease-std),box-shadow var(--dur-fast) var(--ease-std)}
 input:not([type=checkbox]):not([type=radio]):not([type=range]):focus,select:focus{
   border-color:var(--ac2);box-shadow:var(--ring)}
-select{cursor:pointer;padding-right:var(--sp-1)}
+select{cursor:pointer;appearance:none;-webkit-appearance:none;background-image:var(--select-chev);
+  background-repeat:no-repeat;background-position:right calc(8px*var(--fsx)) center;
+  background-size:calc(12px*var(--fsx)) calc(12px*var(--fsx));padding-right:calc(26px*var(--fsx))}
+select:hover{border-color:var(--border2)}
 ::placeholder{color:var(--tx3)}
 input[type=checkbox],input[type=radio]{accent-color:var(--ac);width:calc(15px*var(--fsx));
   height:calc(15px*var(--fsx));vertical-align:-2px;cursor:pointer}
@@ -167,10 +170,7 @@ kbd{font-family:var(--mono);font-size:var(--fs-micro);background:var(--panel2);
    自定义属性会继承到 ::-webkit-scrollbar 伪元素，原先那两条亮色覆盖规则随之删除。 */
 
 /* ---------- 亮色主题下的组件微调（令牌已在 tokens.css 覆盖） ---------- */
-html[data-theme="light"] #catMenu,
 html[data-theme="light"] #tagSuggest,
-html[data-theme="light"] #toastStack>div,
-html[data-theme="light"] #batchBar{background:var(--panel)}
 html[data-theme="light"] #toTop{background:var(--panel)}
 /* C2-P2-3（2026-10-18）：删除 `html[data-theme="light"] #hintPanel{background:var(--panel)!important}`
    —— 它是全库 11 处 !important 里唯一没有注释说明理由、也没有任何被压制对象的一条。
