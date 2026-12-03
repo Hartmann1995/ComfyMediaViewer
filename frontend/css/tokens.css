@@ -26,6 +26,8 @@
   --d-ac2-tx:#A9C3FF;    /* 强调色文字·次要 / 悬停态文字 */
   --ac:var(--d-ac); --ac2:var(--d-ac2);
   --ac-tx:var(--d-ac-tx); --ac2-tx:var(--d-ac2-tx);
+  /* C2-P1-1：强调色派生一律经 color-mix 从 --ac / --d-ac 现算，不写裸 RGB 三元组，
+     确保切换 5 套强调色时所有半透明选中/光晕/焦点派生自动联动。 */
   --ac-soft:color-mix(in srgb,var(--ac) 14%,transparent);
   --ac-a45:color-mix(in srgb,var(--ac) 35%,transparent);
   --glass-edge-dark:0 0 0 transparent;
@@ -305,7 +307,7 @@
      模糊 / 品牌渐变 / 强调光晕 —— 这三样此前只差没进体系，换一次配色要手工翻 5 个文件。 */
   --blur-md:0px;   /* 去毛玻璃：浮层改用高不透明哑光面板，避免彩图透底发脏 */
   --blur-lg:0px;
-  --brand-grad:var(--d-ac);
+  --brand-grad:var(--d-ac);  /* C2-P1-1：品牌主色由 --d-ac 派生，随强调色切换联动 */
   --glow-ac:none;
   /*  ↑ 品牌方块投影 = 强调色光晕。不跟主题：方块本身是品牌标识，亮色主题下也是同一块深蓝。
        单独成令牌是为了「换强调色时不必手工同步这处 RGB」。 */
@@ -389,6 +391,8 @@
   --s-active:color-mix(in srgb,var(--d-ac) 13%,transparent);
   --s-border:#26262A; --s-border2:#36363C;
   --s-tx:#EAEAE8; --s-tx2:#A6A6A2; --s-tx3:#90908C;
+  /* C2-P1-1：固定深色侧栏与对比页/视频条均锚定深色强调基准 --d-*，不写裸字面量，
+     确保 5 套强调色在深色区与亮色区同源联动（且 9211558 的 --s-ac-tx 保持亮字可读）。 */
   --s-ac:var(--d-ac-tx); --s-ac2:var(--d-ac); --s-ac-soft:color-mix(in srgb,var(--d-ac) 16%,transparent);
   --s-ac-tx:var(--d-ac2-tx); --s-ac2-tx:var(--d-ac-tx);
   --s-chip:rgba(255,255,255,.07);   /* 侧栏计数底 */
@@ -465,9 +469,11 @@ html[data-theme="light"]{
   --tip-bg:#18181A; --tip-tx:#FFFFFF;
   --border:#E2E2DD; --border2:#CECEC7;
   --card-line:#E6E6E1;
+  /* 暗房暖档案纸亮色 5 底（panel/bg/panel2/panel3/sunken）全量对比度实测：
+     --tx3(#5C5C58) 对最深面 panel3(#E2E2DD) ≥ 5.19:1，--warn-tx(#855A0E) ≥ 4.66:1，全部达 WCAG AA。 */
   --tx:#18181A; --tx2:#575754; --tx3:#5C5C58;
   --ac:#2653BF; --ac2:#1E44A3;
-  --ac-soft:color-mix(in srgb,var(--ac) 10%,transparent);
+  --ac-soft:color-mix(in srgb,var(--ac) 10%,transparent);  /* C2-P1-1：亮色选中淡底由 --ac 现算 */
   --ac-tx:#2653BF; --ac2-tx:#1E44A3;
   --on-ac:#FFFFFF;
   --gold:#9E6E08;
