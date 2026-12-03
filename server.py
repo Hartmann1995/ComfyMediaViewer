@@ -16852,6 +16852,10 @@ def copy_files_to_clipboard(paths) -> str:
         user32.OpenClipboard.restype = W.BOOL
         user32.CloseClipboard.restype = W.BOOL
         user32.EmptyClipboard.restype = W.BOOL
+        # 失败时把「谁占着剪贴板」查出来报给用户（hwnd → pid）
+        user32.GetOpenClipboardWindow.restype = W.HWND
+        user32.GetWindowThreadProcessId.argtypes = [W.HWND, ctypes.POINTER(W.DWORD)]
+        user32.GetWindowThreadProcessId.restype = W.DWORD
         user32.SetClipboardData.argtypes = [W.UINT, W.HANDLE]
         user32.SetClipboardData.restype = W.HANDLE
         kernel32.GlobalAlloc.argtypes = [W.UINT, ctypes.c_size_t]
@@ -16875,17 +16879,38 @@ def copy_files_to_clipboard(paths) -> str:
             ctypes.memmove(ptr, data, len(data))
         finally:
             kernel32.GlobalUnlock(h)
-        # 别的程序（输入法、剪贴板管理器）可能正开着剪贴板，OpenClipboard 会失败 ——
-        # 重试 ~600ms 再报错，比让用户「再点一次」友好。
+        # 别的程序（输入法、剪贴板管理器、安全软件）可能正开着剪贴板，OpenClipboard 会失败 ——
+        # 重试 ~1.2s 再报错，比让用户「再点一次」友好。
+        # 2026-12-03 实测记录：本机遇到过「GetOpenClipboardWindow==0、连续 20 次全败、
+        # 错误码恒为 5(ERROR_ACCESS_DENIED)」的环境，最后定位到**腾讯电脑管家**的
+        # 剪贴板保护（查看器链首是 QQPCTray 的窗口，进程受自我保护保护、杀不掉）。
+        # 它的钩子在剪贴板内容变化时去读整块内容，剪贴板里是**大位图**时会锁很久。
+        # 所以：err=5 不能一律说成「更高权限」，那会误导；能查到 pid 就报 pid。
         opened = False
-        for _ in range(12):
+        last_err = 0
+        for _ in range(20):
             if user32.OpenClipboard(None):
                 opened = True
                 break
-            time.sleep(0.05)
+            last_err = ctypes.get_last_error()
+            time.sleep(0.06)
         if not opened:
             kernel32.GlobalFree(h)
-            return "剪贴板正被其它程序占用，请稍后重试"
+            owner = 0
+            try:
+                hwnd = user32.GetOpenClipboardWindow()
+                if hwnd:
+                    pid = W.DWORD(0)
+                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                    owner = pid.value
+            except Exception:           # 查不到就退回通用说法，别让诊断本身再抛错
+                owner = 0
+            if owner:
+                return "剪贴板正被其它程序占用（进程 pid=%d），请稍后重试" % owner
+            if last_err == 5:           # ERROR_ACCESS_DENIED：被别的线程开着
+                return ("剪贴板被其它程序占着（多半是安全软件的剪贴板保护正在读它），"
+                        "请稍后重试")
+            return "剪贴板当前不可用（错误码 %d），请稍后重试" % (last_err or 0)
         try:
             if not user32.EmptyClipboard():
                 return "清空剪贴板失败"
