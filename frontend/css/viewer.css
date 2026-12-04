@@ -425,6 +425,11 @@ body.solo #btnRefresh{display:none !important}
   font-size:var(--fs-micro);color:var(--tx3);font-variant-numeric:var(--num);opacity:.85}
 #meta .lorabox-byseg>.lora-grp-rest{border-top-style:dashed}
 #meta .lorabox-byseg>.lora-grp-rest .st-seglbl{opacity:.75}
+/* 段与段之间只留**一条**实线。组头带上边线，紧邻它的那一行若仍有行下边线，
+   两条实线相隔 6px 并排 —— 叠加名字下那条「可复制」虚线，读起来像三条线在打架。
+   这里让被组头接续的行去掉下边线，由组头那条独自担任分隔。
+   （:has 在本项目已是既成写法，见 viewer.css 的 #lbMid:has(…) 与 responsive.css） */
+#meta .lorabox-byseg>.lora-row:has(+ .lora-grp){border-bottom:0}
 /* 2026-11-11：两站入口改成**一个分段胶囊** `[R│C] ↗`（原先两个文字链接常驻 73.6px）。
    原来的「RED ↗」「COM ↗」占面板内容宽 23%，且每行重复两个蓝色箭头 —— 视觉噪音大、
    把名字挤到只剩 ~16 个汉字。现在固定约 44px，两站仍各自可点、各自可聚焦；
@@ -497,17 +502,21 @@ body.solo #btnRefresh{display:none !important}
    列：# / 采样器 / [尺寸] / 步 / CFG / 种子。全部等宽 + tabular-nums，靠列对齐读，
    不做「每段两行」的堆叠 —— 段数越多优势越明显（6 段时仍只占 6 行）。
    尺寸列**按情况出现**（.v1）：各段尺寸一致时保持 5 列宽松；只有真的不一致才加列。
-   6 列时列宽是实测出来的（种子 15 位需 80px，采样器列只剩 ~92px），改之前先量。 */
+   ⚠️ 种子列宽（2026-12-04 修正）：原先 86px / v1 80px，是按「15 位够用」定的 ——
+      实测 16 位在 86px 里 `scrollWidth=87`，溢出 1px；再赶上大字号档位就明显穿到
+      面板外（用户截图反馈）。种子位数随工作流能到 16~19 位，固定宽度靠不住。
+      现在常规 98px、v1 88px（v1 下种子列无左内边距，内容区就是整列），
+      并给 .sd 补 ellipsis 兜底：真到 20 位极端值宁可省略号，也不许画出边界。 */
 #meta .sgtab{margin-top:var(--sp-2)}
 #meta .sgtab>.lh{display:flex;align-items:center;gap:var(--sp-2);
   font-size:var(--fs-meta);color:var(--tx3);margin-bottom:calc(3px*var(--fsx))}
 #meta .sgr{display:grid;
   grid-template-columns:calc(11px*var(--fsx)) minmax(0,1fr) calc(30px*var(--fsx))
-                        calc(30px*var(--fsx)) calc(86px*var(--fsx));
+                        calc(30px*var(--fsx)) calc(98px*var(--fsx));
   column-gap:calc(4px*var(--fsx));align-items:baseline;
   padding:calc(2.5px*var(--fsx)) 0;border-bottom:1px solid var(--border)}
 #meta .sgtab.v1 .sgr{grid-template-columns:calc(11px*var(--fsx)) minmax(0,1fr)
-  calc(52px*var(--fsx)) calc(16px*var(--fsx)) calc(18px*var(--fsx)) calc(80px*var(--fsx));
+  calc(52px*var(--fsx)) calc(16px*var(--fsx)) calc(18px*var(--fsx)) calc(88px*var(--fsx));
   column-gap:calc(4px*var(--fsx))}
 #meta .sgr:last-child{border-bottom:0}
 #meta .sgr.head{border-bottom:1px solid var(--border2);padding-bottom:calc(2px*var(--fsx))}
@@ -523,7 +532,8 @@ body.solo #btnRefresh{display:none !important}
 #meta .sgr>.sz{text-align:right;color:var(--tx3);font-size:calc(var(--fs-micro)*.95)}
 #meta .sgr>.n{text-align:right}
 #meta .sgr>.sd{text-align:right;padding-left:calc(8px*var(--fsx));
-  color:var(--tx3);font-size:calc(var(--fs-micro)*.9)}
+  color:var(--tx3);font-size:calc(var(--fs-micro)*.9);
+  min-width:0;overflow:hidden;text-overflow:ellipsis}
 #meta .sgtab.v1 .sgr>.sd{padding-left:0}
 #meta .sgr.head>.n,#meta .sgr.head>.sd{text-align:right}
 /* G2/G3：采样表下的「重绘」窄注。只在有段 denoise≠1 时出现 —— 不占列宽，
