@@ -406,6 +406,25 @@ body.solo #btnRefresh{display:none !important}
 #meta .lora-row{display:flex;align-items:center;gap:var(--sp-2);
   padding:calc(3px*var(--fsx)) 0;border-bottom:1px solid var(--border)}
 #meta .lora-row:last-child{border-bottom:0}
+/* 2026-12-04：多段图的 LoRA 按段分组（.lorabox-byseg）。**经典皮肤的基础版式**。
+   上一版只给暗房皮肤写了段头样式，经典皮肤下即使 JS 输出分组也只是一行挤在一起
+   （徽章 + 文字 + 条数没有间距、没有分隔）。这里补 base；暗房覆盖层用自己那条
+   带皮肤属性前缀的选择器压过来（特异性更高，两边互不影响）。
+   ⚠️ 单段图 / 老索引不产生 .lora-grp ⇒ 这些规则一条都不命中，老界面零变化。
+   ⚠️ 段头用**上边线**：行本身已有下边线，两线之间隔开 margin-top 的 6px，
+      不会叠成紧贴的双线。
+   ⚠️ 注释里不要出现皮肤属性的字面量：skin_switch_check 用纯字符串判「经典层不得
+      反向依赖皮肤」，连注释都会算命中（本项目「注释冒充代码」的老坑）。 */
+#meta .lorabox-byseg>.lora-grp{display:flex;align-items:center;
+  gap:calc(6px*var(--fsx));min-width:0;
+  margin-top:calc(6px*var(--fsx));padding-top:calc(6px*var(--fsx));
+  border-top:1px solid var(--border)}
+#meta .lorabox-byseg>.lora-grp .st-seglbl{font-size:var(--fs-micro);
+  color:var(--tx3);letter-spacing:var(--ls-tight);white-space:nowrap}
+#meta .lorabox-byseg>.lora-grp .grp-n{flex:none;font-family:var(--mono);
+  font-size:var(--fs-micro);color:var(--tx3);font-variant-numeric:var(--num);opacity:.85}
+#meta .lorabox-byseg>.lora-grp-rest{border-top-style:dashed}
+#meta .lorabox-byseg>.lora-grp-rest .st-seglbl{opacity:.75}
 /* 2026-11-11：两站入口改成**一个分段胶囊** `[R│C] ↗`（原先两个文字链接常驻 73.6px）。
    原来的「RED ↗」「COM ↗」占面板内容宽 23%，且每行重复两个蓝色箭头 —— 视觉噪音大、
    把名字挤到只剩 ~16 个汉字。现在固定约 44px，两站仍各自可点、各自可聚焦；

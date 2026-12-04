@@ -1093,30 +1093,24 @@ function metaLoraWeight(s){
   return '<span class="lora-st" data-wt="neg" style="--w:'+w+'" data-tip="负向权重（反向抑制）">'+esc(s)+'</span>';
 }
 
-function metaLoras(list, stages){
+/* 2026-12-04：LoRA 平表 → 按段分组。**两套皮肤共用这一份**。
+   上一版只在暗房那条管线（metaLoras）里做了分组，经典版走的是
+   renderMetaClassic → legacyMetaLoras 另一条冻结副本、签名只吃一个参数，
+   于是经典皮肤下多段图的 LoRA 仍然是混在一栏 —— 同一份数据两套皮两副样子。
+   现在把「解析 + 归段 + 未标注段兜底」抽到这里，两边各自只管行内 HTML。
+
+   返回 {items, groups, rest}：
+     items  平表解析后的全部条目（保持后端给的顺序，用于表头总数 / 平表分支）
+     groups [{seg, cls, items}] 各段 model 链上实际读到的加载器
+     rest   平表里没有被任何段认领的（提示词 <lora:…> 标签、WeiLin 槽位表）
+   单段图 / 老索引（没有 models[i].loras）⇒ groups 为空，调用方走原平表分支。 */
+function loraSplit(list, stages){
   const parse = arr => (arr||[]).map(x=>{
     const s0 = String(x||"").trim();
     const m = /^(.*?)\s*\(([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?)\)$/i.exec(s0);
     return m ? { n: m[1], s: m[2] } : { n: s0, s: "" };
   }).filter(o=>o.n);
   let items = parse(list);
-  const rowOf = o =>
-    '<div class="lora-row">'
-      + '<span class="lora-nm cpv" data-tip="点击复制" data-cp="'+esc(o.n+(o.s?" ("+o.s+")":""))+'">'+esc(o.n)+'</span>'
-      + metaLoraWeight(o.s)
-      + '<span class="lora-sites">' + ['red', 'com'].map(site=>
-          '<a class="lora-civitai" data-host="civitai.'+site+'" data-name="'+esc(o.n)+'" href="'+esc(loraSearchUrl(o.n, 'civitai.'+site))+'" target="_blank" rel="noopener noreferrer" title="在 C 站查找该 LoRA" aria-label="在 C 站查找该 LoRA">'+(site==='red'?'R':'C')+'</a>').join('') + '</span>'
-    + '</div>';
-
-  /* 2026-12-04：多段图按段分组。
-     实况：二采图（MOSS 起稿 → Krea 收尾）10 条 LoRA 平铺在同一栏里，看不出哪条挂在
-     第一段、哪条挂在第二段 —— 而「第二段换了一整套 LoRA」正是二采配方最该看清的部分。
-     数据来自解析层的 `parsed.models[i].loras`（每段 model 链上实际读到的加载器）；
-     提示词 `<lora:…>` 标签与 WeiLin 槽位表不挂在任何链上，归到「未标注段」——
-     宁可多一组，也不假装能归段。
-     ⚠️ 分组只在「至少一段读到了 LoRA」时才走：单段图 / 老索引（没有 models[i].loras）
-        仍然渲染原来那张平表，DOM 与既有样式一个字节都不变。
-     ⚠️ 同一加载器被两段共用时，两段都会列 —— 那是事实（两段都吃到了），不是重复。 */
   const groups = [];
   (stages||[]).forEach((st,si)=>{
     const ls = st ? parse(st.loras) : [];
@@ -1129,10 +1123,6 @@ function metaLoras(list, stages){
     groups.forEach(g=>g.items.forEach(o=>{ if(!uniq.has(o.n)) uniq.set(o.n, o); }));
     items = [...uniq.values()];
   }
-  if(!items.length) return "";
-  const head = '<div class="lh"><span>LoRA</span><span class="cnt">'+items.length+'</span>'
-    + '<span class="lh-cols"><span class="lh-w" data-tip="权重刻度：蓝 0~1 · 蓝+橙 >1 加强 · 红 <0 负向">权重</span><span class="lh-s" data-tip="跳转到 Civitai 模型页：R = civitai.red · C = civitai.com">Civitai</span></span></div>';
-  if(!groups.length) return '<div class="lorabox">'+head+items.map(rowOf).join("")+'</div>';
   /* 「是否已被某段认领」按**归一化文件名**比，不按原始字符串：同一份文件在
      标签里是裸名、在加载器里带路径与扩展名（`krea2\x.safetensors`），纯字符串比
      会让它在段里显示一次、又在「未标注段」里再显示一次。口径与 loraSearchUrl 一致。 */
@@ -1140,7 +1130,32 @@ function metaLoras(list, stages){
     .replace(/\.(safetensors|ckpt|pt|bin)$/i, "").toLowerCase();
   const seen = new Set();
   groups.forEach(g=>g.items.forEach(o=>seen.add(kOf(o))));
-  const rest = items.filter(o=>!seen.has(kOf(o)));
+  return {items, groups, rest: items.filter(o=>!seen.has(kOf(o)))};
+}
+
+function metaLoras(list, stages){
+  const rowOf = o =>
+    '<div class="lora-row">'
+      + '<span class="lora-nm cpv" data-tip="点击复制" data-cp="'+esc(o.n+(o.s?" ("+o.s+")":""))+'">'+esc(o.n)+'</span>'
+      + metaLoraWeight(o.s)
+      + '<span class="lora-sites">' + ['red', 'com'].map(site=>
+          '<a class="lora-civitai" data-host="civitai.'+site+'" data-name="'+esc(o.n)+'" href="'+esc(loraSearchUrl(o.n, 'civitai.'+site))+'" target="_blank" rel="noopener noreferrer" title="在 C 站查找该 LoRA" aria-label="在 C 站查找该 LoRA">'+(site==='red'?'R':'C')+'</a>').join('') + '</span>'
+    + '</div>';
+
+  /* 多段图按段分组（分组算法在 loraSplit，两套皮肤共用）。
+     实况：二采图（MOSS 起稿 → Krea 收尾）10 条 LoRA 平铺在同一栏里，看不出哪条挂在
+     第一段、哪条挂在第二段 —— 而「第二段换了一整套 LoRA」正是二采配方最该看清的部分。
+     数据来自解析层的 `parsed.models[i].loras`（每段 model 链上实际读到的加载器）；
+     提示词 `<lora:…>` 标签与 WeiLin 槽位表不挂在任何链上，归到「未标注段」——
+     宁可多一组，也不假装能归段。
+     ⚠️ 分组只在「至少一段读到了 LoRA」时才走：单段图 / 老索引（没有 models[i].loras）
+        仍然渲染原来那张平表，DOM 与既有样式一个字节都不变。
+     ⚠️ 同一加载器被两段共用时，两段都会列 —— 那是事实（两段都吃到了），不是重复。 */
+  const {items, groups, rest} = loraSplit(list, stages);
+  if(!items.length) return "";
+  const head = '<div class="lh"><span>LoRA</span><span class="cnt">'+items.length+'</span>'
+    + '<span class="lh-cols"><span class="lh-w" data-tip="权重刻度：蓝 0~1 · 蓝+橙 >1 加强 · 红 <0 负向">权重</span><span class="lh-s" data-tip="跳转到 Civitai 模型页：R = civitai.red · C = civitai.com">Civitai</span></span></div>';
+  if(!groups.length) return '<div class="lorabox">'+head+items.map(rowOf).join("")+'</div>';
   let body = "";
   groups.forEach(g=>{
     body += '<div class="lora-grp '+g.cls+'">'
@@ -1429,23 +1444,40 @@ function legacyMetaSampTable(list, ambiguous){
     +head+body+'</div>'+note;
 }
 
-function legacyMetaLoras(list){
-  const items = list.map(x=>{
-    const s0 = String(x||"").trim();
-    const m = /^(.*?)\s*\(([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?)\)$/i.exec(s0);
-    return m ? { n: m[1], s: m[2] } : { n: s0, s: "" };
-  }).filter(o=>o.n);
-  if(!items.length) return "";
-  return '<div class="lorabox">'
-    + '<div class="lh"><span>LoRA</span><span class="cnt">'+items.length+'</span></div>'
-    + items.map(o=>
-        '<div class="lora-row">'
-          + '<span class="lora-nm cpv" data-tip="点击复制" data-cp="'+esc(o.n+(o.s?" ("+o.s+")":""))+'">'+esc(o.n)+'</span>'
-          + (o.s ? '<span class="lora-st">'+esc(o.s)+'</span>' : "")
-          + '<span class="lora-sites">' + ['red', 'com'].map(site=>
-              '<a class="lora-civitai" data-host="civitai.'+site+'" data-name="'+esc(o.n)+'" href="'+esc(loraSearchUrl(o.n, 'civitai.'+site))+'" target="_blank" rel="noopener noreferrer" title="在 C 站查找该 LoRA" aria-label="在 C 站查找该 LoRA">'+(site==='red'?'R':'C')+'</a>').join('') + '</span>'
-        + '</div>').join("")
+/* 2026-12-04：经典皮肤的 LoRA 也要按段分组。
+   这里是 190e86f 的冻结副本，原则上「经典版改样子请改 CSS」，但这一条不是样子问题：
+   多段图的 10 条 LoRA 混在一栏里根本分不出归属，属于**信息缺失**，CSS 补不出来。
+   因此只做结构性最小增补 —— 复用 loraSplit 的同一份归段结果、输出与暗房同名的
+   .lora-grp / .st-seglbl / .grp-n 结构（classic 基础样式加在 viewer.css），
+   行内 HTML（名字 / 纯文本权重 / R·C 两站）一字不动。
+   ⚠️ 单段图 / 老索引 groups 为空 ⇒ 输出与冻结副本逐字节相同，不产生任何新节点。 */
+function legacyMetaLoras(list, stages){
+  const rowOf = o =>
+    '<div class="lora-row">'
+      + '<span class="lora-nm cpv" data-tip="点击复制" data-cp="'+esc(o.n+(o.s?" ("+o.s+")":""))+'">'+esc(o.n)+'</span>'
+      + (o.s ? '<span class="lora-st">'+esc(o.s)+'</span>' : "")
+      + '<span class="lora-sites">' + ['red', 'com'].map(site=>
+          '<a class="lora-civitai" data-host="civitai.'+site+'" data-name="'+esc(o.n)+'" href="'+esc(loraSearchUrl(o.n, 'civitai.'+site))+'" target="_blank" rel="noopener noreferrer" title="在 C 站查找该 LoRA" aria-label="在 C 站查找该 LoRA">'+(site==='red'?'R':'C')+'</a>').join('') + '</span>'
     + '</div>';
+  const {items, groups, rest} = loraSplit(list, stages);
+  if(!items.length) return "";
+  const head = '<div class="lh"><span>LoRA</span><span class="cnt">'+items.length+'</span></div>';
+  if(!groups.length) return '<div class="lorabox">'+head+items.map(rowOf).join("")+'</div>';
+  let body = "";
+  groups.forEach(g=>{
+    body += '<div class="lora-grp '+g.cls+'">'
+        + '<span class="sno">'+esc(g.seg)+'</span>'
+        + '<span class="st-seglbl">第 '+esc(g.seg)+' 段</span>'
+        + '<span class="grp-n">'+g.items.length+'</span></div>'
+      + g.items.map(rowOf).join("");
+  });
+  if(rest.length){
+    body += '<div class="lora-grp lora-grp-rest">'
+        + '<span class="st-seglbl">未标注段</span>'
+        + '<span class="grp-n">'+rest.length+'</span></div>'
+      + rest.map(rowOf).join("");
+  }
+  return '<div class="lorabox lorabox-byseg">'+head+body+'</div>';
 }
 
 function renderMetaClassic(j,it){
@@ -1515,7 +1547,8 @@ function renderMetaClassic(j,it){
        ⚠️ 正则用**非贪婪 + 锚定结尾**：LoRA 名字本身可能含括号（如 "foo (v2).safetensors (0.8)"），
           贪婪会把名字里的括号吃掉；`^(.*?)\s*\(([\d.]+)\)$` 只认**最后一组纯数字括号**，
           且 `([\d.]+)` 限定数字/点，名字里的 "(v2)" 不会误判成权重。 */
-    const loraBox = (P.loras&&P.loras.length) ? legacyMetaLoras(P.loras) : "";
+    /* 2026-12-04：把 STAGES 一并传入 —— 多段图要按段分组（见 legacyMetaLoras 头注）。 */
+    const loraBox = (P.loras&&P.loras.length) ? legacyMetaLoras(P.loras, STAGES) : "";
     let body = rows.length
       ? '<dl class="mdl">'+rows.map(r=>'<div class="mrow"><dt>'+esc(r[0])+'</dt><dd>'
           +(r[2]!=null ? r[2]
