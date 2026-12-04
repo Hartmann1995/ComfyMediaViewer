@@ -28,10 +28,24 @@ body.flow #perPage,body.flow .pgjump{display:none}
 #sideBrand{position:sticky;top:0;z-index:var(--z-ctl);display:flex;align-items:center;gap:var(--sp-2);
   padding:var(--sp-3) var(--sp-3) var(--sp-2);
   background:var(--s-bg);border-bottom:1px solid var(--s-border)}
-#sideBrand .cube{width:calc(26px*var(--fsx));height:calc(26px*var(--fsx));border-radius:var(--r-md);flex:none;
-  background:var(--brand-grad);display:flex;align-items:center;justify-content:center;
-  color:var(--on-ac);font-size:calc(11px*var(--fsx));font-weight:var(--fw-bold);letter-spacing:var(--ls-tight);
-  box-shadow:var(--glow-ac)}
+/* 品牌标：取景框图标（2026-12-04 之前是「蓝底 CF 文字块」）。
+   为什么换：同一个品牌在两套皮肤下长成两副样子 —— classic 是 26px 强调色实底方块，
+   darkroom 再把它整套 revert 成 20px 透明底线稿。既然暗房那版更好认，就把它变成
+   基础层，两套皮肤只差尺寸（classic 22px / darkroom 20px）。
+   ⚠️ 外层方块只剩「定尺寸 + 居中」两件事：底色与 box-shadow 全部撤掉，
+      否则线稿会压在色块上，又变回贴纸感。
+   ⚠️ 图标是行内 SVG（项目没有 sprite 机制），标题栏 #tauri-bar 里还有一份 18px 的
+      同形副本，改 path 必须两处一起改。
+   ⚠️ 中心方块的填充用 --ac-soft（跟随强调色），描边用 --ac-tx：浅色主题下若用
+      实底强调色会糊成一团，也不该借用 --s-tx2 那种纯灰（品牌要有一点色）。 */
+#sideBrand .cube{width:calc(22px*var(--fsx));height:calc(22px*var(--fsx));flex:none;
+  background:transparent;box-shadow:none;
+  display:flex;align-items:center;justify-content:center;color:var(--s-tx2)}
+#sideBrand .cube svg{width:100%;height:100%;display:block;
+  stroke-width:1.35}   /* viewBox 18px 被放到 22px：1.35 让实际线宽≈1.65px，与暗房 18px/1.5 同重 */
+#sideBrand .cube .cube-core{fill:var(--ac-soft);stroke:var(--ac-tx);
+  transition:fill var(--dur-fast) var(--ease-std)}
+#sideBrand:hover .cube .cube-core{fill:color-mix(in srgb,var(--ac) 30%,transparent)}
 #sideBrand .nm{font-size:var(--fs-lg);color:var(--s-tx);font-weight:var(--fw-semi);white-space:nowrap;
   overflow:hidden;text-overflow:ellipsis}
 #sideBrand .ver{opacity:.5;font-size:var(--fs-micro);font-weight:var(--fw-normal);margin-left:var(--sp-1)}
@@ -641,23 +655,29 @@ body.list-view #grid .card.dir .dc{flex:0 0 auto;color:var(--tx3)}
 #left .densWrap .dlabel{font-size:var(--fs-micro);color:var(--tx2);letter-spacing:var(--ls-tight)}
 #left .densWrap .dval{font-size:var(--fs-micro);color:var(--ac-tx);font-variant-numeric:tabular-nums}
 #left .densWrap .dtick{display:flex;justify-content:space-between;font-size:calc(9.5px*var(--fsx));color:var(--tx3);padding:0 1px}
-/* 左栏折叠把手：贴左栏右缘，收起后自动贴到最左，始终可点 */
-#leftTgl{position:absolute;top:calc(var(--top-h) + var(--sp-3));left:0;z-index:var(--z-raise);
-  width:calc(20px*var(--fsx));height:calc(56px*var(--fsx));display:flex;align-items:center;justify-content:center;
-  font-size:calc(9px*var(--fsx));color:var(--tx3);background:var(--panel2);border:1px solid var(--border);
-  border-left:none;border-radius:0 var(--r-lg) var(--r-lg) 0;cursor:pointer;padding:0;
-  /* 定位改用 transform（2026-10-20）：left 是布局属性，逐帧过渡会**带动 #content 重排**
-     —— 实测它一台机器上独占 46 次布局 / 4.8~6.2ms，是当时唯一残留的布局来源。
-     现在 left 固定 0，位移由 transform 承担，动画期纯合成。 */
-  transform:translateX(calc(var(--left-w) - 1px));
-  transition:color var(--dur-fast)}
-#leftTgl .iico{width:calc(12px*var(--fsx));height:calc(12px*var(--fsx))}
-#leftTgl:hover{color:var(--tx);background:var(--panel3)}
+/* 左栏折叠把手：贴在**侧栏标题行右端**（与暗房皮肤同一位置，2026-12-04 用户要求统一）。
+   原先它是贴在侧栏右缘外侧的一根 20×56 竖条，位置比现在低一整行、且探出面板外；
+   现在两端都用「面板宽 - 按钮宽 - 间距」定位，收起后落到左缘内 8px。
+   仍是 `left:0` + transform：left 是布局属性，逐帧过渡会带动 #content 重排
+   （实测独占 46 次布局 / 4.8~6.2ms），位移交给 transform 才是纯合成。 */
+#leftTgl{position:absolute;top:var(--sp-1);left:0;z-index:var(--z-raise);
+  width:var(--h-ctl);height:var(--h-ctl);display:flex;align-items:center;justify-content:center;
+  color:var(--tx3);background:transparent;border:1px solid transparent;
+  border-radius:var(--r-sm);cursor:pointer;padding:0;
+  transform:translateX(calc(var(--left-w) - var(--h-ctl) - var(--sp-2)));
+  transition:color var(--dur-fast),background-color var(--dur-fast),border-color var(--dur-fast)}
+#leftTgl .iico{width:calc(14px*var(--fsx));height:calc(14px*var(--fsx))}
+#leftTgl:hover{color:var(--tx);background:var(--panel2);border-color:var(--border)}
 /* 动画期：与 #left 同节奏位移（同样由 Web Animations 驱动），只挂 will-change */
 #leftTgl.side-anim{will-change:transform}
-/* 收起后贴视口最左，需要一条左边线。用 inset 阴影而不是 border-left：
-   border 会让按钮宽度 +1px ⇒ 收起那一帧按钮自身抖一下（原先就有的起手微跳）；阴影不占布局。 */
-#left.collapsed~#leftTgl{transform:translateX(0);box-shadow:inset 1px 0 0 var(--border)}
+/* 收起后按钮落到视口左缘内 8px（与暗房皮肤一致）。不再需要 inset 左边线 ——
+   按钮已经整个在面板内，没有「跨在边缘上」的问题。 */
+#left.collapsed~#leftTgl{transform:translateX(var(--sp-2))}
+/* 2026-12-04：收起后把手落在内容区左上角（视口 x 8..36 / y 42..70），
+   而 #gridBar 的首个标签「视图」从 --pad-page(16px) 起排 —— 实测文字矩形 16..37.8，
+   与把手 8..36 横向相交、纵向同在 42..70 这一行，于是「展开按钮和视图重叠」。
+   收起态给工具条让出把手宽度，与暗房皮肤同一条预留（28 + 12 = 40px）。 */
+#left.collapsed~#content #gridBar{padding-left:calc(var(--h-ctl) + var(--sp-3))}
 
 /* ---------- 侧栏导航条目（规范 5.1：默认无底 / 悬停浅底 / 选中白字加粗 + 左侧强调条） ---------- */
 .litem{display:flex;align-items:center;gap:var(--sp-2);padding:0 var(--sp-2);

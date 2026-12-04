@@ -135,12 +135,16 @@
 }
 #tauri-bar[hidden]{display:none}
 #tauri-bar .tb-brand{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:var(--fw-semi);color:var(--tx);pointer-events:none}
+/* 标题栏品牌标：取景框（2026-12-04 之前是蓝底 CF 文字块）。
+   与侧栏 #sideBrand 同一个图形，只是更小（18px，正好按 viewBox 1:1 画，线宽不用补偿）。
+   底色撤掉、只留定尺寸与居中；中心方块跟随强调色。 */
 #tauri-bar .tb-cube{
-  width:calc(18px*var(--fsx));height:calc(18px*var(--fsx));border-radius:calc(5px*var(--fsx));
-  background:var(--brand-grad);
+  width:calc(18px*var(--fsx));height:calc(18px*var(--fsx));flex:none;
+  color:var(--s-tx2);
   display:flex;align-items:center;justify-content:center;
-  font-size:10px;font-weight:var(--fw-bold);color:var(--on-ac);letter-spacing:.5px;
 }
+#tauri-bar .tb-cube svg{width:100%;height:100%;display:block}
+#tauri-bar .tb-cube .cube-core{fill:var(--ac-soft);stroke:var(--ac-tx)}
 #tauri-bar .tb-ver{opacity:.55;font-weight:var(--fw-normal);font-size:11px;margin-left:5px}
 #tauri-bar .tb-spacer{flex:1}
 #tauri-bar .tb-ctrls{display:flex;height:32px;margin:0 -10px 0 0}

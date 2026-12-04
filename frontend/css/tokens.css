@@ -47,7 +47,7 @@
      亮色段的 --s-active / --s-ac-soft 本来就写的是 var(--ac-soft)（自动跟随），深色段却是裸值。
      color-mix 在本项目已有先例（dialogs.css 的热力条分级），不是新引入的语法。 */
   --ac-soft:color-mix(in srgb,var(--ac) 16%,transparent);
-  --ac-a45:color-mix(in srgb,var(--ac) 45%,transparent);   /* 品牌方块光晕 */
+  --ac-a45:color-mix(in srgb,var(--ac) 45%,transparent);   /* 拖放虚线框 / 强调色描边 */
   --glass-edge-dark:inset 0 1px 0 rgba(255,255,255,.07);
   --select-chev-dark:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%238A93A3' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5 6 7.5 9 4.5'/%3E%3C/svg%3E");
   --surface-glass:color-mix(in srgb,var(--panel2) 82%,transparent);
@@ -334,21 +334,15 @@
   --sh-drawer-side:0 0 40px rgba(0,0,0,.6);
 
   /* ============ 5b. 视觉特效（V24） ============
-     模糊 / 品牌渐变 / 强调光晕 —— 这三样此前只差没进体系，换一次配色要手工翻 5 个文件。 */
+     模糊 / 品牌渐变 / 强调光晕 —— 这三样此前只差没进体系，换一次配色要手工翻 5 个文件。
+     2026-12-04：后两项随「蓝底品牌标 → 取景框线稿」退役，本段只剩模糊刻度。 */
   --blur-md:6px;   /* 菜单 / 视频条：要透出背后画面，但不能糊到读不清字 */
   --blur-lg:8px;   /* 批量条：浮在网格之上，透得比菜单更多一些 */
-  --brand-grad:linear-gradient(135deg,var(--d-ac),var(--d-ac2));
-  /*  ↑ 品牌方块渐变（侧栏品牌块 / 桌面壳标题栏方块）。
-       C2-P1-1：此前写死 #3B6BE0 → #2A55C8，换强调色不会跟随（本令牌的注释本身就写着
-       「换强调色时不必手工同步这处 RGB」，但值是裸字面量 ⇒ 注释与实现不符）。现改为从
-       --ac / --ac2 派生：**跟随强调色，但仍不跟随主题**是做不到的（--ac 本身随主题变），
-       所以这里承认它会随主题走一档 —— 亮色主题下 --ac 更深（#2F5FD0），品牌块随之略深，
-       与「强调色 = 品牌色」的语义一致。
-       ⚠️ 桌面壳页有一份**同名副本**（`tauri-app/frontend/style.css:16`，跨源 iframe 读不到本文件），
-          改这里必须同步改那边 —— 壳内只有深色，那边同步为 var(--ac) 派生即可。 */
-  --glow-ac:0 2px 10px var(--ac-a45);
-  /*  ↑ 品牌方块投影 = 强调色光晕。不跟主题：方块本身是品牌标识，亮色主题下也是同一块深蓝。
-       单独成令牌是为了「换强调色时不必手工同步这处 RGB」。 */
+  /* 2026-12-04：--brand-grad / --glow-ac 已退役 —— 品牌标从「蓝底 CF 方块」换成
+     取景框线稿，不再需要渐变底与强调色光晕。定义一并删除：留着就是「定义了但没人
+     var()」的死令牌（pAfix_batch_e 的 A5 会判红）。
+     ⚠️ 桌面壳页 tauri-app/frontend/style.css 里的同名副本**保留** —— 它服务的是启动
+        遮罩中间那个 76px 的 .core 方块（扫光动画的底盘），不是常驻 UI 的品牌标。 */
   /* P1-30（2026-09-20）· 阴影刻度自检：
      上方 `--sh-1`（原注释「卡片」）目前**无使用点** —— `.card` 只在 `:hover` 时上
      `--sh-2`，默认态没有 box-shadow。所以这一档的「卡片」用途名存实亡。

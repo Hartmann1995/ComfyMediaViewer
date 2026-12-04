@@ -2,8 +2,11 @@
    V2.13.3（2026-11-11）两次调整：
    ① 文案恒为站点字母（`R` / `C`），不再有「搜」前缀 —— 匹配在本地库十几毫秒就命中，
       文案从「搜RED」变「RED」只活 34ms，用户只看到「搜」闪一下没了。
-   ② 排版收成一个分段胶囊 `[R│C] ↗`（箭头由 CSS 装饰）：原来两个文字链接常驻
-      73.6px、占面板内容宽 23%，现在约 44px。站点全称与状态只写在 title / aria-label。 */
+   ② 排版收成一个分段胶囊 `[R│C]`：原来两个文字链接常驻
+      73.6px、占面板内容宽 23%，现在约 44px。站点全称与状态只写在 title / aria-label。
+     ⚠️ 2026-12-01 / 12-04 撤掉胶囊外框与那个装饰箭头 `↗`：箭头点不动，
+        在任何界面里都表示「新窗口打开」，点了没反应比不放更误导；
+        LoRA 表头里的「Civitai ↗」同样是死箭头，一并去掉。 */
 function loraSearchUrl(name, host = 'civitai.com') {
   const base = name.replace(/\\/g, '/').split('/').pop().replace(/\.(safetensors|ckpt|pt|bin)$/i, '');
   return 'https://' + (host === 'civitai.red' ? host : 'civitai.com') + '/search/models?query=' + encodeURIComponent(base).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());

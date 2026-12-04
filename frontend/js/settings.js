@@ -576,6 +576,27 @@ if(fsRange){
   mq.addEventListener("change",()=>{ if(pref==="auto") apply(pref); });
 })();
 
+/* 2c-1. 界面风格（皮肤）：经典版（默认）/ 暗房版
+   皮肤只决定 <html data-skin> 的值，具体样式在 css/skin-darkroom.css 里。
+   切换后必须通知一次 resize：#side 宽度、网格列宽、大图舞台尺寸都跟着皮肤变，
+   不重算会留着上一套皮肤的几何（和改字号同理）。 */
+(function setupSkin(){
+  const sel=$("#skinSel"); if(!sel) return;
+  const apply=name=>{
+    const use = (typeof window.mvSetSkin==="function")
+      ? window.mvSetSkin(name)
+      : (document.documentElement.setAttribute("data-skin",name), name);
+    window.dispatchEvent(new Event("resize"));
+    return use;
+  };
+  sel.value = document.documentElement.getAttribute("data-skin") || "classic";
+  sel.onchange=()=>{
+    const use = apply(sel.value);
+    sel.value = use;                       // 非法值被规范化时把下拉纠正回来
+    toast(`界面风格：${use==="darkroom"?"暗房版":"经典版"}`);
+  };
+})();
+
 /* 2c-2. 强调色 */
 (function setupAccent(){
   const row=$("#accentRow"); if(!row) return;
@@ -919,6 +940,15 @@ function navFold(closing){
   /* 当帧提交布局（这一次重排）：侧栏/把手/网格位置全部到位，再用 transform 补偿回原处放开。
      读新位置 → 建卡片补间 → 再建侧栏补间：动画对象必须在所有 rect 读完后再创建（见 _navFlip）。 */
   l.classList.toggle("collapsed", closing);
+  /* 2026-12-04：列宽必须**当帧**换算，不能等动画结束 ——
+     瀑布流（.jf）卡片的宽高是 JS 写的内联值，延时重排会让卡片保持旧宽度滑完 288ms、
+     收放结束才整体缩/挪一次（实测内联 width 337.5→272.5、left 369.5→304.5，整片左跳
+     65px），看着就是「先冲一下再弹回」。同步重排后新位置立刻到位，下面的 _navFlip
+     会把「旧 rect → 新 rect」的位移补成动画，视觉连续。
+     skipTick=true：点击当帧别顺带续载（renderUpTo 可能一次插一批卡，把点击反馈吃掉）。 */
+  if(window.jfActive && window.jfActive() && window.jfRelayoutNow){
+    window.jfRelayoutNow(true);
+  }
   const dx=Math.round(lOld-l.getBoundingClientRect().left);
   const tx=Math.round(tOld-t.getBoundingClientRect().left);
   l.classList.add("side-anim"); t.classList.add("side-anim");
@@ -1085,7 +1115,7 @@ function buildFavNav(){
      统一走 `esc(String(...))`，并且「只渲染数字形态」，非数字一律不渲染计数。 */
   const _cnt = (v) => (typeof v === "number" && isFinite(v)) ? esc(String(v)) : "";
   let h='<div class="litem" data-cat="*"><span class="ic">'+ico("starFill","filled")+'</span><span class="nm">全部收藏</span>'
-    +(totalFav===null?"":'<span class="cnt">'+_cnt(totalFav)+'</span>')+'</div>';
+    +(totalFav===null?"":'<span class="cnt'+(totalFav===0?" z":"")+'">'+_cnt(totalFav)+'</span>')+'</div>';
   for(const c of catList())
     h+='<div class="litem" data-cat="'+esc(c.name)+'" data-tip="'
       +(c.name==="默认"?"兜底分类（未分类的收藏都在这里）":"右键：重命名 / 删除")+'">'
@@ -1184,7 +1214,7 @@ function buildWfNav() {
   nav.innerHTML = rows.map(([k, ic, nm, n, tip]) =>
     `<div class="litem${WFK === k ? " on" : ""}" data-w="${k}" data-tip="${esc(tip)}">`
     + `<span class="ic">${ico(ic)}</span><span class="nm">${nm}</span>`
-    + `<span class="cnt">${n == null ? "…" : n}</span></div>`).join("");
+    + `<span class="cnt${n === 0 ? " z" : ""}">${n == null ? "…" : n}</span></div>`).join("");
   nav.querySelectorAll(".litem").forEach(el => el.onclick = () => setWfk(el.dataset.w));
 }
 
@@ -1500,7 +1530,7 @@ function buildLibNav(){
   nav.innerHTML=rows.map(([k,ic,nm,cnt,on,tip])=>
     '<div class="litem'+(on?" on":"")+'" data-k="'+k+'" data-tip="'+esc(tip)+'">'
       +'<span class="ic">'+ico(ic)+'</span><span class="nm">'+nm+'</span>'
-      +'<span class="cnt">'+esc(String(cnt))+'</span></div>').join("");
+      +'<span class="cnt'+(cnt===0||cnt==="0"?" z":"")+'">'+esc(String(cnt))+'</span></div>').join("");
   nav.querySelectorAll(".litem").forEach(el=>el.onclick=()=>setLibFilter(el.dataset.k));
 }
 async function setLibFilter(kind){

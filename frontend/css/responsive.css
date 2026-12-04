@@ -15,12 +15,21 @@ body.nav-open #navBack{display:block}
   #left.collapsed{width:min(86vw,calc(300px*var(--fsx)));padding:var(--sp-3) 0 var(--sp-4);
     border-right:1px solid var(--border);overflow-y:auto;margin-left:0}   /* 抽屉模式下「折叠」由开合取代；
     margin-left:0 必须留：宽屏的折叠位移是负 margin，若不清掉，「宽屏折叠 → 缩窗 → 开抽屉」会把抽屉推出屏外 */
-  #leftTgl{position:fixed;left:0;top:calc(var(--top-h) + var(--sp-3));z-index:var(--z-raise);
-    /* 基础规则的 translateX(calc(var(--left-w) - 1px)) 是宽屏贴侧栏右缘用的；
-       窄屏把手由 left 定位（抽屉模式），必须清零，否则会被推右 259px 跑出可视区。 */
+  #leftTgl{position:fixed;left:var(--sp-2);top:calc(var(--top-h) + var(--sp-1));z-index:var(--z-raise);
+    /* 基础规则的 translateX(calc(var(--left-w) - 按钮宽 - 间距)) 是宽屏贴「面板内右上角」
+       用的；窄屏把手由 left 定位（抽屉模式），必须清零，否则会被整体推右跑出可视区。
+       left/top 取 --sp-2 / --sp-1：与暗房皮肤窄屏下的 (8px, 42px) 逐像素对齐，
+       两套皮肤切来切去把手不会跳。 */
     transform:none;
+    /* 抽屉模式下这是**唯一**的入口，而基础态已改成透明底（宽屏收在标题行里，
+       靠 hover 显形）。这里必须给回可见的胶囊，否则夜里几乎看不见一个 28×28 的箭头。 */
+    background:var(--panel2);border:1px solid var(--border);border-radius:var(--r-sm);
     transition:left var(--dur-base) var(--ease-std),color var(--dur-fast)}
   body.nav-open #leftTgl{left:min(86vw,calc(300px*var(--fsx)))}
+  /* 2026-12-04：抽屉模式下把手是浮在内容区左上角的（fixed，8..36 / 42..70），
+     下面这一行工具条的首个控件也就从 x=8 起 —— 实测「视图」文字 16..37.8 被压住。
+     与收起态同一条预留（28 + 12），保证把手永远独占那一段。 */
+  #gridBar{padding-left:calc(var(--h-ctl) + var(--sp-3))}
   /* 顶栏只留：面包屑 / 搜索 / 更多 */
   /* C1-P1-2（2026-10-18）：此前这里把 #crumbs 一并 display:none，与 #left 变抽屉
      （translateX(-103%)）叠加 ⇒ 窄窗口下**根目录名完全消失**：
@@ -103,7 +112,9 @@ body.nav-open #navBack{display:block}
      gap 走 --sp-2 → --sp-1，内边距走 --pad-page → --sp-2。
      后者与下面 `#top` 的窄屏处理同源（同一条策略，不是新发明）。
      排序下拉沿用底栏的紧凑箭头留位，避免 620px / 150% 时批量按钮单独换行。 */
-  #gridBar{gap:var(--sp-1);padding-left:var(--sp-2);padding-right:var(--sp-2)}
+  /* padding-left 保持「让开把手」的那条 40px（不是 --sp-2）：≤620 时 .glbl 虽然隐藏了，
+     但那是**字**没了、把手还在原位，图标按钮仍会在 8..36 这段被压住。 */
+  #gridBar{gap:var(--sp-1);padding-left:calc(var(--h-ctl) + var(--sp-3));padding-right:var(--sp-2)}
   #gridBar .glbl{display:none}
   #gridBar #sort{max-width:calc(130px*var(--fsx));padding-inline:var(--sp-1) calc(20px*var(--fsx));
     background-position:right calc(5px*var(--fsx)) center}

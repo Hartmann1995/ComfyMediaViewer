@@ -283,23 +283,32 @@
   }
 
   /* 换宽度 / 换密度：重算 + 只重排**已在 DOM 里的**卡片（不重建 DOM，滚动位置不丢）。
-     去抖交给调用方（resize 260ms / 密度 180ms，与 mvCvRelayout 原节奏一致）。 */
+     去抖交给调用方（resize 260ms / 密度 180ms，与 mvCvRelayout 原节奏一致）。
+
+     2026-12-04：抽出同步版 relayoutNow —— 侧栏收放必须在**当帧**换列宽。
+     原先只走延时版本，卡片会保持旧宽度滑完 288ms，动画结束才整体缩/挪一次
+     （实测内联 width 337.5→272.5、left 369.5→304.5，整片左跳 65px）——
+     用户看到的就是「先冲一下再弹回」。同步重排后新位置立刻到位，
+     navFold 的 FLIP 会把「旧 rect → 新 rect」的位移补成动画。
+     skipTick：点击当帧别顺带续载 —— renderUpTo 可能一次插一批卡，把点击反馈吃掉。 */
+  function relayoutNow(skipTick){
+    if(!active()) return;
+    const g = $g(); if(!g || !g.children.length) return;
+    const W = g.clientWidth; if(W < 40) return;
+    originX = g.offsetLeft; originY = g.offsetTop;
+    build(W, off);
+    applyHeight(g);
+    lastW = W; viewRef = S.view; dirty = false;
+    reapply();
+    /* 2026-11-05 P2：窗口变高（720p → 4K / 折叠侧栏）后 `gw.clientHeight` 变大，
+       而 frontierBottom() 没变 ⇒ 底部留一片空白，必须滚一下才补。tick 只看
+       「已渲染前沿 vs 视口」的关系，这里补一拍即可（它自己会按需续帧）。 */
+    if(!skipTick) tick();
+  }
+
   function relayout(delay){
     clearTimeout(relayoutT);
-    relayoutT = setTimeout(()=>{
-      if(!active()) return;
-      const g = $g(); if(!g || !g.children.length) return;
-      const W = g.clientWidth; if(W < 40) return;
-      originX = g.offsetLeft; originY = g.offsetTop;
-      build(W, off);
-      applyHeight(g);
-      lastW = W; viewRef = S.view; dirty = false;
-      reapply();
-      /* 2026-11-05 P2：窗口变高（720p → 4K / 折叠侧栏）后 `gw.clientHeight` 变大，
-         而 frontierBottom() 没变 ⇒ 底部留一片空白，必须滚一下才补。tick 只看
-         「已渲染前沿 vs 视口」的关系，这里补一拍即可（它自己会按需续帧）。 */
-      tick();
-    }, delay || 120);
+    relayoutT = setTimeout(()=>{ relayoutNow(false); }, delay || 120);
   }
 
   /* 视图模式切换（settings.js 的 sync 里调）。离开网格必须把内联坐标清干净，
@@ -435,6 +444,8 @@
   window.jfPlaceCard   = place;
   window.jfInvalidate  = invalidate;
   window.jfRelayout    = relayout;
+  /* 同步版：侧栏收放要在当帧就换列宽（延时版会让卡片滑完动画才缩一次）。 */
+  window.jfRelayoutNow = relayoutNow;
   window.jfViewMode    = viewMode;
   window.jfSetArrange  = setArrange;
   window.jfClearBox    = clearBoxHeight;

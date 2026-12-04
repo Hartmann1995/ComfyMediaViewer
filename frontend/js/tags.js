@@ -372,7 +372,7 @@ function tagRow(name, count, lvl, on, isHeader){
   return '<div class="tlvl'+(on?" on":"")+(ex?" ex":"")+'" data-t="'+esc(name)+'" data-tip="'+tip+'"'
     +' style="padding-left:calc('+pad+'px*var(--fsx))">'
     +ic+'<span class="nm">'+esc(name)+'</span>'
-    +'<span class="c">'+cntTxt+'</span></div>';
+    +'<span class="c'+(cntTxt==="0"||cntTxt===0?" z":"")+'">'+cntTxt+'</span></div>';
 }
 /* 第 16 级：计数口径的**出口**。数字比昨天小了（标签指向的文件没了）、或者这次
    根本判不出来（盘掉线），界面上都得有一句话说明；否则用户看到的就是「标签凭空少了」。
@@ -1098,9 +1098,9 @@ function suggestTagsFromMeta(it){
 }
 
 /* --- 大图详情面板里加"AI 建议"行(在 renderTagPanel 渲染后调用) --- */
-/* 收起时先给 10 条（旧版固定 8 条、无出口），其余折叠成「还有 N 条」。
+/* 收起时只展示前 3 条（稳稳收进 1 行，不遮挡下方总览与生成参数），其余收进「+N」按需展开。
    展开状态按**图片路径**记忆：翻页即收起，同一张图点掉几个建议不会又缩回去。 */
-const TAG_SUG_SHOW=10;
+const TAG_SUG_SHOW=3;
 let _tagSugOpen=false, _tagSugPath="";
 function renderTagSuggestions(it){
   const panel=$("#tagPanel"); if(!panel) return;
@@ -1108,26 +1108,26 @@ function renderTagSuggestions(it){
   if(!it) return;
   if(_tagSugPath!==it.path){ _tagSugPath=it.path; _tagSugOpen=false; }
   const tags=(it.tags||[]).map(x=>x.toLowerCase());
-  /* 已经有同名标签就不再推 —— 并且**按叶子名**算：库里存着旧的「风格/汉服」时，
-     不该再推一条「穿搭/汉服」让人贴出两个近义标签（2026-11-27 大类改名的善后）。 */
   const leaf=t=>String(t||"").toLowerCase().split("/").pop();
   const have=new Set(tags), haveLeaf=new Set(tags.map(leaf));
   const cand=suggestTagsFromMeta(it).filter(t=>!have.has(t.toLowerCase()) && !haveLeaf.has(leaf(t)));
   if(!cand.length) return;
   const show=_tagSugOpen ? cand : cand.slice(0,TAG_SUG_SHOW);
   const row=document.createElement("div"); row.id="tagSugRow";
-  row.style.cssText="margin-top:7px;display:flex;flex-wrap:wrap;gap:4px;align-items:center";
-  row.innerHTML='<span style="font-size:calc(10px*var(--fsx));color:var(--tx3);margin-right:2px;display:inline-flex;align-items:center;gap:calc(2px*var(--fsx))">'+ico("sparkle")+' 建议</span>';
+  row.className=_tagSugOpen ? "open" : "";
+  row.innerHTML='<span class="sug-lbl">'+ico("sparkle")+'<span>建议</span></span>';
   for(const t of show){
-    const s=document.createElement("span"); s.className="tagchip sug"; s.style.cssText="border-style:dashed;font-size:calc(10.5px*var(--fsx))";
-    s.textContent=t;
+    const s=document.createElement("span"); s.className="tagchip sug";
+    s.textContent=t; s.dataset.tip="点击贴上标签："+t;
     s.onclick=async()=>{ await tagAdd(it, t); renderTagSuggestions(it); };
     row.appendChild(s);
   }
   if(cand.length>TAG_SUG_SHOW){
     const b=document.createElement("span");
-    b.className="tagchip sug more"; b.style.cssText="border-style:dashed;font-size:calc(10.5px*var(--fsx));color:var(--tx3);cursor:pointer";
-    b.textContent=_tagSugOpen ? "收起" : ("还有 "+(cand.length-TAG_SUG_SHOW)+" 条");
+    b.className="tagchip sug more";
+    const rest=cand.length-TAG_SUG_SHOW;
+    b.textContent=_tagSugOpen ? "收起" : ("+"+rest);
+    b.dataset.tip=_tagSugOpen ? "收起建议标签" : ("展开全部 "+cand.length+" 条建议标签");
     b.onclick=()=>{ _tagSugOpen=!_tagSugOpen; renderTagSuggestions(it); };
     row.appendChild(b);
   }

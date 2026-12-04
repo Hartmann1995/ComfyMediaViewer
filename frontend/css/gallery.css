@@ -307,9 +307,11 @@ body.batch .card .bsel{display:flex}
   box-shadow:0 0 0 calc(2px*var(--fsx)) var(--ac),0 calc(6px*var(--fsx)) calc(20px*var(--fsx)) var(--sel-glow)}
 .card.sel .bsel{background:var(--ac);border-color:var(--ovl-tx);box-shadow:var(--ovl-sh-strong)}
 .card img.err{background:var(--err-fill)}
+/* 2026-12-04：左右各留 4px。小卡片（窄栏 / 大字号）下副标题原本会顶到圆角边缘，
+   看起来像「图标与文字整体错位」—— 实际是文字贴着卡片边界被裁。 */
 .card.dir{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:var(--sp-2);
   aspect-ratio:1;background:linear-gradient(160deg,var(--dir-grad),var(--panel2));
-  border:1px solid var(--card-line);cursor:pointer}
+  border:1px solid var(--card-line);cursor:pointer;padding:0 calc(4px*var(--fsx))}
 .card.dir:hover{border-color:var(--border2);transform:none}
 /* D1 · V32：卡片按住反馈。不用 box-shadow 遮罩（内含 <img>，遮罩会被图盖住），
    改「回落 + 微缩」：悬停是上抬 1px，按住回到原位并缩到 .985 ⇒ 明确的「压下去」。
@@ -328,8 +330,13 @@ body.batch .card .bsel{display:flex}
   background:color-mix(in srgb,var(--ac) 24%,transparent)}
 /* 大字尺寸与预览页定稿一致（34px 网格 ≈ 原 40px 字符的视觉体量；列表视图另见 layout.css） */
 .card.dir .fic .iico{width:calc(34px*var(--fsx));height:calc(34px*var(--fsx))}
-.card.dir .dn{font-size:var(--fs-sm);color:var(--tx);max-width:90%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.card.dir .dc{font-size:var(--fs-meta);color:var(--tx3)}
+/* ⚠️ 2026-12-04：`.dc` 必须和 `.dn` 一样会省略。
+   它没有 max-width / nowrap / ellipsis 时，「2 个文件夹 · 点击展开」在窄卡片里
+   比卡片还宽，被 overflow:hidden 从中段切掉 —— 用户看到的是「文件夹图标错位」，
+   实际整块内容（图标 + 两行字）都因为这一行超宽而偏移。 */
+.card.dir .dn{font-size:var(--fs-sm);color:var(--tx);max-width:88%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.card.dir .dc{font-size:var(--fs-meta);color:var(--tx3);max-width:88%;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 /* 空状态（V2.9.2 · U2）：原来只有一行灰字，现在是「图标 + 主文案 + 副文案 + 行动」四件套。
    仍占满整行（grid-column:1/-1），并保持垂直居中留白。 */
 .empty{grid-column:1/-1;display:flex;flex-direction:column;align-items:center;justify-content:center;
