@@ -2728,6 +2728,15 @@ html[data-skin="darkroom"] #meta .mfold.short>.ptxt{
 html[data-skin="darkroom"] #meta .lora-sites::after{content:none;display:none}
 html[data-skin="darkroom"] #meta .lora-sites{min-width:calc(40px*var(--fsx))}
 
+/* 2b. 表头「权重 / Civitai」两列的中心线必须落在值列中心上
+      （用户 2026-12-04 反馈「权重和 civitai 没有居中，是偏的」）。
+      实况：表头 .lh-w / .lh-s 是 min-width 44 / 52，值列是权重徽章 44、
+      R/C 入口 40（第 2 条刚把它从 52 收回成 40，表头这格漏改）。
+      表头整组靠右排，最后一格多出 12px 会把整组往左顶 12px ⇒
+      权重中心偏 12px、Civitai 中心偏 6px。这里把表头末格对齐到 40。
+      ⚠️ 三个数值（徽章 44 / 入口 40 / 表头 40）必须同步改，probe 有中心线断言守着。 */
+html[data-skin="darkroom"] #meta .lorabox>.lh .lh-s{min-width:calc(40px*var(--fsx))}
+
 /* 3. 采样参数行：采样器 / 步数 / CFG 挤在一行，窄面板里 `.st-metrics` 会整体
       折到第二行（flex-wrap:wrap），步数与 CFG 单独占一行，看着像「排版乱了」。
       改成不换行：采样器过长时自己省略（.st-sp 本来就有 ellipsis），
@@ -2861,20 +2870,40 @@ html[data-skin="darkroom"] #meta .sgtab.st-flow>.lh{
       ⚠️ 单段图 / 老索引不产生 .lora-grp（JS 走原来的平表分支），这些规则一条都不命中。 */
 html[data-skin="darkroom"] #meta .lorabox-byseg>.lora-grp{
   display:flex;
-  align-items:center;
+  align-items:baseline;
   gap:calc(6px*var(--fsx));
   margin-top:calc(6px*var(--fsx));
   padding-top:calc(6px*var(--fsx));
   border-top:1px solid var(--border);
   min-width:0;
 }
+html[data-skin="darkroom"] #meta .lorabox-byseg>.lora-grp>.sno{
+  align-self:center;
+}
 html[data-skin="darkroom"] #meta .lorabox-byseg>.lora-grp .grp-n{
   flex:none;
-  font-family:var(--mono);
-  font-size:var(--fs-micro);
+  font-family:var(--font);
+  font-size:calc(var(--fs-micro)*.94);
   color:var(--tx3);
+  opacity:.78;
   font-variant-numeric:var(--num);
+  letter-spacing:var(--ls-tight);
+  white-space:nowrap;
+}
+/* 计数与段名之间的中点、以及量词「条」：与经典层同一套写法（文案只有一处）。
+   本覆盖层要显式再声明一遍 —— 生成器会把「新皮肤没有的属性」补成 revert，
+   只写经典层的话这两条 ::before/::after 在暗房会被抹掉。 */
+html[data-skin="darkroom"] #meta .lorabox-byseg>.lora-grp .grp-n::before{
+  content:"·";
+  margin-right:calc(3px*var(--fsx));
+  font-family:var(--font);
   opacity:.85;
+}
+html[data-skin="darkroom"] #meta .lorabox-byseg>.lora-grp .grp-n::after{
+  content:"条";
+  margin-left:calc(2px*var(--fsx));
+  font-family:var(--font);
+  font-size:.95em;
 }
 html[data-skin="darkroom"] #meta .lorabox-byseg>.lora-grp-rest{
   border-top-style:dashed;

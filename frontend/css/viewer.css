@@ -415,14 +415,28 @@ body.solo #btnRefresh{display:none !important}
       不会叠成紧贴的双线。
    ⚠️ 注释里不要出现皮肤属性的字面量：skin_switch_check 用纯字符串判「经典层不得
       反向依赖皮肤」，连注释都会算命中（本项目「注释冒充代码」的老坑）。 */
-#meta .lorabox-byseg>.lora-grp{display:flex;align-items:center;
+#meta .lorabox-byseg>.lora-grp{display:flex;align-items:baseline;
   gap:calc(6px*var(--fsx));min-width:0;
   margin-top:calc(6px*var(--fsx));padding-top:calc(6px*var(--fsx));
   border-top:1px solid var(--border)}
+/* 徽章不参与基线对齐：它是个定高方块，按基线对会被整体推下去。单独拉回垂直居中。 */
+#meta .lorabox-byseg>.lora-grp>.sno{align-self:center}
 #meta .lorabox-byseg>.lora-grp .st-seglbl{font-size:var(--fs-micro);
   color:var(--tx3);letter-spacing:var(--ls-tight);white-space:nowrap}
-#meta .lorabox-byseg>.lora-grp .grp-n{flex:none;font-family:var(--mono);
-  font-size:var(--fs-micro);color:var(--tx3);font-variant-numeric:var(--num);opacity:.85}
+/* 段头末尾那条计数原先只输出一个裸数字（`第 1 段 5`），字号、颜色与段名完全一致，
+   又没有量词 —— 读起来像半句话（用户 2026-12-04 反馈「这个 5 没头没脑的」）。
+   现在给它量词和一层弱化，**不改 JS 输出**（两套皮肤共用同一处文案）：
+     · ::before 前置中点做分隔，::after 补量词「条」，数字本身仍是 textContent 里的
+       纯数字（既有断言 `grp-n.textContent === "2"` 不受影响）；
+     · 数字用等宽 tabular-nums 并降半级不透明度，与左侧段名拉开层次 ——
+       靠结构（分隔 + 单位）区分，不靠换颜色，暗房/经典两套底色下都成立。 */
+#meta .lorabox-byseg>.lora-grp .grp-n{flex:none;font-family:var(--font);
+  font-size:calc(var(--fs-micro)*.94);color:var(--tx3);opacity:.78;
+  font-variant-numeric:var(--num);letter-spacing:var(--ls-tight);white-space:nowrap}
+#meta .lorabox-byseg>.lora-grp .grp-n::before{content:"·";
+  margin-right:calc(3px*var(--fsx));font-family:var(--font);opacity:.85}
+#meta .lorabox-byseg>.lora-grp .grp-n::after{content:"条";
+  margin-left:calc(2px*var(--fsx));font-family:var(--font);font-size:.95em}
 #meta .lorabox-byseg>.lora-grp-rest{border-top-style:dashed}
 #meta .lorabox-byseg>.lora-grp-rest .st-seglbl{opacity:.75}
 /* 段与段之间只留**一条**实线。组头带上边线，紧邻它的那一行若仍有行下边线，
