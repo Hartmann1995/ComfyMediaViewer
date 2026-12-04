@@ -1093,24 +1093,69 @@ function metaLoraWeight(s){
   return '<span class="lora-st" data-wt="neg" style="--w:'+w+'" data-tip="负向权重（反向抑制）">'+esc(s)+'</span>';
 }
 
-function metaLoras(list){
-  const items = list.map(x=>{
+function metaLoras(list, stages){
+  const parse = arr => (arr||[]).map(x=>{
     const s0 = String(x||"").trim();
     const m = /^(.*?)\s*\(([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?)\)$/i.exec(s0);
     return m ? { n: m[1], s: m[2] } : { n: s0, s: "" };
   }).filter(o=>o.n);
-  if(!items.length) return "";
-  return '<div class="lorabox">'
-    + '<div class="lh"><span>LoRA</span><span class="cnt">'+items.length+'</span>'
-      + '<span class="lh-cols"><span class="lh-w" data-tip="权重刻度：蓝 0~1 · 蓝+橙 >1 加强 · 红 <0 负向">权重</span><span class="lh-s" data-tip="跳转到 Civitai 模型页：R = civitai.red · C = civitai.com">Civitai</span></span></div>'
-    + items.map(o=>
-        '<div class="lora-row">'
-          + '<span class="lora-nm cpv" data-tip="点击复制" data-cp="'+esc(o.n+(o.s?" ("+o.s+")":""))+'">'+esc(o.n)+'</span>'
-          + metaLoraWeight(o.s)
-          + '<span class="lora-sites">' + ['red', 'com'].map(site=>
-              '<a class="lora-civitai" data-host="civitai.'+site+'" data-name="'+esc(o.n)+'" href="'+esc(loraSearchUrl(o.n, 'civitai.'+site))+'" target="_blank" rel="noopener noreferrer" title="在 C 站查找该 LoRA" aria-label="在 C 站查找该 LoRA">'+(site==='red'?'R':'C')+'</a>').join('') + '</span>'
-        + '</div>').join("")
+  let items = parse(list);
+  const rowOf = o =>
+    '<div class="lora-row">'
+      + '<span class="lora-nm cpv" data-tip="点击复制" data-cp="'+esc(o.n+(o.s?" ("+o.s+")":""))+'">'+esc(o.n)+'</span>'
+      + metaLoraWeight(o.s)
+      + '<span class="lora-sites">' + ['red', 'com'].map(site=>
+          '<a class="lora-civitai" data-host="civitai.'+site+'" data-name="'+esc(o.n)+'" href="'+esc(loraSearchUrl(o.n, 'civitai.'+site))+'" target="_blank" rel="noopener noreferrer" title="在 C 站查找该 LoRA" aria-label="在 C 站查找该 LoRA">'+(site==='red'?'R':'C')+'</a>').join('') + '</span>'
     + '</div>';
+
+  /* 2026-12-04：多段图按段分组。
+     实况：二采图（MOSS 起稿 → Krea 收尾）10 条 LoRA 平铺在同一栏里，看不出哪条挂在
+     第一段、哪条挂在第二段 —— 而「第二段换了一整套 LoRA」正是二采配方最该看清的部分。
+     数据来自解析层的 `parsed.models[i].loras`（每段 model 链上实际读到的加载器）；
+     提示词 `<lora:…>` 标签与 WeiLin 槽位表不挂在任何链上，归到「未标注段」——
+     宁可多一组，也不假装能归段。
+     ⚠️ 分组只在「至少一段读到了 LoRA」时才走：单段图 / 老索引（没有 models[i].loras）
+        仍然渲染原来那张平表，DOM 与既有样式一个字节都不变。
+     ⚠️ 同一加载器被两段共用时，两段都会列 —— 那是事实（两段都吃到了），不是重复。 */
+  const groups = [];
+  (stages||[]).forEach((st,si)=>{
+    const ls = st ? parse(st.loras) : [];
+    if(ls.length) groups.push({seg:String(st.stage||si+1), cls:"st-c"+(si%4), items:ls});
+  });
+  /* 兜底：平表为空但各段有（正常不会发生 —— 后端把每段都并进了平表），
+     此时用各段并集当总数，别让表头显示「LoRA 0」。 */
+  if(!items.length && groups.length){
+    const uniq = new Map();
+    groups.forEach(g=>g.items.forEach(o=>{ if(!uniq.has(o.n)) uniq.set(o.n, o); }));
+    items = [...uniq.values()];
+  }
+  if(!items.length) return "";
+  const head = '<div class="lh"><span>LoRA</span><span class="cnt">'+items.length+'</span>'
+    + '<span class="lh-cols"><span class="lh-w" data-tip="权重刻度：蓝 0~1 · 蓝+橙 >1 加强 · 红 <0 负向">权重</span><span class="lh-s" data-tip="跳转到 Civitai 模型页：R = civitai.red · C = civitai.com">Civitai</span></span></div>';
+  if(!groups.length) return '<div class="lorabox">'+head+items.map(rowOf).join("")+'</div>';
+  /* 「是否已被某段认领」按**归一化文件名**比，不按原始字符串：同一份文件在
+     标签里是裸名、在加载器里带路径与扩展名（`krea2\x.safetensors`），纯字符串比
+     会让它在段里显示一次、又在「未标注段」里再显示一次。口径与 loraSearchUrl 一致。 */
+  const kOf = o => String(o.n).replace(/\\/g,"/").split("/").pop()
+    .replace(/\.(safetensors|ckpt|pt|bin)$/i, "").toLowerCase();
+  const seen = new Set();
+  groups.forEach(g=>g.items.forEach(o=>seen.add(kOf(o))));
+  const rest = items.filter(o=>!seen.has(kOf(o)));
+  let body = "";
+  groups.forEach(g=>{
+    body += '<div class="lora-grp '+g.cls+'">'
+        + '<span class="sno">'+esc(g.seg)+'</span>'
+        + '<span class="st-seglbl">第 '+esc(g.seg)+' 段</span>'
+        + '<span class="grp-n">'+g.items.length+'</span></div>'
+      + g.items.map(rowOf).join("");
+  });
+  if(rest.length){
+    body += '<div class="lora-grp lora-grp-rest">'
+        + '<span class="st-seglbl">未标注段</span>'
+        + '<span class="grp-n">'+rest.length+'</span></div>'
+      + rest.map(rowOf).join("");
+  }
+  return '<div class="lorabox lorabox-byseg">'+head+body+'</div>';
 }
 
 /* 2026-11-07：正向提示词是「运行时节点」在生成那一刻算出来的 —— ComfyUI 不把它
@@ -1223,7 +1268,7 @@ function renderMetaDarkroom(j,it){
     const showSize=!!(P.size && (hasUp || !ovDim || normDim(P.size)!==normDim(ovDim)));
     const wfMap={t2i:["文生图","t2i"],i2i:["图生图","i2i"],cn:["ControlNet","cn"]};
     const wfMeta=P.wfk?(wfMap[P.wfk]||[P.wfk,"other"]):null;
-    const loraBox = (P.loras&&P.loras.length) ? metaLoras(P.loras) : "";
+    const loraBox = (P.loras&&P.loras.length) ? metaLoras(P.loras, STAGES) : "";
     let body="";
     if(STAGES && needTable){
       /* 多段异参数：仅有非重复的全局补充（放大尺寸 / Guidance / CLIP 跳层）时才在链路之上出铭牌条 */

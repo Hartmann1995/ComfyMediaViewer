@@ -4722,6 +4722,53 @@ def parse_comfy_prompt(obj: dict) -> dict:
                 _out.append(_e)
             s["models"] = _out
 
+            # ---- 每段自己的 LoRA（2026-12-04）----
+            # 上面两条采集路径（visit_m + 跨段补齐）只产出**一张平表** s["loras"]：
+            # 二采图（MOSS 起稿 → Krea 收尾）的 10 条 LoRA 平铺在同一栏里，界面上
+            # 看不出哪条挂在第一段、哪条挂在第二段 —— 而「第二段用的是另一套 LoRA」
+            # 恰恰是二采配方里最需要看清的东西。
+            # 这里给每段补一份「本段 model 链上读到的 LoRA」，前端按段分组显示。
+            #
+            # ⚠️ 只做**展示分组**，不参与 s["loras"] 的构造与顺序：那张平表被索引 /
+            #    搜索 / 导出 / 单段卡共用，动它会牵一发动全身。
+            # ⚠️ 一条 LoRA 同时挂在两段链上（共用加载器）时两段都会列 —— 这是事实
+            #    （两段都吃到了），不是重复 bug。
+            # ⚠️ 提示词 `<lora:…>` 标签与 WeiLin 槽位表不挂在任何 model 链上，因此
+            #    不会出现在这里；前端把「平表里有、各段都没有」的归到「未标注段」。
+            # ⚠️ 只在 ≥2 段时执行：单段图的 parsed 一个字节都不多（与 s["models"] 同口径）。
+            for _i5, (_nm5, _nd5) in enumerate(_seq):
+                if _nd5 is None:
+                    continue
+                _i6 = _inp(_nd5)
+                _mr5 = None
+                for _k5 in ("model", "modelname", "ckpt_name", "unet_name"):
+                    _v5 = _i6.get(_k5)
+                    if isinstance(_v5, list) and _v5 and isinstance(_v5[0], str):
+                        _mr5 = _v5[0]
+                        break
+                if _mr5 is None:            # SamplerCustom*：模型挂在 guider 上（口径同 _sampler_model）
+                    _g5 = _i6.get("guider")
+                    if isinstance(_g5, list) and _g5 and isinstance(_g5[0], str):
+                        _gn5 = obj.get(_g5[0])
+                        if isinstance(_gn5, dict):
+                            _gv5 = _inp(_gn5).get("model")
+                            if isinstance(_gv5, list) and _gv5 and isinstance(_gv5[0], str):
+                                _mr5 = _gv5[0]
+                if not _mr5:
+                    continue
+                _lv5 = []
+
+                def _visit_lora5(n5, _acc=_lv5):
+                    _ct5 = _ct_key(n5)
+                    if "lora" not in _ct5 or "trigger" in _ct5:
+                        return
+                    for _t5 in _lora_entries_from_loader(n5, resolve_num, resolve_str):
+                        _lora_add(_acc, _t5)
+
+                _walk_nodes(_mr5, obj, _visit_lora5, ref_filter=_model_ref_filter)
+                if _lv5:
+                    s["models"][_i5]["loras"] = _lv5
+
         # ---- LoRA 跨段补齐（2026-11-24）----
         # 上面 visit_m 只从**主采样器**那条 model 链走一次。两段式工作流（先 MOSS 起稿、
         # 再 Krea 收尾）的第二段是另一条链，那侧的 LoRA 全丢 —— 实测 414456A5…：图里
@@ -7556,7 +7603,10 @@ def thumb_for(p: Path, size: int = 320):
 
 IDX_FILE = DATA_DIR / "prompt_index.json"
 IDX_IMG_EXTS = (".png", ".jpg", ".jpeg", ".webp")   # 参与提示词索引的格式
-PARSER_VER = 29         # 采样依赖顺序、静音节点和高级采样区间变更后重建旧索引。
+PARSER_VER = 30         # 采样依赖顺序、静音节点和高级采样区间变更后重建旧索引。
+# 30（2026-12-04）：`parsed.models[i]` 多了一个 `loras`（该段 model 链上读到的 LoRA），
+#   界面据此把 LoRA 按段分组。**必须升版**：老索引里没有这个字段，不重建的话
+#   已入库的图仍按平表显示 —— 用户会以为「改了一点效果都没有」。
                         # 28（2026-12-01）：G2 / G3 两处口径变更 ——
                         #   ① **新增字段** denoise / guidance / clip_skip。denoise 此前只用来
                         #      判「这是不是采样节点」（两处 any(k in i2 …)），从不落到结果里；

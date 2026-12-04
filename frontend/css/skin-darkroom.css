@@ -2828,3 +2828,57 @@ html[data-skin="darkroom"] #meta .st-seglbl{
   letter-spacing:var(--ls-tight);
   white-space:nowrap;
 }
+
+/* 6. 采样链路标题行：「N 段」计数贴死在「路」字后面（用户 2026-12-04 反馈
+      「感觉要和链路的路字重合了」）。
+      原因不是新皮肤没写 —— 覆盖层里 `.st-flow>.lh` 本来就是 flex + gap 8px；
+      而是生成器还会给「新皮肤删掉的 `.sgtab>.lh`」补一条全属性 revert
+      （display / align-items / gap / font-size / margin-bottom 全量），
+      那条与本皮肤的 `.st-flow>.lh` 特异性**相同**（1 id + 2 class），又排在**后面**
+      ⇒ 新皮肤那条整条被抹掉：display 回到 block、gap 回到 0，两个 span 首尾相接，
+      margin-bottom 也从 6px 回到 3px。
+      这里把选择器升一格（.sgtab.st-flow）压过 revert，并显式给 6px 间距。
+      ⚠️ 没有去改生成器「revert 排在新增规则之后」这一通用行为：那会重排 2000 多行
+         产物的先后顺序，风险远大于收益。逐条状态补丁收口更可控。 */
+html[data-skin="darkroom"] #meta .sgtab.st-flow>.lh{
+  display:flex;
+  align-items:center;
+  gap:calc(6px*var(--fsx));
+  font-size:var(--fs-meta);
+  font-weight:var(--fw-semi);
+  color:var(--tx2);
+  margin-bottom:calc(6px*var(--fsx));
+}
+
+/* 7. LoRA 按段分组（2026-12-04）：多段图的 LoRA 原本平铺成一栏，
+      分不出哪条属于第一段、哪条属于第二段。JS 现在会插入 .lora-grp 段头
+      （徽章 + 「第 N 段」+ 本段条数）。这里只负责排版：
+        · 段头与上一段用一条发丝线隔开；行本身已有下边线，所以段头用「上边线」
+          而不是下边线，避免双线。
+        · 徽章复用 .sno + .st-c0~3，与采样链路卡的段号同色（四段一循环）。
+        · 「未标注段」（提示词 <lora:…> 标签 / 槽位表，不挂在任何 model 链上）
+          用虚线边 + 更弱的文字色，明确区别于按段归好的那些。
+      ⚠️ 单段图 / 老索引不产生 .lora-grp（JS 走原来的平表分支），这些规则一条都不命中。 */
+html[data-skin="darkroom"] #meta .lorabox-byseg>.lora-grp{
+  display:flex;
+  align-items:center;
+  gap:calc(6px*var(--fsx));
+  margin-top:calc(6px*var(--fsx));
+  padding-top:calc(6px*var(--fsx));
+  border-top:1px solid var(--border);
+  min-width:0;
+}
+html[data-skin="darkroom"] #meta .lorabox-byseg>.lora-grp .grp-n{
+  flex:none;
+  font-family:var(--mono);
+  font-size:var(--fs-micro);
+  color:var(--tx3);
+  font-variant-numeric:var(--num);
+  opacity:.85;
+}
+html[data-skin="darkroom"] #meta .lorabox-byseg>.lora-grp-rest{
+  border-top-style:dashed;
+}
+html[data-skin="darkroom"] #meta .lorabox-byseg>.lora-grp-rest .st-seglbl{
+  opacity:.75;
+}
