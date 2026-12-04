@@ -2707,3 +2707,31 @@ html[data-skin="darkroom"] .acc-dot[data-accent="violet"]{--dot:#6E52D4!importan
 html[data-skin="darkroom"] .acc-dot[data-accent="emerald"]{--dot:#1B7A62!important}
 html[data-skin="darkroom"] .acc-dot[data-accent="amber"]{--dot:#9E600A!important}
 html[data-skin="darkroom"] .acc-dot[data-accent="rose"]{--dot:#BA3A62!important}
+/* ======== 状态补丁（diff 搬不过来的「状态分支」） ======== */
+
+/* 1. 提示词折叠块：展开态 / 短文本必须解除裁剪与渐隐。
+      覆盖层里的 `#meta .mfold>.ptxt` 特异性 1-3-1，高于经典层
+      `#meta .mfold.open>.ptxt` 的 1-3-0 —— 不补这条，点「展开」只换了按钮文字，
+      正文仍被 max-height 卡着（实测：加了 .open 之后 clientHeight 还是 120、
+      scrollHeight 1221，用户看到的就是「提示词展不开」）。 */
+html[data-skin="darkroom"] #meta .mfold.open>.ptxt,
+html[data-skin="darkroom"] #meta .mfold.short>.ptxt{
+  max-height:none;
+  -webkit-mask-image:none;
+  mask-image:none;
+}
+
+/* 2. LoRA 站点入口：经典层 2026-12-01 已经撤掉那个点不动的「↗」装饰
+      （理由见 viewer.css 里那段：点不动的新窗口箭头比不放更误导），
+      本覆盖层是从更早的版本 diff 出来的，把箭头又带了回来 —— 显式抹掉，
+      同时把为箭头预留的 52px 最小宽收回成两个字母的宽度。 */
+html[data-skin="darkroom"] #meta .lora-sites::after{content:none;display:none}
+html[data-skin="darkroom"] #meta .lora-sites{min-width:calc(40px*var(--fsx))}
+
+/* 3. 采样参数行：采样器 / 步数 / CFG 挤在一行，窄面板里 `.st-metrics` 会整体
+      折到第二行（flex-wrap:wrap），步数与 CFG 单独占一行，看着像「排版乱了」。
+      改成不换行：采样器过长时自己省略（.st-sp 本来就有 ellipsis），
+      步数与 CFG 始终留在右端；两对之间 14px、对内 4px，读成两组而不是一坨。 */
+html[data-skin="darkroom"] #meta .st-mid{flex-wrap:nowrap}
+html[data-skin="darkroom"] #meta .st-metrics{gap:calc(14px*var(--fsx))}
+html[data-skin="darkroom"] #meta .st-kv{gap:calc(4px*var(--fsx))}
