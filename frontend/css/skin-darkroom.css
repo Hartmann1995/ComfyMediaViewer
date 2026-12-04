@@ -2816,3 +2816,15 @@ html[data-skin="darkroom"] #meta .st-kvgrid+.st-tags{
   margin-left:0;
   margin-top:calc(6px*var(--fsx));
 }
+
+/* 5. 多段采样卡的段头（徽章 + 「第 N 段」）。
+      2026-12-04：段号原本和模型名同一行，徽章把长模型名压窄；现在段号独立成行，
+      模型名进网格的「模型」行拿整行宽度。这里只补段首那两个字的排版 ——
+      徽章底色仍由既有的 .st-c0/.st-c1/.st-c2/.st-c3 .sno 决定（四段一循环）。 */
+html[data-skin="darkroom"] #meta .st-seglbl{
+  font-family:var(--font);
+  font-size:var(--fs-micro);
+  color:var(--tx3);
+  letter-spacing:var(--ls-tight);
+  white-space:nowrap;
+}

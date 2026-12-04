@@ -1019,12 +1019,16 @@ function metaModelBox(list, hash, sharedItemHtml){
 }
 
 /* 多段采样一体化流水卡（2 段 / 3 段 / N 段）：
-   每段分三层：顶行「段号 + 完整模型名」、中行「采样器 + 步数/CFG」、底行「Seed + 可选尺寸/重绘微标」，
-   既避免模型名被尺寸/重绘胶囊挤断，也让 2/3/N 段保持统一节奏与竖向对齐。 */
+   每段 = 段头（徽章 + 「第 N 段」）+ 与单段卡同构的标签网格
+   （模型 / 采样器 / 步数 · CFG / 种子）+ 可选尺寸/重绘微标行。
+   和单段卡用同一套 .st-kvgrid ⇒ 面板里不管几段，标签都落在同一条竖线上。 */
 function metaStageFlow(list, hash, ambiguous){
   const sizes=list.map(o=>(o.w&&o.h)?(o.w+"×"+o.h):"");
   const showSize=new Set(sizes.filter(Boolean)).size>1;
   const cell=v=>(v==null||v==="")?"—":String(v);
+  /* 每段也用单段卡那套「标签 + 值」网格（标签列定宽、值同一竖线起排）：
+     段号从「和模型名挤在一行」改为独立段头 —— 徽章不再把长模型名压窄。 */
+  const kv=(label, valHtml, w2)=>'<div class="st-kv'+(w2?" w2":"")+'"><i>'+label+'</i>'+valHtml+'</div>';
   const items=list.map((o,i)=>{
     const nm=String(o.name||"");
     const cpNm=esc((i===0&&hash)?(nm+" ("+hash+")"):nm);
@@ -1034,31 +1038,23 @@ function metaStageFlow(list, hash, ambiguous){
     const dn=hasDn ? '<span class="st-tag st-dn">重绘 '+esc(String(o.denoise))+'</span>' : "";
     const hs=(i===0&&hash) ? '<span class="hs">'+esc(hash)+'</span>' : "";
     const sd=cell(o.seed);
+    const seg=String(o.stage||i+1);
     const hasTags=!!(sz||dn);
-    const hasFoot=(sd!=="—")||hasTags;
+    let rows=kv("模型",
+      '<b class="val"><span class="nm cpv" data-tip="'+esc(nm+(i===0&&hash?" ("+hash+")":""))+'（点击复制）"'
+        +' data-cp="'+cpNm+'">'+esc(nm||"—")+'</span>'+hs+'</b>', true);
+    rows+=kv("采样器", sp
+      ? '<b class="sp cpv" data-tip="'+esc(sp)+'（点击复制）" data-cp="'+esc(sp)+'">'+esc(sp)+'</b>'
+      : '<b>—</b>', true);
+    if(o.steps!=null) rows+=kv("步数", '<b>'+esc(cell(o.steps))+'</b>');
+    if(o.cfg!=null) rows+=kv("CFG", '<b>'+esc(cell(o.cfg))+'</b>');
+    if(sd!=="—") rows+=kv("种子",
+      '<b class="sd cpv" data-tip="点击复制种子" data-cp="'+esc(sd)+'">'+esc(sd)+'</b>', true);
     return '<div class="st-item st-c'+(i%4)+'">'
-      +'<div class="st-top">'
-        +'<span class="sno">'+esc(String(o.stage||i+1))+'</span>'
-        +'<span class="nm cpv" data-tip="'+esc(nm+(i===0&&hash?" ("+hash+")":""))+'（点击复制）"'
-          +' data-cp="'+cpNm+'">'+esc(nm||"—")+'</span>'
-        +hs
-      +'</div>'
-      +'<div class="st-mid">'
-        +'<span class="st-sp'+(sp?" cpv":"")+'" data-tip="'+esc(sp?sp+"（点击复制）":"未读到")+'"'
-          +(sp?' data-cp="'+esc(sp)+'"':"")+'>'+esc(cell(sp))+'</span>'
-        +'<span class="st-metrics">'
-          +'<span class="st-kv"><b>'+esc(cell(o.steps))+'</b><i>步</i></span>'
-          +'<span class="st-kv"><i>CFG</i><b>'+esc(cell(o.cfg))+'</b></span>'
-        +'</span>'
-      +'</div>'
-      +(hasFoot
-        ? '<div class="st-foot">'
-            +(sd!=="—"
-              ? '<span class="st-sd cpv" data-tip="点击复制种子" data-cp="'+esc(sd)+'"><i>Seed</i><span>'+esc(sd)+'</span></span>'
-              : '')
-            +(hasTags ? '<span class="st-tags">'+sz+dn+'</span>' : '')
-          +'</div>'
-        : '')
+      +'<div class="st-top st-seghd"><span class="sno">'+esc(seg)+'</span>'
+        +'<span class="st-seglbl">第 '+esc(seg)+' 段</span></div>'
+      +'<div class="st-kvgrid">'+rows+'</div>'
+      +(hasTags?'<div class="st-tags">'+sz+dn+'</div>':'')
       +'</div>';
   }).join("");
   return '<div class="sgtab st-flow"><div class="lh"><span>'

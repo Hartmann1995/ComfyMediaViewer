@@ -940,6 +940,15 @@ function navFold(closing){
   /* 当帧提交布局（这一次重排）：侧栏/把手/网格位置全部到位，再用 transform 补偿回原处放开。
      读新位置 → 建卡片补间 → 再建侧栏补间：动画对象必须在所有 rect 读完后再创建（见 _navFlip）。 */
   l.classList.toggle("collapsed", closing);
+  /* 2026-12-04：列宽必须**当帧**换算，不能等动画结束 ——
+     瀑布流（.jf）卡片的宽高是 JS 写的内联值，延时重排会让卡片保持旧宽度滑完 288ms、
+     收放结束才整体缩/挪一次（实测内联 width 337.5→272.5、left 369.5→304.5，整片左跳
+     65px），看着就是「先冲一下再弹回」。同步重排后新位置立刻到位，下面的 _navFlip
+     会把「旧 rect → 新 rect」的位移补成动画，视觉连续。
+     skipTick=true：点击当帧别顺带续载（renderUpTo 可能一次插一批卡，把点击反馈吃掉）。 */
+  if(window.jfActive && window.jfActive() && window.jfRelayoutNow){
+    window.jfRelayoutNow(true);
+  }
   const dx=Math.round(lOld-l.getBoundingClientRect().left);
   const tx=Math.round(tOld-t.getBoundingClientRect().left);
   l.classList.add("side-anim"); t.classList.add("side-anim");
