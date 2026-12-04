@@ -951,10 +951,16 @@ function normDim(s){
 }
 
 /* 单段 / 共享采样参数卡（与多段采样流水卡同构：顶行模型名、中行采样器+步数/CFG、底行 Seed + 可选差异微标） */
+/* 2026-12-04（用户反馈）：原先只有 CFG / Seed 带标题，模型、采样器、步数是裸值，
+   而且 .st-mid 用 space-between 把「采样器」和「步数 / CFG」撑到两端、Seed 单占一行，
+   读起来零散。现在五个字段统一成同一套「标签 + 值」结构（标签列定宽）：
+     模型 / 采样器  各占整行（长文本，尾部省略）
+     步数 · CFG     同一行两列
+     种子           整行（15 位数字，半行放不下）
+   值一律 mono + tabular-nums，标签一律 fs-micro / tx3 ⇒ 纵向成列、横向成对。 */
 function metaSamplingBody(P, opts){
   const cell=v=>(v==null||v==="")?"—":String(v);
   const sp=(P.sampler||"")+(P.scheduler?" / "+P.scheduler:"");
-  const hasMid=!!(sp||P.steps!=null||P.cfg!=null);
   const tags=[];
   if(opts.showSize){
     const szTxt=opts.hasUp?(P.size+" → "+P.size_out):P.size;
@@ -964,33 +970,35 @@ function metaSamplingBody(P, opts){
   if(P.guidance!=null) tags.push('<span class="st-tag">Guidance '+esc(String(P.guidance))+'</span>');
   if(P.clip_skip!=null) tags.push('<span class="st-tag">CLIP '+esc(String(P.clip_skip))+'</span>');
   const hasSeed=P.seed!=null && P.seed!=="";
-  const hasFoot=hasSeed||tags.length>0;
   const showModel=opts.showModel && !!P.model;
-  if(!showModel && !hasMid && !hasFoot) return "";
-  let inner="";
+  const hasField=!!(showModel||sp||P.steps!=null||P.cfg!=null||hasSeed);
+  if(!hasField && !tags.length) return "";
+  /* 一行 = 一个字段：<i>标签</i> + 值节点；w2 表示占满两列 */
+  const kv=(label, valHtml, w2)=>'<div class="st-kv'+(w2?" w2":"")+'"><i>'+label+'</i>'+valHtml+'</div>';
+  let rows="";
   if(showModel){
     const full=P.model+(P.model_hash?` (${P.model_hash})`:"");
-    inner+='<div class="st-top">'
-      +'<span class="nm cpv" data-tip="'+esc(full)+'（点击复制）" data-cp="'+esc(full)+'">'+esc(P.model)+'</span>'
+    rows+=kv("模型",
+      '<b class="val"><span class="nm cpv" data-tip="'+esc(full)+'（点击复制）" data-cp="'+esc(full)+'">'
+        +esc(P.model)+'</span>'
       +(P.model_hash?'<span class="hs">'+esc(P.model_hash)+'</span>':"")
-      +'</div>';
+      +'</b>', true);
   }
-  if(hasMid){
-    const mParts=[];
-    if(P.steps!=null) mParts.push('<span class="st-kv"><b>'+esc(cell(P.steps))+'</b><i>步</i></span>');
-    if(P.cfg!=null) mParts.push('<span class="st-kv"><i>CFG</i><b>'+esc(cell(P.cfg))+'</b></span>');
-    inner+='<div class="st-mid">'
-      +(sp?'<span class="st-sp cpv" data-tip="'+esc(sp)+'（点击复制）" data-cp="'+esc(sp)+'">'+esc(sp)+'</span>':'<span class="st-sp">—</span>')
-      +(mParts.length?'<span class="st-metrics">'+mParts.join("")+'</span>':"")
-      +'</div>';
+  if(sp){
+    rows+=kv("采样器",
+      '<b class="sp cpv" data-tip="'+esc(sp)+'（点击复制）" data-cp="'+esc(sp)+'">'+esc(sp)+'</b>', true);
   }
-  if(hasFoot){
-    inner+='<div class="st-foot">'
-      +(hasSeed?'<span class="st-sd cpv" data-tip="点击复制种子" data-cp="'+esc(String(P.seed))+'"><i>Seed</i><span>'+esc(String(P.seed))+'</span></span>':"")
-      +(tags.length?'<span class="st-tags">'+tags.join("")+'</span>':"")
-      +'</div>';
+  if(P.steps!=null) rows+=kv("步数", '<b>'+esc(cell(P.steps))+'</b>');
+  if(P.cfg!=null) rows+=kv("CFG", '<b>'+esc(cell(P.cfg))+'</b>');
+  if(hasSeed){
+    rows+=kv("种子",
+      '<b class="sd cpv" data-tip="点击复制种子" data-cp="'+esc(String(P.seed))+'">'
+        +esc(String(P.seed))+'</b>', true);
   }
-  return '<div class="st-item st-single">'+inner+'</div>';
+  return '<div class="st-item st-single">'
+    +'<div class="st-kvgrid">'+rows+'</div>'
+    +(tags.length?'<div class="st-tags">'+tags.join("")+'</div>':"")
+    +'</div>';
 }
 
 /* 模型区块（仅在多段但各段参数完全一致时独立显示）：可把共享采样参数收进同一张发丝线卡片 */
@@ -1098,7 +1106,7 @@ function metaLoras(list){
   if(!items.length) return "";
   return '<div class="lorabox">'
     + '<div class="lh"><span>LoRA</span><span class="cnt">'+items.length+'</span>'
-      + '<span class="lh-cols"><span class="lh-w" data-tip="权重刻度：蓝 0~1 · 蓝+橙 >1 加强 · 红 <0 负向">权重</span><span class="lh-s" data-tip="跳转到 Civitai 模型页：R = civitai.red · C = civitai.com">Civitai ↗</span></span></div>'
+      + '<span class="lh-cols"><span class="lh-w" data-tip="权重刻度：蓝 0~1 · 蓝+橙 >1 加强 · 红 <0 负向">权重</span><span class="lh-s" data-tip="跳转到 Civitai 模型页：R = civitai.red · C = civitai.com">Civitai</span></span></div>'
     + items.map(o=>
         '<div class="lora-row">'
           + '<span class="lora-nm cpv" data-tip="点击复制" data-cp="'+esc(o.n+(o.s?" ("+o.s+")":""))+'">'+esc(o.n)+'</span>'

@@ -2735,3 +2735,84 @@ html[data-skin="darkroom"] #meta .lora-sites{min-width:calc(40px*var(--fsx))}
 html[data-skin="darkroom"] #meta .st-mid{flex-wrap:nowrap}
 html[data-skin="darkroom"] #meta .st-metrics{gap:calc(14px*var(--fsx))}
 html[data-skin="darkroom"] #meta .st-kv{gap:calc(4px*var(--fsx))}
+
+/* 4. 生成参数（单段 / 共享参数卡）改成「标签 + 值」网格。
+      用户反馈：CFG 与种子有标题，模型 / 采样器 / 步数是裸值；`.st-mid` 用
+      space-between 把采样器顶到左、步数+CFG 顶到右，中间空一大片，种子又单占一行
+      —— 读起来「七零八落」。JS 侧（viewer.js 的 metaSamplingBody）已把五个字段
+      统一成同一套 <i>标签</i><b>值</b>，这里只负责摆位：
+        · 两列网格：步数 / CFG 并排，模型 / 采样器 / 种子各占整行（.w2）
+        · 标签列定宽 44px ⇒ 五行的值都从同一条竖线起排
+        · 值一律 mono + tabular-nums，数字列不会因位数不同而抖动 */
+html[data-skin="darkroom"] #meta .st-kvgrid{
+  display:grid;
+  grid-template-columns:repeat(2,minmax(0,1fr));
+  column-gap:calc(10px*var(--fsx));
+  row-gap:calc(5px*var(--fsx));
+}
+html[data-skin="darkroom"] #meta .st-kvgrid>.st-kv{
+  display:grid;
+  grid-template-columns:calc(44px*var(--fsx)) minmax(0,1fr);
+  align-items:baseline;
+  column-gap:calc(8px*var(--fsx));
+  min-width:0;
+  white-space:normal;
+}
+html[data-skin="darkroom"] #meta .st-kvgrid>.st-kv.w2{grid-column:1/-1}
+html[data-skin="darkroom"] #meta .st-kvgrid>.st-kv>i{
+  font-style:normal;
+  font-family:var(--font);
+  font-size:var(--fs-micro);
+  color:var(--tx3);
+  letter-spacing:var(--ls-tight);
+  white-space:nowrap;
+}
+html[data-skin="darkroom"] #meta .st-kvgrid>.st-kv>b{
+  min-width:0;
+  font-family:var(--mono);
+  font-size:var(--fs-meta);
+  font-weight:var(--fw-semi);
+  color:var(--tx);
+  font-variant-numeric:var(--num);
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+/* 模型名沿用 rtl 省略（区分度在尾部：_int8_convrot / 版本号）；
+   哈希跟在名字后面，名字被截时它不跟着截 */
+html[data-skin="darkroom"] #meta .st-kvgrid>.st-kv>b.val{
+  display:flex;
+  align-items:baseline;
+  gap:calc(6px*var(--fsx));
+}
+html[data-skin="darkroom"] #meta .st-kvgrid>.st-kv>b.val>.nm{
+  flex:1;
+  min-width:0;
+  /* 省略号必须挂在 .nm 自己身上：它是 flex 子项，父级 b.val 的
+     overflow/text-overflow 对 flex 容器的子元素不生效 —— 实测漏了这两行
+     模型名会在词中间硬切（「…safeten」），看起来像渲染坏掉。 */
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+  direction:rtl;
+  text-align:left;
+  unicode-bidi:plaintext;
+  cursor:copy;
+}
+html[data-skin="darkroom"] #meta .st-kvgrid>.st-kv>b.val>.nm:hover{color:var(--ac-tx)}
+html[data-skin="darkroom"] #meta .st-kvgrid>.st-kv>b.val>.hs{
+  flex:none;
+  color:var(--tx3);
+  font-size:var(--fs-micro);
+  font-weight:400;
+  direction:ltr;
+}
+/* 尺寸 / 重绘 / Guidance 等补充标记：网格下方单独一行，不混进字段列 */
+html[data-skin="darkroom"] #meta .st-kvgrid+.st-tags{
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:calc(4px*var(--fsx)) calc(6px*var(--fsx));
+  margin-left:0;
+  margin-top:calc(6px*var(--fsx));
+}

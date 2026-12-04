@@ -659,6 +659,11 @@ body.list-view #grid .card.dir .dc{flex:0 0 auto;color:var(--tx3)}
 /* 收起后按钮落到视口左缘内 8px（与暗房皮肤一致）。不再需要 inset 左边线 ——
    按钮已经整个在面板内，没有「跨在边缘上」的问题。 */
 #left.collapsed~#leftTgl{transform:translateX(var(--sp-2))}
+/* 2026-12-04：收起后把手落在内容区左上角（视口 x 8..36 / y 42..70），
+   而 #gridBar 的首个标签「视图」从 --pad-page(16px) 起排 —— 实测文字矩形 16..37.8，
+   与把手 8..36 横向相交、纵向同在 42..70 这一行，于是「展开按钮和视图重叠」。
+   收起态给工具条让出把手宽度，与暗房皮肤同一条预留（28 + 12 = 40px）。 */
+#left.collapsed~#content #gridBar{padding-left:calc(var(--h-ctl) + var(--sp-3))}
 
 /* ---------- 侧栏导航条目（规范 5.1：默认无底 / 悬停浅底 / 选中白字加粗 + 左侧强调条） ---------- */
 .litem{display:flex;align-items:center;gap:var(--sp-2);padding:0 var(--sp-2);

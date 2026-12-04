@@ -26,6 +26,10 @@ body.nav-open #navBack{display:block}
     background:var(--panel2);border:1px solid var(--border);border-radius:var(--r-sm);
     transition:left var(--dur-base) var(--ease-std),color var(--dur-fast)}
   body.nav-open #leftTgl{left:min(86vw,calc(300px*var(--fsx)))}
+  /* 2026-12-04：抽屉模式下把手是浮在内容区左上角的（fixed，8..36 / 42..70），
+     下面这一行工具条的首个控件也就从 x=8 起 —— 实测「视图」文字 16..37.8 被压住。
+     与收起态同一条预留（28 + 12），保证把手永远独占那一段。 */
+  #gridBar{padding-left:calc(var(--h-ctl) + var(--sp-3))}
   /* 顶栏只留：面包屑 / 搜索 / 更多 */
   /* C1-P1-2（2026-10-18）：此前这里把 #crumbs 一并 display:none，与 #left 变抽屉
      （translateX(-103%)）叠加 ⇒ 窄窗口下**根目录名完全消失**：
@@ -108,7 +112,9 @@ body.nav-open #navBack{display:block}
      gap 走 --sp-2 → --sp-1，内边距走 --pad-page → --sp-2。
      后者与下面 `#top` 的窄屏处理同源（同一条策略，不是新发明）。
      排序下拉沿用底栏的紧凑箭头留位，避免 620px / 150% 时批量按钮单独换行。 */
-  #gridBar{gap:var(--sp-1);padding-left:var(--sp-2);padding-right:var(--sp-2)}
+  /* padding-left 保持「让开把手」的那条 40px（不是 --sp-2）：≤620 时 .glbl 虽然隐藏了，
+     但那是**字**没了、把手还在原位，图标按钮仍会在 8..36 这段被压住。 */
+  #gridBar{gap:var(--sp-1);padding-left:calc(var(--h-ctl) + var(--sp-3));padding-right:var(--sp-2)}
   #gridBar .glbl{display:none}
   #gridBar #sort{max-width:calc(130px*var(--fsx));padding-inline:var(--sp-1) calc(20px*var(--fsx));
     background-position:right calc(5px*var(--fsx)) center}
