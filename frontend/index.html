@@ -32,7 +32,8 @@
 <body class="standard">
 <!-- Tauri 桌面模式：自定义标题栏（融入 UI 的暗色顶栏 + 三个窗口按钮）。仅在 Tauri 内显示，浏览器里隐藏。 -->
 <div id="tauri-bar" hidden>
-  <div class="tb-brand"><span class="tb-cube">CF</span><span class="tb-name">MediaViewer<span class="tb-ver">V2.13.9</span></span></div>
+  <!-- 品牌标（取景框）。侧栏 #sideBrand 里还有一个同形副本 —— 两处 path 必须一起改。 -->
+  <div class="tb-brand"><span class="tb-cube" role="img" aria-label="ComfyMediaViewer"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6V3.5a1 1 0 0 1 1-1H6M12 2.5h2.5a1 1 0 0 1 1 1V6M15.5 12v2.5a1 1 0 0 1-1 1H12M6 15.5H3.5a1 1 0 0 1-1-1V12"/><rect class="cube-core" x="6" y="6" width="6" height="6" rx="1"/></svg></span><span class="tb-name">MediaViewer<span class="tb-ver">V2.13.9</span></span></div>
   <div class="tb-spacer"></div>
   <div class="tb-ctrls">
     <button class="tb-btn tb-min" data-act="minimize" data-tip="最小化" aria-label="最小化">
@@ -121,9 +122,10 @@
 <div id="navBack"></div>
 <div id="main">
   <aside id="left">
-    <!-- 品牌标：两套皮肤共用一份 DOM。经典版显示 CF 文字（.cube-txt），
-         暗房版显示取景框图标（.cube-ico，默认 hidden，由 skin-darkroom.css 打开）。 -->
-    <div id="sideBrand"><span class="cube"><span class="cube-txt">CF</span><svg class="cube-ico" hidden viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6V3.5a1 1 0 0 1 1-1H6M12 2.5h2.5a1 1 0 0 1 1 1V6M15.5 12v2.5a1 1 0 0 1-1 1H12M6 15.5H3.5a1 1 0 0 1-1-1V12"/><rect class="cube-core" x="6" y="6" width="6" height="6" rx="1"/></svg></span><span class="nm">MediaViewer<span class="ver">V2.13.9</span></span></div>
+    <!-- 品牌标：两套皮肤共用同一个取景框图标（同一个品牌不该长两副样子）。
+         尺寸与配色由皮肤各自定：classic 22px（layout.css 基样式）、darkroom 20px
+         （skin-darkroom.css 覆盖）。⚠️ 标题栏 #tauri-bar 里还有一个同形副本。 -->
+    <div id="sideBrand"><span class="cube" role="img" aria-label="ComfyMediaViewer"><svg class="cube-ico" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6V3.5a1 1 0 0 1 1-1H6M12 2.5h2.5a1 1 0 0 1 1 1V6M15.5 12v2.5a1 1 0 0 1-1 1H12M6 15.5H3.5a1 1 0 0 1-1-1V12"/><rect class="cube-core" x="6" y="6" width="6" height="6" rx="1"/></svg></span><span class="nm">MediaViewer<span class="ver">V2.13.9</span></span></div>
     <div class="lsec grp-first grp-lead" id="posSec" data-grp="nav">
       <h4><span>位置</span><span class="lh-note" id="posCnt"></span><span class="secar"></span></h4>
       <!-- A 方案（2026-10-07 · 用户要求）：位置区去重。

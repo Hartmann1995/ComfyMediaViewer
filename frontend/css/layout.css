@@ -28,10 +28,24 @@ body.flow #perPage,body.flow .pgjump{display:none}
 #sideBrand{position:sticky;top:0;z-index:var(--z-ctl);display:flex;align-items:center;gap:var(--sp-2);
   padding:var(--sp-3) var(--sp-3) var(--sp-2);
   background:var(--s-bg);border-bottom:1px solid var(--s-border)}
-#sideBrand .cube{width:calc(26px*var(--fsx));height:calc(26px*var(--fsx));border-radius:var(--r-md);flex:none;
-  background:var(--brand-grad);display:flex;align-items:center;justify-content:center;
-  color:var(--on-ac);font-size:calc(11px*var(--fsx));font-weight:var(--fw-bold);letter-spacing:var(--ls-tight);
-  box-shadow:var(--glow-ac)}
+/* 品牌标：取景框图标（2026-12-04 之前是「蓝底 CF 文字块」）。
+   为什么换：同一个品牌在两套皮肤下长成两副样子 —— classic 是 26px 强调色实底方块，
+   darkroom 再把它整套 revert 成 20px 透明底线稿。既然暗房那版更好认，就把它变成
+   基础层，两套皮肤只差尺寸（classic 22px / darkroom 20px）。
+   ⚠️ 外层方块只剩「定尺寸 + 居中」两件事：底色与 box-shadow 全部撤掉，
+      否则线稿会压在色块上，又变回贴纸感。
+   ⚠️ 图标是行内 SVG（项目没有 sprite 机制），标题栏 #tauri-bar 里还有一份 18px 的
+      同形副本，改 path 必须两处一起改。
+   ⚠️ 中心方块的填充用 --ac-soft（跟随强调色），描边用 --ac-tx：浅色主题下若用
+      实底强调色会糊成一团，也不该借用 --s-tx2 那种纯灰（品牌要有一点色）。 */
+#sideBrand .cube{width:calc(22px*var(--fsx));height:calc(22px*var(--fsx));flex:none;
+  background:transparent;box-shadow:none;
+  display:flex;align-items:center;justify-content:center;color:var(--s-tx2)}
+#sideBrand .cube svg{width:100%;height:100%;display:block;
+  stroke-width:1.35}   /* viewBox 18px 被放到 22px：1.35 让实际线宽≈1.65px，与暗房 18px/1.5 同重 */
+#sideBrand .cube .cube-core{fill:var(--ac-soft);stroke:var(--ac-tx);
+  transition:fill var(--dur-fast) var(--ease-std)}
+#sideBrand:hover .cube .cube-core{fill:color-mix(in srgb,var(--ac) 30%,transparent)}
 #sideBrand .nm{font-size:var(--fs-lg);color:var(--s-tx);font-weight:var(--fw-semi);white-space:nowrap;
   overflow:hidden;text-overflow:ellipsis}
 #sideBrand .ver{opacity:.5;font-size:var(--fs-micro);font-weight:var(--fw-normal);margin-left:var(--sp-1)}

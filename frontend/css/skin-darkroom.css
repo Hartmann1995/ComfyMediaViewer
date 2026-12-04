@@ -176,8 +176,6 @@ html[data-skin="darkroom"]{
   --sh-drawer-side:0 0 40px rgba(0,0,0,.6);
   --blur-md:0px;
   --blur-lg:0px;
-  --brand-grad:var(--d-ac);
-  --glow-ac:none;
   --fw-normal:400;
   --fw-semi:600;
   --fw-bold:700;
@@ -2692,12 +2690,6 @@ html[data-skin="darkroom"] .nf-shot{
 html[data-skin="darkroom"] .subh{display:none!important}
 /* 只收内容区工具条上那两枚（视图 / 排序）；时间轴子条上的「粒度」暗房皮肤是留着的 */
 html[data-skin="darkroom"] #gridBar > .glbl{display:none}
-html[data-skin="darkroom"] .cube-txt{display:none}
-/* !important 不是摆设：.cube-ico 带 `hidden` 属性，Chrome 里普通声明压不住
-   `[hidden]{display:none}`（2026-12-03 实测：去掉 !important 后 computed display 仍是 none）。
-   也可以改成 JS 摘属性，但那会让「两套皮肤共用一份 DOM」多一个状态源。 */
-html[data-skin="darkroom"] .cube-ico{display:block!important;
-  width:calc(18px*var(--fsx))!important;height:calc(18px*var(--fsx))!important}
 
 /* 强调色圆点：色值写在 index.html 的行内 style 上（classic 的五个色），
    暗房皮肤重校过色板，这里必须 !important 才盖得住行内值 —— 否则圆点会
