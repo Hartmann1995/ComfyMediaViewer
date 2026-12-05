@@ -342,11 +342,15 @@ html[data-theme="light"] .tbadge{box-shadow:0 0 0 2px var(--panel)}
 .lan-code-t{font-size:calc(11px*var(--fsx,1));color:var(--fg2,#9a9aa0);margin-bottom:8px;
   font-variant-numeric:tabular-nums}
 .lan-info{flex:1 1 220px;min-width:0}
-/* 这串地址是要拿到另一台电脑上手输的 —— 必须整串可见，不能省略号截断 */
-.lan-info .set-kv{align-items:flex-start}
-.lan-info .set-kv code{word-break:break-all;white-space:normal;overflow:visible;
+/* 这串地址是要拿到另一台电脑上手输的 —— 必须整串可见，不能省略号截断。
+   2026-12-05：抽屉宽 423px，地址与「复制地址」挤同一行时只剩 ~155px，
+   `break-all` 会把端口拆到第二行（`…:896` / `3/`），读起来像坏的。
+   改成让地址独占一行、按钮换行到下面：整串仍可见，且只在字符间断行。 */
+.lan-info .set-kv{align-items:flex-start;flex-wrap:wrap}
+.lan-info .set-kv code{flex:1 1 100%;word-break:break-all;white-space:normal;overflow:visible;
   text-overflow:clip;height:auto;min-height:var(--h-ctl-sm);
   padding:calc(2px*var(--fsx)) var(--sp-2);line-height:1.5}
+.lan-info .set-kv button{margin-left:auto}
 
 /* ---- 关于页 · 项目入口（2026-11-16）----
    只留仓库地址 + 一个「在 GitHub 打开」。地址要能整串看清、又受窄抽屉约束：
