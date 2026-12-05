@@ -332,15 +332,22 @@ html[data-theme="light"] .tbadge{box-shadow:0 0 0 2px var(--panel)}
 /* ---- 局域网访问：6 位配对验证码 + 地址 ---- */
 .lan-box{display:flex;gap:var(--sp-3);align-items:flex-start;margin-top:var(--sp-2);flex-wrap:wrap}
 .lan-box[hidden]{display:none}
-.lan-code{flex:0 0 auto;min-width:148px;background:var(--bg2,#232326);border:1px solid var(--border);
-  border-radius:10px;padding:10px 12px;text-align:center}
-.lan-code-l{font-size:calc(11px*var(--fsx,1));color:var(--fg2,#9a9aa0);letter-spacing:.04em}
-.lan-code-n{font:600 calc(26px*var(--fsx,1))/1.25 ui-monospace,Consolas,monospace;
-  letter-spacing:calc(5px*var(--fsx,1));color:var(--fg,#e8e6e3);margin:4px 0 2px;
-  padding-left:calc(5px*var(--fsx,1));     /* 补掉末位字距，视觉上才是真居中 */
+/* 2026-12-05：这一块原先读的是 --bg2 / --fg2 / --fg —— **三个令牌全库从未定义**，
+   实际靠 var() 的硬编码兜底（#232326 / #9a9aa0 / #e8e6e3）着色。后果是亮色主题下
+   白色设置面板里出现一块孤立的暖深色块（色温与 --panel2 的冷蓝灰对不上），
+   且尺寸全是裸 px、不跟 --fsx。改回通用令牌 + 全部乘 --fsx。
+   `.lan-code` 在 skin-darkroom.css 里 0 命中 ⇒ 两套皮肤都吃这一层，改一处一起修好。 */
+.lan-code{flex:0 0 auto;min-width:calc(148px*var(--fsx));background:var(--panel2);
+  border:1px solid var(--border);border-radius:var(--r-lg);
+  padding:calc(10px*var(--fsx)) calc(12px*var(--fsx));text-align:center}
+.lan-code-l{font-size:calc(11px*var(--fsx));color:var(--tx3);letter-spacing:.04em}
+.lan-code-n{font-weight:600;font-size:calc(26px*var(--fsx));line-height:1.25;font-family:var(--mono);
+  letter-spacing:calc(5px*var(--fsx));color:var(--tx);
+  margin:calc(4px*var(--fsx)) 0 calc(2px*var(--fsx));
+  padding-left:calc(5px*var(--fsx));     /* 补掉末位字距，视觉上才是真居中 */
   font-variant-numeric:tabular-nums;user-select:all}
-.lan-code-t{font-size:calc(11px*var(--fsx,1));color:var(--fg2,#9a9aa0);margin-bottom:8px;
-  font-variant-numeric:tabular-nums}
+.lan-code-t{font-size:calc(11px*var(--fsx));color:var(--tx3);
+  margin-bottom:calc(8px*var(--fsx));font-variant-numeric:tabular-nums}
 .lan-info{flex:1 1 220px;min-width:0}
 /* 这串地址是要拿到另一台电脑上手输的 —— 必须整串可见，不能省略号截断。
    2026-12-05：抽屉宽 423px，地址与「复制地址」挤同一行时只剩 ~155px，
