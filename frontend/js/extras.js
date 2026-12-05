@@ -525,8 +525,20 @@ $("#btnStats").onclick=()=>{
         +'<div class="heatLegend">少<i style="background:var(--bg)"></i><i class="lv1"></i><i class="lv2"></i><i class="lv3"></i><i class="lv4"></i>多</div>'
         +'</div>';
     };
-    h+=heat(j.by_day)+bars("模型 Top 10",j.by_model,"model")
-      +bars("采样器 Top 10",j.by_sampler,"sampler")+bars("出图尺寸 Top 10",j.by_dim,"dim");
+    /* V-05（2026-12-06）：三组 Top 10 从竖排改两列 —— 宽弹窗（1060px）下单列时
+       `.bl` 只占 44%、条轨被拉到 ~520px，读一行要从左扫到右；两列后条轨短一半、
+       同屏能看全，弹窗高度从 3 组降到 2 组。
+       ⚠️ 每组必须各自包一层 `.statGrp`：`.statCols` 是 grid，直接把 bars() 的输出
+       摊进去会让标题和每一条 `.brow` 都变成独立 grid item（11 个），布局碎成一条条。
+       ⚠️ 空组（无数据时 bars 返回 ""）必须过滤掉，否则它会占一个格子、把后面的组挤错位。 */
+    const groups = [["模型 Top 10", j.by_model, "model"],
+                    ["采样器 Top 10", j.by_sampler, "sampler"],
+                    ["出图尺寸 Top 10", j.by_dim, "dim"]]
+      .map(([t, r, k]) => [t, bars(t, r, k)]).filter(g => g[1]);
+    h += heat(j.by_day);
+    if (groups.length === 1) h += groups[0][1];
+    else if (groups.length > 1)
+      h += '<div class="statCols">' + groups.map(g => '<div class="statGrp">' + g[1] + '</div>').join("") + '</div>';
     dlg.body.innerHTML=h;
     dlg.body.querySelectorAll(".brow[data-fk]").forEach(r=>{
       r.onclick=()=>{
