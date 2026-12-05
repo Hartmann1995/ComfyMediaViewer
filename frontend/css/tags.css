@@ -222,13 +222,20 @@ body.in-shell #lb-top textarea{user-select:text;-webkit-user-select:text}
    `.iico` 全局是 display:block（layout.css），普通 inline 流里会让 sug-lbl 的图标
    独占一行、文字掉到第二行；暗房皮肤早用 inline-flex 规避了，经典这层没有对应规则。
    这里只补布局与间距 —— 颜色 / 字号 / chip 外观仍由各皮肤与 .tagchip 自己决定，
-   所以暗房那条（特异性更高）照旧生效。 */
+   所以暗房那条（特异性更高）照旧生效。
+
+   2026-12-06 修两处实测缺陷（主人报「文字没居中」「卡片粘连」）：
+   · `.tagchip` 的 padding 是 `0 sp-1 0 sp-2`（右 4 左 8）——那是**给 ✕ 删除键留位**
+     的不对称写法；建议 chip 没有 ✕，于是文字被挤得偏右 4px。这里改回左右对称
+     （6/6，与原来的 4+8 等宽，所以 chip 总宽不变、不会挤动换行）。
+     暗房早有 `padding:0 6px`（特异性更高），这条只作用于经典层。
+   · 行内 gap 4px 在 22px 高的描边 chip 之间几乎首尾相接，加到 6px（随 --fsx 同比）。 */
 #tagSugRow{display:flex;flex-wrap:nowrap;align-items:center;
-  gap:calc(4px*var(--fsx));margin-top:var(--sp-2);overflow:hidden}
+  gap:calc(6px*var(--fsx));margin-top:var(--sp-2);overflow:hidden}
 #tagSugRow.open{flex-wrap:wrap;overflow:visible}
 #tagSugRow .sug-lbl{flex:none;display:inline-flex;align-items:center;
   gap:calc(2px*var(--fsx));margin-right:calc(2px*var(--fsx));
   font-size:var(--fs-micro);color:var(--tx3)}
 #tagSugRow .tagchip.sug{flex:0 1 auto;min-width:0;
-  max-width:calc(96px*var(--fsx));overflow:hidden;
+  max-width:calc(96px*var(--fsx));padding:0 calc(6px*var(--fsx));overflow:hidden;
   text-overflow:ellipsis;white-space:nowrap}
