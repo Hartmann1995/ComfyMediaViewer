@@ -217,3 +217,18 @@ body.in-shell #lb-top textarea{user-select:text;-webkit-user-select:text}
 #btAddNew{display:inline-flex;align-items:center;gap:calc(4px*var(--fsx))}
 #btAddNew .iico{width:calc(13px*var(--fsx));height:calc(13px*var(--fsx))}
 #tagSugRow .iico{width:calc(11px*var(--fsx));height:calc(11px*var(--fsx))}
+
+/* 2026-12-05：「AI 建议」行在**经典皮肤**下缺布局。
+   `.iico` 全局是 display:block（layout.css），普通 inline 流里会让 sug-lbl 的图标
+   独占一行、文字掉到第二行；暗房皮肤早用 inline-flex 规避了，经典这层没有对应规则。
+   这里只补布局与间距 —— 颜色 / 字号 / chip 外观仍由各皮肤与 .tagchip 自己决定，
+   所以暗房那条（特异性更高）照旧生效。 */
+#tagSugRow{display:flex;flex-wrap:nowrap;align-items:center;
+  gap:calc(4px*var(--fsx));margin-top:var(--sp-2);overflow:hidden}
+#tagSugRow.open{flex-wrap:wrap;overflow:visible}
+#tagSugRow .sug-lbl{flex:none;display:inline-flex;align-items:center;
+  gap:calc(2px*var(--fsx));margin-right:calc(2px*var(--fsx));
+  font-size:var(--fs-micro);color:var(--tx3)}
+#tagSugRow .tagchip.sug{flex:0 1 auto;min-width:0;
+  max-width:calc(96px*var(--fsx));overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap}
