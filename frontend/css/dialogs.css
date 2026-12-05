@@ -18,6 +18,16 @@
 .bigBox .bbd{overflow:auto;padding:var(--sp-4);min-height:0;flex:1 1 auto}
 /* min-height:0：内容超出 88vh 时收缩滚动，而不是被裁掉底部 */
 
+/* 大弹窗 · 可选常驻底栏（当前只有查重传 foot:true）。
+   它和 .bbd 是同一层 flex 子项：不参与滚动，内容再长也在原位。
+   .bfs 是左侧说明（可与右侧按钮争空间，必须给它收缩权限，否则 150% 字号下
+   长文案会把按钮顶出框外），.bfx 是推到右端的操作。 */
+.bigBox .bfd{flex:none;display:flex;align-items:center;gap:var(--sp-2);
+  padding:var(--sp-3) var(--sp-4);border-top:1px solid var(--border)}
+.bigBox .bfd .bfs{min-width:0;flex:1 1 auto;font-size:var(--fs-sm);color:var(--tx3);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bigBox .bfd .bfx{flex:none;margin-left:auto}
+
 /* ---------- 目录选择器（内嵌，替代系统文件夹对话框） ---------- */
 .dirPick{display:flex;flex-direction:column;gap:var(--sp-2);min-height:0}
 .dirPick .dpaddr{display:flex;gap:var(--sp-2)}

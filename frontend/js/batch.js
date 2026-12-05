@@ -442,7 +442,11 @@ function bigDialog(title, opts={}){
   const mask=document.createElement("div"); mask.className="bigMask";
   const box=document.createElement("div"); box.className="bigBox";
   if(opts.wide) box.style.width="min(1060px,96vw)";
-  box.innerHTML='<div class="bhd"><b></b><button><span class="ic">'+ico("x")+'</span></button></div><div class="bbd"></div>';
+  /* opts.foot：可选常驻底栏。有的操作行随内容一起滚走（查重的「删除全部组的未勾选项」
+     就是），脱离视口后只能回顶部才点得到；给它一条不参与滚动的底栏。
+     **只有传 foot 才渲染** —— 其余调用点拿到的 DOM 与改动前逐字节相同。 */
+  box.innerHTML='<div class="bhd"><b></b><button><span class="ic">'+ico("x")+'</span></button></div>'
+    +'<div class="bbd"></div>'+(opts.foot?'<div class="bfd"></div>':'');
   box.querySelector("b").textContent=title;
   mask.appendChild(box); document.body.appendChild(mask);
   // close 必须移除监听器：此前每次开弹窗都在 document 上留一个永不摘除的 keydown，
@@ -470,6 +474,6 @@ function bigDialog(title, opts={}){
   if(!opts.noDismiss) mask.addEventListener("click",e=>{ if(e.target===mask) close(); });
   document.addEventListener("keydown", onKey, true);
   mask._close=close;
-  return {mask, box, body:box.querySelector(".bbd"), close};
+  return {mask, box, body:box.querySelector(".bbd"), foot:box.querySelector(".bfd"), close};
 }
 

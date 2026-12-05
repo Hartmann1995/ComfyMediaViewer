@@ -38,7 +38,11 @@ async function loadFavView(){
 
 /* ---------------- 重复图片检测 ---------------- */
 $("#btnDupes").onclick=()=>{
-  const dlg=bigDialog("重复图片检测");
+  /* foot:true ⇒ 底部常驻栏。「删除全部组的未勾选项」与统计文本原先是操作行最后两项，
+     内容一长就随 .bbd 滚出视口 —— 用户正滚在组列表中间时，想全局删除只能先滚回顶部。
+     底栏只把这两个入口摘出来；筛选（含子文件夹 / 扫描范围）与保留策略仍留在顶部操作行，
+     它们本来就只在扫描时需要。 */
+  const dlg=bigDialog("重复图片检测",{foot:true});
   /* 2026-11-15：扫描范围改成可选。此前后端把预算写死 3000 张，而这个库有 1.2 万张 ——
      「没有重复图」其实是「前 3000 张里没有」。全库模式靠后端 8 线程 + 哈希缓存支撑，
      首次约一两分钟、之后只对新图重算。选择记进偏好，免得每次都要重选。 */
@@ -56,15 +60,35 @@ $("#btnDupes").onclick=()=>{
     +'</select></label>'
     +'<button class="primary" id="dGo">开始扫描</button>'
     +'<button id="dKeepNew" data-tip="每组只保留修改时间最新的一张">保留最新</button>'
-    +'<button id="dKeepBig" data-tip="每组只保留体积最大的一张">保留最大</button>'
-    +'<button class="danger-solid" id="dDelAll" style="display:none">删除全部组的未勾选项</button>'
-    +'<span id="dStat" style="font-size:calc(12px*var(--fsx));color:var(--tx2)"></span></div>'
+    +'<button id="dKeepBig" data-tip="每组只保留体积最大的一张">保留最大</button></div>'
     +'<div id="dBody"><div style="color:var(--tx2)">按感知哈希找相似图（缩放/轻微后期不影响判断）。'
     +`每组默认保留最新一张，点缩略图切换保留项，未勾选的可一键删除（进${delShort()}）。</div></div>`;
-  const body=dlg.body.querySelector("#dBody"), stat=dlg.body.querySelector("#dStat");
+  /* 底栏：左说明 + 右危险操作。按钮文案与禁用态由 paintDel() 按当前待删数实时改写 ——
+     原来固定写「删除全部组的未勾选项」，要删几张得等确认弹窗才知道。 */
+  dlg.foot.innerHTML='<span class="bfs" id="dStat"></span>'
+    +'<button class="danger-solid bfx" id="dDelAll" hidden disabled></button>';
+  const body=dlg.body.querySelector("#dBody");
+  const stat=dlg.foot.querySelector("#dStat"), delBtn=dlg.foot.querySelector("#dDelAll");
   let groups=[];
+  /* 待删数**只统计「完全重复」组**：近似组里可能挂着不同曝光 / 不同裁剪的不同图，
+     一键删除从不碰它们（见 #dDelAll 的 B6-5 注释）。数字若把近似组算进去，
+     就会出现「按钮写着删 12 张、实际只删 8 张」的对不上。 */
+  const pendingN=()=>{
+    let n=0;
+    for(const g of groups) if(g.exact) for(const it of g.items) if(!it.keep) n++;
+    return n;
+  };
+  const paintDel=()=>{
+    const n=pendingN(), nearN=groups.length-groups.filter(g=>g.exact).length;
+    delBtn.hidden=!groups.length;
+    delBtn.disabled=!n;
+    /* 全是近似组时不能只写「没有可删除的项」—— 那看起来像「没什么可删」，
+       实际是「有组但必须逐组确认」。两种情况分开说。 */
+    delBtn.textContent=n ? `删除 ${n} 张未勾选`
+      : (nearN ? `${nearN} 组「相似」需逐组确认` : "没有可删除的项");
+  };
   const render=()=>{
-    if(!groups.length){ body.innerHTML='<div style="color:var(--tx2)">没有发现相似图片</div>'; return; }
+    if(!groups.length){ body.innerHTML='<div style="color:var(--tx2)">没有发现相似图片</div>'; paintDel(); return; }
     body.innerHTML="";
     for(const g of groups){
       const gd=document.createElement("div"); gd.className="dupGroup";
@@ -91,7 +115,9 @@ $("#btnDupes").onclick=()=>{
           +`onerror="this.onerror=null;this.style.visibility='hidden';this.style.background='var(--sunken)'">`
           +`<div class="dn" data-tip="${esc(it.name)}">${esc(it.name)}</div>`
           +`<div class="dc">${it.keep?ico("check")+" 保留":"点击保留"}</div>`;
-        d.onclick=()=>{ it.keep=!it.keep; d.classList.toggle("keep",it.keep); };
+        /* 点缩略图只翻转 keep，不走 render（重建 DOM 会让缩略图重新加载）；
+           但底栏的待删数必须跟着变，否则「删 N 张」会停在点击前的数字。 */
+        d.onclick=()=>{ it.keep=!it.keep; d.classList.toggle("keep",it.keep); paintDel(); };
         imgs.appendChild(d);
       }
       gd.appendChild(imgs);
@@ -115,6 +141,7 @@ $("#btnDupes").onclick=()=>{
       };
       body.appendChild(gd);
     }
+    paintDel();
   };
   const delPaths=async paths=>{
     if(!paths.length) return new Set();
@@ -173,7 +200,7 @@ $("#btnDupes").onclick=()=>{
           :(String(j.limit)==="0"?"（已覆盖全库）":""))
         +(j.failed?`；另有 ${j.failed} 张无法解码，未参与比对`
             +(j.failed_names&&j.failed_names.length?`（如 ${j.failed_names[0]}）`:""):"");
-      dlg.body.querySelector("#dDelAll").style.display=groups.length?"":"none";
+      /* 显隐 / 禁用 / 文案统一由 render → paintDel 负责（同一次重绘里一起更新） */
       render();
     }catch(e){
       if(tok!==dupTok || gv!==viewGen) return;
@@ -195,7 +222,7 @@ $("#btnDupes").onclick=()=>{
   };
   dlg.body.querySelector("#dKeepNew").onclick=()=>keepBy("mtime","保留最新");
   dlg.body.querySelector("#dKeepBig").onclick=()=>keepBy("size","保留最大");
-  dlg.body.querySelector("#dDelAll").onclick=()=>{
+  delBtn.onclick=()=>{
     /* B6-5：这里只处理**完全重复**组。近似组（组内最大距离 > 0）里可能挂着不同曝光 /
        不同裁剪 / 带水印的**不同图** —— 「一键删掉所有未勾选项」在那种组上等于批量丢图，
        而用户在弹窗里根本来不及逐张看。近似组仍可逐组用组内的「删除未勾选」处理
