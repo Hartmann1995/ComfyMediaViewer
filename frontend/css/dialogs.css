@@ -140,6 +140,23 @@
 .brow .bn2{width:calc(48px*var(--fsx));text-align:right;color:var(--tx3);flex:none;
   font-variant-numeric:tabular-nums;font-size:var(--fs-sm)}
 
+/* ---------- 出图统计 · 三组 Top 10 两列（V-05，2026-12-06）----------
+   宽弹窗 1060px 下单列时 `.brow .bl` 只占 44%、条轨被拉到 520px，
+   读一行要横跨整个弹窗；两列后条轨约 230px，三组同屏看完，高度 3 组 → 2 组。
+   `grid-auto-flow:column` + 两行 ⇒ 第 1 组左上、第 2 组左下、第 3 组右上
+   （模型 / 采样器 在左，出图尺寸 在右 —— 尺寸名最短，右列窄一点没关系）。
+   ⚠️ 热力图**不放进** .statCols：它是 repeat(7) 的月历（一行一周），
+      虽然 width:max-content 不会被 1fr 真拉伸，但会和可拉伸的条形组混成一块。 */
+.statCols{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));
+  grid-template-rows:auto auto;grid-auto-flow:column;
+  gap:calc(2px*var(--fsx)) var(--sp-6);margin-top:calc(2px*var(--fsx))}
+.statGrp{min-width:0}
+/* 窄窗 ≤760px 回单列：此时弹窗约 730px、两列各 340px，标签已挤到只剩 150px，
+   不如竖排顺着读。这条断点与 .statGrid 的 auto-fit 不冲突。 */
+@media (max-width:760px){
+  .statCols{grid-template-columns:minmax(0,1fr);grid-template-rows:none;grid-auto-flow:row}
+}
+
 /* ---------- 出图统计 · 每日产出日历热力图（V11，2026-09-29）----------
    GitHub 贡献图式：**一列一周、一行一天（周一起）**，颜色深浅＝当天出图数。
    为什么要有它：`by_day` 原本是一条条形图，数字能看但**看不出趋势** —— 哪几天高产、
