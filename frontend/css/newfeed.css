@@ -56,10 +56,15 @@
 /* 内容安全：与网格卡片同一套判据（nsfwShouldVeil），只是这里没有"揭开"入口 ——
    浮窗是缩略图，要看清就点开大图，大图有自己的揭开流程。 */
 .nf-shot.veil img{filter:blur(calc(9px*var(--fsx)));transform:scale(1.12)}
-.nf-shot.veil::after{content:"NSFW";position:absolute;inset:0;display:flex;
-  align-items:center;justify-content:center;
-  font-size:calc(10px*var(--fsx));letter-spacing:.06em;color:#fff;
-  background:rgba(0,0,0,.34);pointer-events:none}
+/* 遮罩标记与网格卡片同款「斜杠眼」（ico("eyeOff")，由 newfeed.js 插入）：
+   语义是「已屏蔽」而不是「点我看」。这里必须是**静态**图标 —— 文字标与
+   「眼睛+×」都会读成可点，而浮窗缩略图本身不给揭开入口。
+   纯视觉层（pointer-events:none），点击照常落到 .nf-shot 上并入并打开。 */
+.nf-shot .nf-veilx{position:absolute;inset:0;display:flex;
+  align-items:center;justify-content:center;pointer-events:none;
+  background:var(--ovl-veil);color:var(--ovl-tx)}
+.nf-shot .nf-veilx .iico{width:calc(24px*var(--fsx));height:calc(24px*var(--fsx));
+  display:block;opacity:.9;filter:drop-shadow(var(--ovl-tx-sh))}
 
 /* 收起态：圆徽标 = 「新图」标志 + 右上角计数角标
    （原来是一个只有 "+3" 的空圆 —— 看不出它代表什么，也看不出能点开） */

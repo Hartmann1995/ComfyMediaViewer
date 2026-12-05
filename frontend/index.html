@@ -556,6 +556,16 @@
                设置 / 收藏 / 标签的修改会在重启后静默丢失 —— 必须说出来。 -->
           <div class="set-gh data-warn" id="ddWarn" hidden></div>
         </section>
+        <!-- 根目录搬家后的数据找回：跟「数据目录」同属数据层面的事，
+             放在 NSFW 页会让人以为只迁移检测结果（实际连收藏 / 标签 / 标记一起搬）。 -->
+        <section class="set-grp">
+          <div class="set-gl">找回旧目录数据<span class="set-gd">图库移动 / 改名 / 换盘符后用</span></div>
+          <div class="set-btns">
+            <input id="migOldRoot" type="text" style="flex:1 1 auto;min-width:0" placeholder="填旧的根目录完整路径，例如 D:\图库" aria-label="旧目录路径">
+            <button id="migRun" class="sm" type="button" data-tip="把旧目录下的检测结果、人工纠正、收藏、标签、标记迁移到当前根目录；原数据不会被删除">从旧目录恢复</button>
+          </div>
+          <div class="set-gh">根目录移动、改名或换了盘符后，数据通常会自动找回。没找回来就在这里填旧路径手动恢复（原数据不会被删除）。</div>
+        </section>
         <section class="set-grp">
           <div class="set-gl">索引进度<span class="set-gd">提示词搜索与「工作流」筛选依赖它</span></div>
           <div class="set-prog" id="setIdxProg">
@@ -650,14 +660,6 @@
           </div>
           <div class="set-gh nsfw-mode-warn" id="nsfwModeWarn" hidden></div>
           <div class="set-gh"><b>模糊只是界面遮罩，用于防止误看</b> —— 图片本身照常传输，直接访问文件地址仍能拿到原图。</div>
-        </section>
-        <section class="set-grp">
-          <div class="set-gl">找回旧目录数据<span class="set-gd">目录移动 / 改名 / 换盘符后用</span></div>
-          <div class="set-btns">
-            <input id="migOldRoot" type="text" style="flex:1 1 auto;min-width:0" placeholder="填旧的根目录完整路径，例如 D:\图库" aria-label="旧目录路径">
-            <button id="migRun" class="sm" type="button" data-tip="把旧目录下的检测结果、人工纠正、收藏、标签、标记迁移到当前根目录；原数据不会被删除">从旧目录恢复</button>
-          </div>
-          <div class="set-gh">根目录移动、改名或换了盘符后，数据通常会自动找回。没找回来就在这里填旧路径手动恢复（原数据不会被删除）。</div>
         </section>
         <section class="set-grp">
           <div class="set-gl">人工纠正<span class="set-gd">模型必然有误判</span></div>

@@ -122,7 +122,8 @@
     for(const it of NF.fresh.slice(0, SHOW)){
       const d = document.createElement("div");
       /* 内容安全与网格卡片同一套判据：nsfwShouldVeil 已经包含「已揭开 / 显示模式」的豁免 */
-      d.className = "nf-shot" + (nsfwShouldVeil(it) ? " veil" : "");
+      const veiled = nsfwShouldVeil(it);
+      d.className = "nf-shot" + (veiled ? " veil" : "");
       d.dataset.p = it.path;
       d.title = (it.name || "") + " · 点击并入并打开";
       const im = document.createElement("img");
@@ -132,6 +133,14 @@
       im.src = S.hasThumb ? thumbURL(it, 2) : fileURL(it.path, it);
       im.onerror = ()=>{ im.style.visibility = "hidden"; };
       d.appendChild(im);
+      /* 遮罩标记：与网格卡片同款「斜杠眼」，静态、纯视觉（CSS 里 pointer-events:none），
+         不暗示这张缩略图能就地揭开 —— 不然后端揭开流程走不到，点了只会开大图。 */
+      if(veiled){
+        const v = document.createElement("span");
+        v.className = "nf-veilx";
+        v.innerHTML = ico("eyeOff");
+        d.appendChild(v);
+      }
       d.addEventListener("click", ev=>{ ev.stopPropagation(); openFresh(it.path); });
       shots.appendChild(d);
     }
