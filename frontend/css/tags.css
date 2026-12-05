@@ -226,8 +226,9 @@ body.in-shell #lb-top textarea{user-select:text;-webkit-user-select:text}
 
    2026-12-06 修两处实测缺陷（主人报「文字没居中」「卡片粘连」）：
    · `.tagchip` 的 padding 是 `0 sp-1 0 sp-2`（右 4 左 8）——那是**给 ✕ 删除键留位**
-     的不对称写法；建议 chip 没有 ✕，于是文字被挤得偏右 4px。这里改回左右对称
-     （6/6，与原来的 4+8 等宽，所以 chip 总宽不变、不会挤动换行）。
+     的不对称写法；建议 chip 没有 ✕，于是文字中心比框中心偏右 (8-4)/2 = **2px**
+     （150% 下 3px）。这里改回左右对称（6/6，与原来的 4+8 等宽，
+     所以 chip 总宽不变、不会挤动换行）。
      暗房早有 `padding:0 6px`（特异性更高），这条只作用于经典层。
    · 行内 gap 4px 在 22px 高的描边 chip 之间几乎首尾相接，加到 6px（随 --fsx 同比）。 */
 #tagSugRow{display:flex;flex-wrap:nowrap;align-items:center;
