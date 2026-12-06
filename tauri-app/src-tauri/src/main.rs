@@ -10,8 +10,7 @@
 //! - 轮询端口就绪后把 WebView 从启动页导航到 http://127.0.0.1:<p>
 //!   （ε-10 / 7-7：就绪判定不再是「TCP 能连上」，而是 /api/info 响应带
 //!    `Server: MediaViewer/` 头；第 22 级 P1-4 再加一条**一次性令牌**：
-//!    壳 spawn 时经环境变量给后端一个随机串，后端在响应头里回显，
-//!    壳逐字节比对 —— 端口被抢注也拿不到令牌，装不进 iframe）
+//!    壳通过环境变量共享密钥，并校验后端对随机质询返回的 HMAC-SHA256）
 //! - 后端就绪后持续监控存活（ε-10 / 7-9）：进程退出且端口上没有 CMV 服务时
 //!   在壳页弹横幅并落盘 shell.log；若端口上仍有服务（后端自重启接管）则静默
 //! - 应用退出或 panic 时终止后端进程树，不留孤儿进程
@@ -25,6 +24,7 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -67,7 +67,7 @@ fn native_startup_error(message: &str) {
 // error is unreliable when that same restriction prevents WebView rendering.
 fn probe_startup_directory(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    let path = dir.join(format!(".cmv-startup-write-probe-{}-{}", std::process::id(), new_token()));
+    let path = dir.join(format!(".cmv-startup-write-probe-{}-{}", std::process::id(), new_token().map_err(std::io::Error::other)?));
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
     let result = file.write_all(b"ComfyMediaViewer startup write check");
     drop(file);
@@ -105,12 +105,17 @@ fn check_startup_storage() -> Result<(), String> {
 }
 
 /// 后端 exe 直接嵌入壳内（单文件绿色版），首次启动释放到 LOCALAPPDATA
+#[cfg(not(test))]
 const BACKEND_BYTES: &[u8] =
     include_bytes!("../binaries/ComfyMediaViewer-x86_64-pc-windows-msvc.exe");
+#[cfg(test)]
+const BACKEND_BYTES: &[u8] = b"";
 /// 后端释放目录（与应用数据目录同根，子目录 backend 不与 json 数据冲突）
 const BACKEND_EXE_NAME: &str = "ComfyMediaViewer.exe";
 /// Win32 CREATE_NO_WINDOW：后台进程不弹控制台窗口
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
+static EXITING: AtomicBool = AtomicBool::new(false);
 /// 后端端口就绪等待上限（PyInstaller 自解压首次启动可能较慢）
 const BACKEND_TIMEOUT: u64 = 60;
 /// 端口探测起始值（与后端默认端口一致）
@@ -119,16 +124,14 @@ const PORT_START: u16 = 8765;
 const PORT_TRIES: u16 = 50;
 /// 身份探测（/api/info）的读/写超时
 const PROBE_TIMEOUT_MS: u64 = 1500;
+const PROBE_CONNECT_TIMEOUT_MS: u64 = 150;
 /// 后端存活监控的轮询周期（7-9）
 const MONITOR_POLL_MS: u64 = 2000;
-/// 后端把壳给的一次性令牌回显在这个响应头里（P1-4）。
-///
-/// 用环境变量而非命令行传令牌：命令行在任务管理器 / WMI 里对所有同用户进程可见，
-/// 环境变量要读得先拿到进程句柄（PROCESS_VM_READ），门槛高得多。
-/// 后端自重启走 `_restart_env()`（`os.environ` 拷贝）⇒ 令牌自然继承给新进程；
-/// 令牌本身也只在一个响应头里回显，跨源 JS 读不到（没开 Access-Control-Expose-Headers）。
+const BACKEND_RECOVERY_GRACE: Duration = Duration::from_secs(25);
+/// 后端用这份共享密钥签名本机身份探测的随机质询。
 const SHELL_TOKEN_ENV: &str = "CMV_SHELL_TOKEN";
-const SHELL_TOKEN_HEADER: &str = "x-cmv-shell-token";
+const PROBE_NONCE_HEADER: &str = "X-CMV-Probe-Nonce";
+const SHELL_PROOF_HEADER: &str = "X-CMV-Shell-Proof";
 /// 释放出来的后端 exe 路径：杀进程前用它核对「这个 pid 还是不是我的后端」。
 static BACKEND_EXE: OnceLock<PathBuf> = OnceLock::new();
 /// 本次启动的一次性令牌（空 = 不做令牌校验，只用于单元测试路径）。
@@ -185,6 +188,17 @@ mod win32 {
     pub const JOBOBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
     pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
+    #[repr(C)]
+    pub struct ThreadEntry {
+        pub size: u32,
+        pub usage: u32,
+        pub id: u32,
+        pub owner_pid: u32,
+        pub base_priority: i32,
+        pub priority_delta: i32,
+        pub flags: u32,
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         pub fn CreateJobObjectW(attrs: *mut c_void, name: *const u16) -> Handle;
@@ -203,21 +217,53 @@ mod win32 {
             size: *mut u32,
         ) -> i32;
         pub fn CloseHandle(obj: Handle) -> i32;
+        pub fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> Handle;
+        pub fn Thread32First(snapshot: Handle, entry: *mut ThreadEntry) -> i32;
+        pub fn Thread32Next(snapshot: Handle, entry: *mut ThreadEntry) -> i32;
+        pub fn OpenThread(access: u32, inherit: i32, thread: u32) -> Handle;
+        pub fn ResumeThread(thread: Handle) -> u32;
+        pub fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
     }
 }
 
-/// 一次性令牌：SipHash 的键由 OS 随机源生成（`RandomState::new` 的固有行为），
-/// 取两个独立实例拼成 128 位十六进制串。不引 rand 依赖，也不拿时间戳凑数。
-fn new_token() -> String {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    let mut out = String::with_capacity(32);
-    for _ in 0..2 {
-        let mut h = RandomState::new().build_hasher();
-        h.write_u64(std::process::id() as u64);
-        out.push_str(&format!("{:016x}", h.finish()));
+#[link(name = "bcrypt")]
+extern "system" {
+    fn BCryptGenRandom(algorithm: usize, buffer: *mut u8, size: u32, flags: u32) -> i32;
+    fn BCryptHash(algorithm: usize, secret: *const u8, secret_size: u32,
+                  input: *const u8, input_size: u32, output: *mut u8, output_size: u32) -> i32;
+}
+
+fn hex_string(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut result = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(result, "{byte:02x}");
     }
-    out
+    result
+}
+
+fn new_token() -> Result<String, String> {
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
+    let mut bytes = [0u8; 16];
+    let status = unsafe {
+        BCryptGenRandom(0, bytes.as_mut_ptr(), bytes.len() as u32,
+                        BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+    };
+    if status >= 0 {
+        Ok(hex_string(&bytes))
+    } else {
+        Err(format!("无法生成后端探测密钥（BCrypt {status:#x}）"))
+    }
+}
+
+fn shell_proof(token: &str, nonce: &str) -> Option<String> {
+    const BCRYPT_HMAC_SHA256_ALG_HANDLE: usize = 177;
+    let mut output = [0u8; 32];
+    let status = unsafe {
+        BCryptHash(BCRYPT_HMAC_SHA256_ALG_HANDLE, token.as_ptr(), token.len() as u32,
+                   nonce.as_ptr(), nonce.len() as u32, output.as_mut_ptr(), output.len() as u32)
+    };
+    (status >= 0).then(|| hex_string(&output))
 }
 
 /// 后端子进程句柄的全局托管；None = 后端未成功启动
@@ -339,7 +385,7 @@ fn app_dir() -> Option<PathBuf> {
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
 }
 
-fn spawn_backend(port: u16) -> Result<Child, String> {
+fn spawn_backend(port: u16, children: &Mutex<Option<Child>>) -> Result<(), String> {
     let (path, redeploy) = ensure_backend_extracted()?;
     trace(&format!("spawn_backend: 磁盘文件就位（本次重写={redeploy}），准备 CreateProcess"));
     let _ = BACKEND_EXE.set(path.clone());
@@ -348,50 +394,113 @@ fn spawn_backend(port: u16) -> Result<Child, String> {
     if let Some(dir) = app_dir() {
         cmd.arg("--app-dir").arg(dir);
     }
-    // P1-4：把本次启动的一次性令牌交给后端，由它在响应头里回显给壳核对。
     if let Some(tok) = SHELL_TOKEN.get() {
         cmd.env(SHELL_TOKEN_ENV, tok);
     }
-    let child = cmd
-        .creation_flags(CREATE_NO_WINDOW)
+    // Hold the same lock as exit across process creation, job attachment and registration.
+    let mut guard = children.lock().unwrap_or_else(|error| error.into_inner());
+    if EXITING.load(Ordering::Acquire) {
+        return Err("桌面窗口正在退出".into());
+    }
+    let mut child = cmd
+        .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
         .spawn()
         .map_err(|e| format!("后端启动失败: {e}"))?;
-    // P1-1：挂进「壳一消失就杀树」的 Job。必须**紧跟 spawn** —— PyInstaller onefile
-    // 是先解包再 fork 子进程，我们有几百毫秒的窗口；等它 fork 完再挂，孙进程就不会
-    // 跟着进 Job（Job 只在进程创建时继承），兜底就漏了。
-    attach_backend_to_job(&child);
-    trace(&format!("spawn_backend: 子进程已创建 pid={}", child.id()));
-    Ok(child)
-}
-
-/// 建（或复用）带 KILL_ON_JOB_CLOSE 的 Job，并把刚 spawn 的后端挂进去。
-fn attach_backend_to_job(child: &Child) {
-    let job = match BACKEND_JOB.get() {
-        Some(h) => *h,
-        None => match create_kill_on_close_job() {
-            Some(h) => {
-                let _ = BACKEND_JOB.set(h);
-                h
-            }
-            None => {
-                append_shell_log("[job] 创建 Job Object 失败，后端只能靠退出/panic 两条用户态路径清理");
-                return;
-            }
-        },
-    };
-    let ok = unsafe {
-        win32::AssignProcessToJobObject(
-            job as win32::Handle,
-            child.as_raw_handle() as win32::Handle,
-        )
-    };
-    if ok == 0 {
+    if let Err(error) = attach_backend_to_job(&child) {
         append_shell_log(&format!(
-            "[job] 后端 pid={} 加入 Job Object 失败（{}），强杀壳时可能留孤儿",
-            child.id(),
-            std::io::Error::last_os_error()
+            "[warn] {error}。后端继续启动，退出时使用进程树清理。"
         ));
     }
+    let start_result = if EXITING.load(Ordering::Acquire) {
+        Err("桌面窗口正在退出".into())
+    } else {
+        resume_backend(&child)
+    };
+    if let Err(error) = start_result {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    if EXITING.load(Ordering::Acquire) {
+        stop_backend(&mut child);
+        return Err("桌面窗口正在退出".into());
+    }
+    trace(&format!("spawn_backend: 子进程已创建 pid={}", child.id()));
+    let _ = BACKEND_PID.set(child.id());
+    *guard = Some(child);
+    Ok(())
+}
+
+fn attach_backend_to_job(child: &Child) -> Result<(), String> {
+    let existing = BACKEND_JOB.get().copied();
+    let job = match existing {
+        Some(handle) => handle,
+        None => create_kill_on_close_job().ok_or("无法创建后端 Job Object")?,
+    };
+    let ok = unsafe {
+        win32::AssignProcessToJobObject(job as win32::Handle, child.as_raw_handle() as win32::Handle)
+    };
+    if ok == 0 {
+        let error = std::io::Error::last_os_error();
+        if existing.is_none() {
+            unsafe { win32::CloseHandle(job as win32::Handle) };
+        }
+        return Err(format!("无法将后端加入 Job Object：{error}"));
+    }
+    let _ = BACKEND_JOB.set(job);
+    Ok(())
+}
+
+fn resume_backend(child: &Child) -> Result<(), String> {
+    use std::os::windows::io::FromRawHandle;
+    const TH32CS_SNAPTHREAD: u32 = 4;
+    const THREAD_SUSPEND_RESUME: u32 = 2;
+    unsafe {
+        let snapshot = win32::CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snapshot as isize == -1 {
+            return Err(format!("无法查找后端主线程：{}", std::io::Error::last_os_error()));
+        }
+        let snapshot = std::os::windows::io::OwnedHandle::from_raw_handle(snapshot);
+        let mut entry: win32::ThreadEntry = std::mem::zeroed();
+        entry.size = std::mem::size_of_val(&entry) as u32;
+        let mut found = win32::Thread32First(snapshot.as_raw_handle(), &mut entry);
+        let mut resumed = false;
+        let mut last_error = None;
+        while found != 0 {
+            if entry.owner_pid == child.id() {
+                let handle = win32::OpenThread(THREAD_SUSPEND_RESUME, 0, entry.id);
+                if handle.is_null() {
+                    last_error = Some(std::io::Error::last_os_error());
+                } else {
+                    let thread = std::os::windows::io::OwnedHandle::from_raw_handle(handle);
+                    match win32::ResumeThread(thread.as_raw_handle()) {
+                        u32::MAX => last_error = Some(std::io::Error::last_os_error()),
+                        0 => {}
+                        _ => resumed = true,
+                    }
+                }
+            }
+            entry.size = std::mem::size_of_val(&entry) as u32;
+            found = win32::Thread32Next(snapshot.as_raw_handle(), &mut entry);
+        }
+        if resumed {
+            Ok(())
+        } else if let Some(error) = last_error {
+            Err(format!("无法恢复后端线程：{error}"))
+        } else {
+            Err("未找到可恢复的后端线程".into())
+        }
+    }
+}
+
+fn stop_backend(child: &mut Child) {
+    let job_stopped = BACKEND_JOB.get().is_some_and(|&job| {
+        unsafe { win32::TerminateJobObject(job as win32::Handle, 1) != 0 }
+    });
+    if !job_stopped && matches!(child.try_wait(), Ok(None)) && !kill_backend_tree(child.id()) {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
 }
 
 fn create_kill_on_close_job() -> Option<usize> {
@@ -417,76 +526,118 @@ fn create_kill_on_close_job() -> Option<usize> {
     }
 }
 
-/// ε-10 / 7-7：向端口发 `GET /api/info` 并核对响应头里的 `Server: MediaViewer/`。
-///
-/// 这是**身份**探测，不只是「端口活着」：TOCTOU 空窗里端口可能被别的程序抢注
-/// （探测 bind 与后端 bind 之间），旧实现只看 TCP connect 成功，会把别人的服务
-/// 塞进 iframe。判据与后端自己的 `_probe_own_instance` 完全一致（404/403 也带该头，
-/// 所以即便 /api/info 因数据目录问题失败，身份仍可判定）。
-///
-/// ⚠️ `Server:` 头是**公开且可伪造**的（P1-4）：任何本机进程只要回一行同名头就能
-/// 骗过这条判据。所以真正的门是第二道 —— 一次性令牌：壳 spawn 时经环境变量把随机串
-/// 交给后端，后端在 `X-CMV-Shell-Token` 里原样回显，壳逐字节比对。抢注者不知道令牌，
-/// 也就装不进 iframe。没有令牌（单元测试路径）时退化为只看 Server 头。
 fn probe_backend_identity(port: u16) -> bool {
-    match SHELL_TOKEN.get() {
-        Some(tok) => probe_identity_with(port, tok),
-        None => probe_identity_with(port, ""),
-    }
+    probe_identity_with(port, SHELL_TOKEN.get().map_or("", String::as_str))
 }
 
-/// P2-7 的共存探测：只看「这个端口上是不是一台 CMV」，**不**要求令牌 ——
-/// 便携版独立 exe / 旧孤儿都不是本次启动 spawn 的，天然没有本次的令牌。
 fn probe_is_cmv(port: u16) -> bool {
-    let head = probe_head(port);
-    head.contains("\r\nserver: mediaviewer/")
+    probe_identity_with(port, "")
 }
 
 fn probe_identity_with(port: u16, token: &str) -> bool {
-    let head = probe_head(port);
-    if !head.contains("\r\nserver: mediaviewer/") {
-        return false;
-    }
-    if token.is_empty() {
-        return true;
-    }
-    head.contains(&format!("\r\n{}: {}", SHELL_TOKEN_HEADER, token))
+    probe_info(port, token, false).is_some()
 }
 
-/// 取响应头文本（小写化）；连不上 / 超时返回空串。
-fn probe_head(port: u16) -> String {
-    // ⚠️ 必须用 connect_timeout，不能用裸 connect：裸 connect 的超时由系统决定
-    // （SYN 重传 ~2 秒起、可能到 20 秒），而这条路径在**启动关键路径**上。
-    // 本机回环连通只需微秒级，150 ms 已经非常宽松；真的有人在听，
-    // 握手一定在这个窗口内完成。
+fn probe_info(port: u16, token: &str, read_body: bool) -> Option<Vec<u8>> {
+    let timeout = Duration::from_millis(PROBE_TIMEOUT_MS);
+    let deadline = Instant::now() + timeout;
+    let nonce = new_token().ok()?;
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(150)) {
-        Ok(s) => s,
-        Err(_) => return String::new(),
+    let connect_timeout = Duration::from_millis(PROBE_CONNECT_TIMEOUT_MS);
+    let mut stream = TcpStream::connect_timeout(&addr, connect_timeout).ok()?;
+    stream.set_write_timeout(Some(deadline.checked_duration_since(Instant::now())?)).ok()?;
+    write!(stream, "GET /api/info HTTP/1.0\r\nHost: 127.0.0.1\r\n{PROBE_NONCE_HEADER}: {nonce}\r\n\r\n").ok()?;
+
+    read_probe_response(|buffer| {
+        let remaining = deadline.checked_duration_since(Instant::now())
+            .ok_or(std::io::ErrorKind::TimedOut)?;
+        stream.set_read_timeout(Some(remaining))?;
+        stream.read(buffer)
+    }, token, &nonce, read_body)
+}
+
+fn read_probe_response(
+    mut read: impl FnMut(&mut [u8]) -> std::io::Result<usize>,
+    token: &str,
+    nonce: &str,
+    read_body: bool,
+) -> Option<Vec<u8>> {
+    let mut response = Vec::new();
+    let mut buffer = [0u8; 2048];
+    let head_end = loop {
+        if let Some(end) = response.windows(4).position(|w| w == b"\r\n\r\n") {
+            break end;
+        }
+        if response.len() >= 8192 {
+            return None;
+        }
+        let count = read(&mut buffer).ok()?;
+        if count == 0 {
+            return None;
+        }
+        response.extend_from_slice(&buffer[..count]);
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(PROBE_TIMEOUT_MS)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(PROBE_TIMEOUT_MS)));
-    let req = b"GET /api/info HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n";
-    if stream.write_all(req).is_err() {
-        return String::new();
+    if head_end > 8192 {
+        return None;
     }
-    let mut head = Vec::new();
-    let mut buf = [0u8; 512];
-    while head.len() < 2048 {
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                // Server 头总在响应前部，见到空行（头结束）就可以停
-                let chunk = &buf[..n];
-                head.extend_from_slice(chunk);
-                if head.windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
-                }
+    let head = std::str::from_utf8(&response[..head_end]).ok()?;
+    let mut lines = head.split("\r\n");
+    let mut status = lines.next()?.split_ascii_whitespace();
+    if !matches!(status.next()?, "HTTP/1.0" | "HTTP/1.1") || status.next()? != "200" {
+        return None;
+    }
+    let mut server = None;
+    let mut proof = None;
+    let mut length = None;
+    for line in lines {
+        let (name, value) = line.split_once(':')?;
+        if name.eq_ignore_ascii_case("Server") {
+            if server.replace(value.trim()).is_some() {
+                return None;
             }
-            Err(_) => break,
+        } else if name.eq_ignore_ascii_case(SHELL_PROOF_HEADER) {
+            if proof.replace(value.trim()).is_some() {
+                return None;
+            }
+        } else if name.eq_ignore_ascii_case("Content-Length") {
+            if length.replace(value.trim().parse::<usize>().ok()?).is_some() {
+                return None;
+            }
         }
     }
-    String::from_utf8_lossy(&head).to_ascii_lowercase()
+    let product = server?.split_ascii_whitespace().next()?.to_ascii_lowercase();
+    if product.strip_prefix("mediaviewer/")?.is_empty() {
+        return None;
+    }
+    if !token.is_empty() {
+        let expected = shell_proof(token, nonce)?;
+        let actual = proof?;
+        if actual.len() != expected.len() {
+            return None;
+        }
+        let difference = actual.bytes().zip(expected.bytes())
+            .fold(0u8, |acc, (a, b)| acc | std::hint::black_box(a ^ b));
+        if difference != 0 {
+            return None;
+        }
+    }
+    if !read_body {
+        return Some(Vec::new());
+    }
+    let body_start = head_end + 4;
+    let length = length?;
+    if length > 65536 || response.len() - body_start > length {
+        return None;
+    }
+    while response.len() - body_start < length {
+        let remaining = (length - (response.len() - body_start)).min(buffer.len());
+        let count = read(&mut buffer[..remaining]).ok()?;
+        if count == 0 {
+            return None;
+        }
+        response.extend_from_slice(&buffer[..count]);
+    }
+    Some(response.split_off(body_start))
 }
 
 /// 等后端的三种结局。旧实现只回 bool，于是「后端启动即崩」和「后端慢」在
@@ -698,44 +849,14 @@ fn same_path(a: &Path, b: &Path) -> bool {
     norm_path_text(&a.to_string_lossy()) == norm_path_text(&b.to_string_lossy())
 }
 
-/// 从 `/api/info` 的响应体里取后端自报的 pid（形如 `"pid": 12345`）。
-///
-/// 解析刻意做得「宽松但严格」：只认 `"pid"` 后紧跟的十进制数字；任何一处不匹配都返回
-/// None（例如后端版本较旧、没有 pid 字段）——调用方据此走「取不到就不杀」的保守分支，
-/// 绝不猜一个 pid 去 taskkill（猜错就是误杀别人的进程）。
-fn parse_pid_from_info(body: &str) -> Option<u32> {
-    let i = body.find("\"pid\"")?;
-    let rest = &body[i + "\"pid\"".len()..];
-    let rest = rest.trim_start().strip_prefix(':')?;
-    let rest = rest.trim_start();
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        return None;
-    }
-    digits.parse::<u32>().ok()
+fn query_backend_pid(port: u16) -> Option<u32> {
+    let body = probe_info(port, SHELL_TOKEN.get()?, true)?;
+    backend_pid_from_body(&body)
 }
 
-/// P0-11：向后端问它自己的 pid（`GET /api/info`，取 `pid` 字段）。
-fn query_backend_pid(port: u16) -> Option<u32> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(PROBE_TIMEOUT_MS)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(PROBE_TIMEOUT_MS)));
-    if stream
-        .write_all(b"GET /api/info HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
-        .is_err()
-    {
-        return None;
-    }
-    let mut body = Vec::new();
-    let mut buf = [0u8; 2048];
-    while body.len() < 65536 {
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => body.extend_from_slice(&buf[..n]),
-            Err(_) => break,
-        }
-    }
-    parse_pid_from_info(&String::from_utf8_lossy(&body))
+fn backend_pid_from_body(body: &[u8]) -> Option<u32> {
+    let document: serde_json::Value = serde_json::from_slice(body).ok()?;
+    u32::try_from(document.get("pid")?.as_u64()?).ok().filter(|&pid| pid != 0)
 }
 
 /// P0-11 的退出兜底：端口上仍有 CMV 服务（后端自重启接管了新进程）时，按端口反查
@@ -750,9 +871,6 @@ fn kill_backend_by_port() {
     let Some(&port) = BACKEND_PORT.get() else {
         return;
     };
-    if !probe_backend_identity(port) {
-        return; // 端口上没有 CMV 服务 ⇒ 后端已随子进程树一起退出，无需兜底
-    }
     match query_backend_pid(port) {
         Some(pid) => {
             let ok = kill_backend_tree(pid);
@@ -761,9 +879,32 @@ fn kill_backend_by_port() {
                 if ok { "成功" } else { "未成功，见上一条 kill-skip/kill-failed" }
             ));
         }
-        None => append_shell_log(&format!(
-            "[exit] 端口 {port} 上仍有 CMV 服务，但未能取到 pid（后端可能过旧），无法兜底杀进程"
-        )),
+        None => {}
+    }
+}
+
+#[derive(Default)]
+struct BackendOutage {
+    since: Option<Instant>,
+    banner: bool,
+}
+
+impl BackendOutage {
+    fn observe(&mut self, now: Instant, available: bool) -> Option<bool> {
+        if available {
+            self.since = None;
+            return std::mem::take(&mut self.banner).then_some(false);
+        }
+        let since = *self.since.get_or_insert(now);
+        if !self.banner && now.duration_since(since) >= BACKEND_RECOVERY_GRACE {
+            self.banner = true;
+            return Some(true);
+        }
+        None
+    }
+
+    fn poll_interval_ms(&self) -> u64 {
+        if self.since.is_some() && !self.banner { 250 } else { MONITOR_POLL_MS }
     }
 }
 
@@ -780,7 +921,7 @@ fn notify_backend_down(win: &WebviewWindow, port: u16) {
         if (document.getElementById('backendDownBanner')) return; \
         var b = document.createElement('div'); \
         b.id = 'backendDownBanner'; \
-        b.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;\
+        b.style.cssText = 'position:fixed;top:0;left:0;right:calc(var(--winctrl-w, 46px) * 3);z-index:90;\
 background:#b3261e;color:#fff;font:13px/1.6 system-ui,sans-serif;\
 padding:8px 16px;text-align:center;box-sizing:border-box;'; \
         b.textContent = '\\u26a0 后端进程已退出，页面功能不可用 \\u2014\\u2014 请重启程序'; \
@@ -956,6 +1097,21 @@ fn trace(stage: &str) {
     append_shell_log(&format!("[boot] +{}ms {}", boot_mark(), stage));
 }
 
+fn open_external_url(url: &str) {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(hwnd: usize, operation: *const u16, file: *const u16,
+                         parameters: *const u16, directory: *const u16, show: i32) -> isize;
+    }
+    let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    let result = unsafe {
+        ShellExecuteW(0, std::ptr::null(), target.as_ptr(), std::ptr::null(), std::ptr::null(), 1)
+    };
+    if result <= 32 {
+        append_shell_log(&format!("[navigation] 无法打开系统浏览器（{result}）"));
+    }
+}
+
 fn main() {
     // 启动计时起点。放在第一行：后面每一段都要能对上账。
     let _ = BOOT_T0.set(std::time::Instant::now());
@@ -969,7 +1125,13 @@ fn main() {
     }
     // P1-4：本次启动的一次性令牌。必须在任何 spawn / 探测之前就位 —— 探测要拿它
     // 核对后端回显，spawn 要把它交给后端。
-    let _ = SHELL_TOKEN.set(new_token());
+    match new_token() {
+        Ok(token) => { let _ = SHELL_TOKEN.set(token); }
+        Err(error) => {
+            native_startup_error(&error);
+            std::process::exit(1);
+        }
+    }
 
     // ε-10 / 7-9：panic 路径清理。unwind 不走 RunEvent::Exit，后端会成孤儿；
     // hook 里拿不到 Tauri state，用 BACKEND_PID 全局槽兜底（未 spawn 过则 no-op）。
@@ -1008,6 +1170,17 @@ fn main() {
                 .ok_or("main window config not found")?.clone();
             let win = tauri::WebviewWindowBuilder::from_config(app, &config)?
                 .data_directory(profile)
+                .on_navigation(|url| {
+                    url.username().is_empty() && url.password().is_none() && url.port().is_none()
+                        && matches!((url.scheme(), url.host_str()),
+                            ("http" | "https", Some("tauri.localhost")) | ("tauri", Some("localhost")))
+                })
+                .on_new_window(|url, _| {
+                    if matches!(url.scheme(), "http" | "https") {
+                        open_external_url(url.as_str());
+                    }
+                    tauri::webview::NewWindowResponse::Deny
+                })
                 .on_page_load(|_, payload| {
                     trace(&format!("webview: {:?} {}", payload.event(), payload.url()));
                 })
@@ -1026,31 +1199,25 @@ fn main() {
                     );
                     return;
                 };
+                trace(&format!("端口选定 {port}"));
+                if let Some(other) = find_other_cmv(port) {
+                    report_splash_error(&win, &format!(
+                        "另一个 ComfyMediaViewer 实例正在端口 {other} 运行，请先关闭该实例再启动桌面版。"
+                    ));
+                    return;
+                }
+                if EXITING.load(Ordering::Acquire) {
+                    return;
+                }
                 // P0-11：登记端口。退出时若端口上仍有 CMV 服务（后端自重启接管），
                 // 壳登记的 pid 已失效，只能靠这个端口反查新后端 pid 再杀。
                 let _ = BACKEND_PORT.set(port);
-                trace(&format!("端口选定 {port}"));
-                // P2-7：同区间已有别的 CMV 在跑（便携版独立 exe / 旧孤儿）时先留痕。
-                // 两个 onefile 会互相清理解包目录，出了事至少日志里能对上号。
-                if let Some(other) = find_other_cmv(port) {
-                    append_shell_log(&format!(
-                        "[instance] 端口 {other} 上已有另一个 CMV 后端（可能是便携版独立程序或上一轮残留），\
-                         两个 onefile 实例会互相清理解包目录，建议只保留一个"
-                    ));
-                }
-                // ε-10 / 7-6：spawn 已被单实例闸门护住（在 plugin init 之后才发生）
-                let child = match spawn_backend(port) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        report_splash_error(&win, &e);
-                        return;
-                    }
-                };
-                let _ = BACKEND_PID.set(child.id());
                 let state = handle.state::<BackendProc>();
-                match state.0.lock() {
-                    Ok(mut g) => *g = Some(child),
-                    Err(_) => return,
+                if let Err(error) = spawn_backend(port, &state.0) {
+                    if !EXITING.load(Ordering::Acquire) {
+                        report_splash_error(&win, &error);
+                    }
+                    return;
                 }
 
                 match wait_backend(&state.0, port, BACKEND_TIMEOUT) {
@@ -1058,11 +1225,7 @@ fn main() {
                         trace("后端就绪，开始导航 iframe");
                         STARTUP_STATUS.lock().unwrap_or_else(|e| e.into_inner()).url =
                             Some(format!("http://127.0.0.1:{port}"));
-                        // 后端就绪后把应用加载进标题栏下方的 iframe（保持 Tauri 顶层页，IPC 可靠）。
-                        // P2-3：可信 origin 由**壳**定（`__cmvOrigin`），不能让壳页自己从
-                        // `frame.src` 反推 —— 那样「期望值」和「实际值」同源同变，闸门等于没闸。
-                        // 两条赋值放同一句 eval 里，保证先有常量再导航（顺序不会被打乱）。
-                        // 壳页主动读取持久启动状态，避免一次性 eval 早于 DOM 就绪而丢失。
+
                     }
                     // P1-3：后端起来了又立刻死（bind 失败 / 缺运行库 / 被杀软拦）——
                     // 立刻报，并把退出码与日志位置写清楚，不再白等满 60 秒。
@@ -1078,6 +1241,12 @@ fn main() {
                         return;
                     }
                     WaitOutcome::Timeout => {
+                        if let Some(mut child) = state.0.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                            stop_backend(&mut child);
+                        }
+                        if EXITING.load(Ordering::Acquire) {
+                            return;
+                        }
                         report_splash_error(
                             &win,
                             &format!("后端在 {BACKEND_TIMEOUT} 秒内未就绪（端口 {port}）"),
@@ -1086,56 +1255,35 @@ fn main() {
                     }
                 }
 
-                // ε-10 / 7-9：就绪 ≠ 一劳永逸 —— 持续监控后端存活。
-                // try_wait 短暂持锁，不与 RunEvent::Exit 的清理互锁。
-                //
-                // P0-1（第 22 级补）：旧实现在「进程退出但端口仍有服务」时直接 return，
-                // 监控线程就此终结 —— 自重启后的新后端再崩，壳页不会再弹横幅。
-                // 现在只是**换判据**：子进程没了就改看端口，端口也没了才判定后端死亡。
                 let mut child_dead = false;
-                loop {
-                    std::thread::sleep(Duration::from_millis(MONITOR_POLL_MS));
+                let mut outage = BackendOutage::default();
+                while !EXITING.load(Ordering::Acquire) {
+                    if !child_dead {
+                        let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(child) = guard.as_mut() else { return };
+                        match child.try_wait() {
+                            Ok(None) => {}
+                            result => {
+                                child_dead = true;
+                                append_shell_log(&format!("[backend-exit] pid={} {result:?}", child.id()));
+                            }
+                        }
+                    }
                     if child_dead {
-                        if !probe_backend_identity(port) {
-                            notify_backend_down(&win, port);
-                            return;
+                        let was_unavailable = outage.since.is_some();
+                        let available = probe_backend_identity(port);
+                        match outage.observe(Instant::now(), available) {
+                            Some(true) => notify_backend_down(&win, port),
+                            Some(false) => {
+                                let _ = win.eval("document.getElementById('backendDownBanner')?.remove()");
+                            }
+                            None => {}
                         }
-                        continue;
-                    }
-                    let exited = {
-                        let st = handle.state::<BackendProc>();
-                        let mut guard = match st.0.lock() {
-                            Ok(g) => g,
-                            Err(_) => return,
-                        };
-                        match guard.as_mut() {
-                            None => return, // 句柄已被清走（理论不可达，兜底）
-                            Some(c) => match c.try_wait() {
-                                Ok(Some(status)) => {
-                                    append_shell_log(&format!("[backend-exit] pid={} status={status} code={:?}", c.id(), status.code()));
-                                    true
-                                },
-                                Ok(None) => false,
-                                Err(error) => {
-                                    append_shell_log(&format!("[backend-wait-error] pid={} {error}", c.id()));
-                                    true
-                                },
-                            },
-                        }
-                    };
-                    if exited {
-                        // P1-35：壳内「重启程序」= 后端自己起新进程后退出（同端口接管）。
-                        // 此时端口上仍有 CMV 服务 ⇒ 静默记录，改为按端口继续监控。
-                        if probe_backend_identity(port) {
-                            append_shell_log(&format!(
-                                "[backend-monitor] 后端进程退出，但端口 {port} 上仍有 CMV 服务（自重启接管），转入按端口监控"
-                            ));
-                            child_dead = true;
-                        } else {
-                            notify_backend_down(&win, port);
-                            return;
+                        if available && was_unavailable {
+                            append_shell_log(&format!("[backend-monitor] 端口 {port} 已恢复"));
                         }
                     }
+                    std::thread::sleep(Duration::from_millis(outage.poll_interval_ms()));
                 }
             });
             Ok(())
@@ -1156,43 +1304,13 @@ fn main() {
                 _ => {},
             }
             if let RunEvent::Exit = event {
+                EXITING.store(true, Ordering::Release);
                 append_shell_log("[exit] 桌面事件循环退出，开始清理后端");
-                // 退出时终止后端进程树，避免孤儿进程
-                // （PyInstaller onefile 引导进程会 fork 出真正的服务进程，
-                //   直接 kill 只能杀掉引导进程，须 taskkill /T 杀整棵树）
                 let state = app.state::<BackendProc>();
-                let mut guard = match state.0.lock() {
-                    Ok(g) => g,
-                    Err(_) => {
-                        // 锁中毒：跳过「按登记 pid 杀」，但仍走端口兜底（兜底不碰这把锁）
-                        kill_backend_by_port();
-                        return;
-                    }
-                };
-                if let Some(child) = guard.as_mut() {
-                    // P2-1：先看它是不是还活着。已经退出的子进程，它的 pid 可能早已被
-                    // 系统回收分配给别的程序 —— 这时候 `/T /F` 就是拿别人的进程树开刀。
-                    let alive = matches!(child.try_wait(), Ok(None));
-                    if alive {
-                        let pid = child.id();
-                        // P1-2：taskkill 失败时用 Child::kill() 兜底（句柄现成，不依赖
-                        // 外部 exe 是否可执行），两条都失败才落日志认账。
-                        if !kill_backend_tree(pid) {
-                            match child.kill() {
-                                Ok(_) => append_shell_log(&format!(
-                                    "[exit] taskkill pid={pid} 失败，已用 child.kill() 兜底"
-                                )),
-                                Err(e) => append_shell_log(&format!(
-                                    "[exit] 后端 pid={pid} 两条清理路径都失败：{e}"
-                                )),
-                            }
-                        }
-                    }
-                    let _ = child.wait();
+                let child = state.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(mut child) = child {
+                    stop_backend(&mut child);
                 }
-                drop(guard); // 先放锁，再走兜底（兜底要发 HTTP，别阻塞监控线程）
-                // P0-11：壳内「重启程序」后后端已换进程，上面杀的是**死号**。若端口上
-                // 仍有 CMV 服务，按端口反查真实 pid 再杀，避免新后端常驻成孤儿。
                 kill_backend_by_port();
             }
         });
@@ -1205,7 +1323,7 @@ mod tests {
 
     #[test]
     fn startup_probe_preserves_existing_files() {
-        let root = std::env::temp_dir().join(format!("cmv_probe_{}", new_token()));
+        let root = std::env::temp_dir().join(format!("cmv_probe_{}", new_token().unwrap()));
         std::fs::create_dir_all(&root).unwrap();
         let existing = root.join("existing.txt");
         std::fs::write(&existing, b"keep").unwrap();
@@ -1218,7 +1336,7 @@ mod tests {
 
     #[test]
     fn startup_probe_reports_unwritable_destination() {
-        let file = std::env::temp_dir().join(format!("cmv_probe_file_{}", new_token()));
+        let file = std::env::temp_dir().join(format!("cmv_probe_file_{}", new_token().unwrap()));
         std::fs::write(&file, b"keep").unwrap();
         assert!(probe_startup_directory(&file).is_err());
         assert_eq!(std::fs::read(&file).unwrap(), b"keep");
@@ -1265,69 +1383,112 @@ mod tests {
         assert!(!probe_backend_identity(p));
     }
 
-    /// ε-10 / 7-7：身份判据认的是 `Server: MediaViewer/` 头（大小写不敏感）。
+    fn check_response(response: &str, token: &str, nonce: &str, body: bool) -> Option<Vec<u8>> {
+        let mut cursor = std::io::Cursor::new(response.as_bytes());
+        read_probe_response(|buf| {
+            let take = buf.len().min(13);
+            cursor.read(&mut buf[..take])
+        }, token, nonce, body)
+    }
+
     #[test]
     fn probe_identity_matches_server_header() {
-        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let p = l.local_addr().unwrap().port();
-        std::thread::spawn(move || {
-            if let Ok((mut s, _)) = l.accept() {
-                let mut buf = [0u8; 256];
-                let _ = s.read(&mut buf);
-                let _ = s.write_all(
-                    b"HTTP/1.0 200 OK\r\nServer: MediaViewer/2.12.7\r\n\r\n{}",
-                );
-            }
-        });
-        assert!(probe_backend_identity(p));
-    }
-
-    /// P0-11：`/api/info` 的 pid 解析必须「宽松但严格」—— 认得出真实响应里的
-    /// `"pid": N`（含 JSON 的空格），也必须在字段缺失 / 畸形时返回 None。
-    /// 这条判据的意义：取不到 pid 时调用方走「不杀」的保守分支，
-    /// **宁可不杀，也绝不猜一个 pid 去 taskkill（猜错就是误杀别人的进程）**。
-    #[test]
-    fn parse_pid_from_info_ok_and_none() {
-        assert_eq!(
-            parse_pid_from_info(r#"{"root":"C:\\out","has_pil":true,"pid": 4321,"title":"t"}"#),
-            Some(4321)
-        );
-        assert_eq!(parse_pid_from_info(r#"{"pid":7}"#), Some(7));
-        assert_eq!(parse_pid_from_info(r#"{"version":"2.12.9"}"#), None);
-        assert_eq!(parse_pid_from_info(""), None);
-        assert_eq!(parse_pid_from_info(r#"{"pid":"abc"}"#), None);
-    }
-
-    /// P1-4：只有 `Server:` 头、没有（或错了）令牌的响应不算数 ——
-    /// 这条判据就是「端口抢注装不进 iframe」的全部依据。
-    #[test]
-    fn probe_requires_token_when_configured() {
-        fn serve(headers: &'static str) -> u16 {
-            let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            let p = l.local_addr().unwrap().port();
-            std::thread::spawn(move || {
-                if let Ok((mut s, _)) = l.accept() {
-                    let mut buf = [0u8; 256];
-                    let _ = s.read(&mut buf);
-                    let _ = s.write_all(headers.as_bytes());
-                }
-            });
-            p
+        let header = "HTTP/1.1 200 OK\r\nsErVeR: MediaViewer/2.12.7 Python/3.12\r\n\r\n";
+        assert!(check_response(header, "", "", false).is_some());
+        for invalid in [
+            "HTTP/1.1 403 Forbidden\r\nServer: MediaViewer/2.12.7\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nX-Server: MediaViewer/2.12.7\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nServer: MediaViewer/2.12.7\r\n",
+        ] {
+            assert!(check_response(invalid, "", "", false).is_none());
         }
-        let with_tok = serve(
-            "HTTP/1.0 200 OK\r\nServer: MediaViewer/2.12.9\r\nX-CMV-Shell-Token: a1b2c3\r\n\r\n{}",
-        );
-        assert!(probe_identity_with(with_tok, "a1b2c3"));
-        // 错误的令牌 ⇒ 不认（每个假服务只 accept 一次，故每次探测都要新起一个）
-        let with_tok2 = serve(
-            "HTTP/1.0 200 OK\r\nServer: MediaViewer/2.12.9\r\nX-CMV-Shell-Token: a1b2c3\r\n\r\n{}",
-        );
-        assert!(!probe_identity_with(with_tok2, "deadbeef"));
+    }
 
-        let no_tok_resp = "HTTP/1.0 200 OK\r\nServer: MediaViewer/2.12.9\r\n\r\n{}";
-        assert!(!probe_identity_with(serve(no_tok_resp), "a1b2c3"));
-        // 没有令牌要求（单元测试 / 独立运行）时只看 Server 头
-        assert!(probe_identity_with(serve(no_tok_resp), ""));
+    #[test]
+    fn probe_requires_matching_hmac_in_headers() {
+        let nonce = new_token().unwrap();
+        assert_eq!(nonce.len(), 32);
+        let expected = shell_proof("token", &nonce).unwrap();
+        let head = "HTTP/1.0 200 OK\r\nServer: MediaViewer/2.13.9\r\n";
+        let proof = format!("{SHELL_PROOF_HEADER}: {expected}");
+        let valid = format!("{head}{proof}\r\n\r\n");
+        assert!(check_response(&valid, "token", &nonce, false).is_some());
+        assert!(check_response(&valid, "wrong", &nonce, false).is_none());
+        for invalid in [
+            format!("{head}\r\n\r\n{proof}\r\n"),
+            format!("{head}{proof}extra\r\n\r\n"),
+            format!("{head}\r\n"),
+        ] {
+            assert!(check_response(&invalid, "token", &nonce, false).is_none());
+        }
+    }
+
+    #[test]
+    fn pid_uses_only_a_complete_json_body() {
+        let nonce = new_token().unwrap();
+        let proof = shell_proof("token", &nonce).unwrap();
+        let body = r#"{"nested":{"pid":17},"pid":4321}"#;
+        let head = format!(
+            "HTTP/1.0 200 OK\r\nServer: MediaViewer/2.13.9\r\n{SHELL_PROOF_HEADER}: {proof}\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let valid = check_response(&format!("{head}{body}"), "token", &nonce, true).unwrap();
+        assert_eq!(backend_pid_from_body(&valid), Some(4321));
+        assert!(check_response(&head, "token", &nonce, true).is_none());
+        assert_eq!(backend_pid_from_body(br#"{"nested":{"pid":17}}"#), None);
+        assert_eq!(backend_pid_from_body(br#"{"pid":4321}extra"#), None);
+    }
+
+    #[test]
+    fn monitor_waits_for_handoff_and_clears_a_reported_outage() {
+        let mut outage = BackendOutage::default();
+        let start = Instant::now();
+        assert_eq!(outage.observe(start, false), None);
+        assert_eq!(outage.poll_interval_ms(), 250);
+        assert_eq!(outage.observe(start + Duration::from_secs(24), true), None);
+        let second_outage = start + Duration::from_secs(30);
+        assert_eq!(outage.observe(second_outage, false), None);
+        assert_eq!(outage.observe(second_outage + BACKEND_RECOVERY_GRACE, false), Some(true));
+        assert_eq!(outage.poll_interval_ms(), MONITOR_POLL_MS);
+        assert_eq!(outage.observe(second_outage + Duration::from_secs(27), false), None);
+        assert_eq!(outage.observe(second_outage + Duration::from_secs(29), true), Some(false));
+        assert_eq!(outage.observe(second_outage + Duration::from_secs(30), true), None);
+    }
+
+    #[test]
+    fn a_suspended_process_runs_after_job_attachment_and_resume() {
+        let mut child = Command::new(taskkill_path().with_file_name("cmd.exe"))
+            .args(["/d", "/c", "exit", "23"])
+            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
+            .spawn().unwrap();
+        let suspended = matches!(child.try_wait(), Ok(None));
+        let started = attach_backend_to_job(&child).and_then(|()| resume_backend(&child));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut exit_code = None;
+        if started.is_ok() {
+            while Instant::now() < deadline {
+                if let Ok(Some(status)) = child.try_wait() {
+                    exit_code = status.code();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        if exit_code.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(suspended);
+        started.unwrap();
+        assert_eq!(exit_code, Some(23));
+    }
+
+    #[test]
+    fn shell_hmac_matches_reference_vector() {
+        assert_eq!(
+            shell_proof("key", "The quick brown fox jumps over the lazy dog").as_deref(),
+            Some("f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"),
+        );
     }
 
     /// P2-4：错误文案里的换行 / U+2028 必须被转义，否则 `win.eval` 里是语法错误，
@@ -1392,10 +1553,30 @@ mod tests {
         assert!(!same_path(a, Path::new(r"C:\cmv-not-exist-7f3a\backend\ComfyMediaViewer.exe.bak")));
     }
 
+    struct PathFixture(PathBuf);
+
+    impl PathFixture {
+        fn new(suffix: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "cmv_sp_{}_{}_{}", std::process::id(), suffix, new_token().unwrap()
+            ));
+            std::fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+    }
+
+    impl Drop for PathFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir(self.0.join("link"));
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// 真文件：`..` 写法与大小写写法都要判成同一个。
     #[test]
     fn same_path_real_file_with_dot_segments() {
-        let root = std::env::temp_dir().join(format!("cmv_sp_{}_a", std::process::id()));
+        let fixture = PathFixture::new("a");
+        let root = &fixture.0;
         let sub = root.join("sub");
         std::fs::create_dir_all(&sub).unwrap();
         let f = root.join("app.exe");
@@ -1406,14 +1587,14 @@ mod tests {
         assert!(same_path(&f, &upper));
         let other = root.join("other.exe");
         assert!(!same_path(&f, &other));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// junction：两条字符串不同、文件是同一个 —— 这正是修复前会漏杀的形态。
     /// `mklink /J` 不需要管理员权限；万一环境不支持就跳过（打印原因，不算失败）。
     #[test]
     fn same_path_resolves_junction() {
-        let root = std::env::temp_dir().join(format!("cmv_sp_{}_j", std::process::id()));
+        let fixture = PathFixture::new("j");
+        let root = &fixture.0;
         let real = root.join("real");
         std::fs::create_dir_all(&real).unwrap();
         let f = real.join("app.exe");
@@ -1428,7 +1609,6 @@ mod tests {
         let ok = matches!(&out, Ok(o) if o.status.success());
         if !ok {
             eprintln!("[skip] 本机不支持 mklink /J，跳过 junction 用例：{:?}", out.map(|o| o.status));
-            let _ = std::fs::remove_dir_all(&root);
             return;
         }
         let via_link = link.join("app.exe");
@@ -1437,7 +1617,5 @@ mod tests {
         // 词法上它们显然不同：证明判据不是靠字符串
         assert_ne!(norm_path_text(&via_link.to_string_lossy()),
                    norm_path_text(&f.to_string_lossy()));
-        let _ = std::fs::remove_dir(&link);          // 只摘链接，不动实体
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

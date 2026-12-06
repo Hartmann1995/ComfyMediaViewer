@@ -26,7 +26,7 @@
        这个 flag 只让它保留**自己的** origin，拿不到父页的任何东西。 -->
   <iframe id="app-frame" src="about:blank"
           sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads allow-modals"
-          allow="fullscreen; clipboard-read; clipboard-write"></iframe>
+          referrerpolicy="origin" allow="fullscreen; clipboard-write"></iframe>
 
   <!-- 启动遮罩：后端未就绪时显示，iframe 加载完成后隐藏
        光环轨道为纯 CSS；粒子与星点由脚本按屏幕尺寸/核心数动态生成（数量自适应），这里只留容器 -->
