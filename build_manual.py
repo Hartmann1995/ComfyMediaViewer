@@ -20,6 +20,7 @@ GFM 表格、``` 代码块、行内 `**粗体**` 与 `` `代码` ``、水平线 
 import os
 import re
 import sys
+import tempfile
 
 from docx import Document
 from docx.enum.table import WD_TABLE_ALIGNMENT
@@ -261,9 +262,18 @@ def build(md_path, out_path, version):
     p.paragraph_format.space_before = Pt(16)
     set_font(p.add_run('ComfyUI 媒体浏览器 · 单文件绿色版 · V%s' % version), 9, color=GREY)
 
-    if os.path.isfile(out_path):
-        os.remove(out_path)
-    doc.save(out_path)
+    directory = os.path.dirname(os.path.abspath(out_path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory, suffix=".tmp")
+    os.close(fd)
+    try:
+        doc.save(tmp)
+        os.replace(tmp, out_path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
     return out_path
 
 

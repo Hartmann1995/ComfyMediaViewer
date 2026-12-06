@@ -6,31 +6,74 @@ import os
 import re
 import socket
 import struct
+import threading
+import time
+
+
+class _Connection:
+    def __init__(self, sock, pending: bytes):
+        self.sock = sock
+        self.pending = pending
+
+    def recv(self, size):
+        if self.pending:
+            chunk, self.pending = self.pending[:size], self.pending[size:]
+            return chunk
+        return self.sock.recv(size)
+
+    def sendall(self, data):
+        self.sock.sendall(data)
+
+    def settimeout(self, timeout):
+        self.sock.settimeout(timeout)
+
+    def close(self):
+        self.sock.close()
+
+
+def _set_remaining(sock, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("WebSocket request timed out")
+    sock.settimeout(remaining)
 
 
 def ws_connect(url: str, timeout: float = 10):
-    """ws://host:port/path 握手,返回 socket。"""
+    """完成握手，同时保留和响应头一起到达的帧。"""
     m = re.match(r"ws://([^:/]+):(\d+)(/.*)", url)
     if not m:
         raise RuntimeError("bad ws url: " + url)
     host, port, path = m.group(1), int(m.group(2)), m.group(3)
+    deadline = time.monotonic() + timeout
     s = socket.create_connection((host, port), timeout=timeout)
     key = base64.b64encode(os.urandom(16)).decode()
     req = (f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\n"
            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n")
-    s.sendall(req.encode("ascii"))
-    buf = b""
-    while b"\r\n\r\n" not in buf:
-        chunk = s.recv(4096)
-        if not chunk:
-            raise RuntimeError("ws handshake closed")
-        buf += chunk
-    status = buf.split(b"\r\n", 1)[0]
-    if b"101" not in status:
-        raise RuntimeError("ws handshake refused: " + status.decode("ascii", "replace"))
-    s.settimeout(30)
-    return s
+    try:
+        _set_remaining(s, deadline)
+        s.sendall(req.encode("ascii"))
+        buf = bytearray()
+        header_limit = 65536
+        while True:
+            _set_remaining(s, deadline)
+            chunk = s.recv(4096)
+            if not chunk:
+                raise RuntimeError("ws handshake closed")
+            buf.extend(chunk)
+            end = buf.find(b"\r\n\r\n")
+            if end >= 0 and end + 4 <= header_limit:
+                break
+            if len(buf) >= header_limit:
+                raise RuntimeError("ws handshake headers too large")
+        status = bytes(buf).split(b"\r\n", 1)[0].split()
+        if len(status) < 2 or status[:2] != [b"HTTP/1.1", b"101"]:
+            raise RuntimeError("ws handshake refused")
+        s.settimeout(30)
+        return _Connection(s, bytes(buf[end + 4:]))
+    except BaseException:
+        s.close()
+        raise
 
 
 def _send_frame(sock, opcode: int, payload: bytes = b""):
@@ -66,9 +109,11 @@ def ws_close(sock):
         pass
 
 
-def _recv_exact(sock, n):
+def _recv_exact(sock, n, deadline=None):
     buf = b""
     while len(buf) < n:
+        if deadline is not None:
+            _set_remaining(sock, deadline)
         c = sock.recv(n - len(buf))
         if not c:
             raise RuntimeError("ws closed")
@@ -76,20 +121,20 @@ def _recv_exact(sock, n):
     return buf
 
 
-def ws_recv(sock) -> bytes:
+def ws_recv(sock, deadline=None) -> bytes:
     """读一条完整消息：自动回 ping 的 pong、拼接分帧续帧、对端 close 抛异常。"""
     msg = bytearray()
     while True:
-        h1, h2 = _recv_exact(sock, 2)
+        h1, h2 = _recv_exact(sock, 2, deadline)
         fin = h1 & 0x80
         op = h1 & 0x0F
         ln = h2 & 0x7F
         if ln == 126:
-            ln = struct.unpack(">H", _recv_exact(sock, 2))[0]
+            ln = struct.unpack(">H", _recv_exact(sock, 2, deadline))[0]
         elif ln == 127:
-            ln = struct.unpack(">Q", _recv_exact(sock, 8))[0]
-        key = _recv_exact(sock, 4) if (h2 & 0x80) else b""
-        data = _recv_exact(sock, ln)
+            ln = struct.unpack(">Q", _recv_exact(sock, 8, deadline))[0]
+        key = _recv_exact(sock, 4, deadline) if (h2 & 0x80) else b""
+        data = _recv_exact(sock, ln, deadline)
         if key:
             data = bytes(b ^ key[i % 4] for i, b in enumerate(data))
         if op == 0x8:                      # close：对端主动断开
@@ -108,22 +153,25 @@ def ws_recv(sock) -> bytes:
 
 
 _REQ_ID = [0]
+_REQ_LOCK = threading.Lock()
 
 
 def cdp_call(sock, method: str, params: dict = None, timeout: float = 60) -> dict:
     """通用 CDP 调用：发送任意方法并等待对应 id 的响应。"""
-    _REQ_ID[0] += 1
-    rid = _REQ_ID[0]
+    deadline = time.monotonic() + timeout
+    with _REQ_LOCK:
+        _REQ_ID[0] += 1
+        rid = _REQ_ID[0]
+    _set_remaining(sock, deadline)
     ws_send(sock, json.dumps({"id": rid, "method": method,
                               "params": params or {}}))
-    sock.settimeout(timeout)
     while True:
-        raw = ws_recv(sock)
+        raw = ws_recv(sock, deadline)
         try:
             msg = json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
             continue
-        if msg.get("id") == rid:
+        if isinstance(msg, dict) and msg.get("id") == rid:
             return msg
 
 
