@@ -883,7 +883,7 @@ function _applyCommonFilters(v){
      `libMode==="marked"` 才生效：其它视图下这枚控件是隐藏的、值也不参与筛选。 */
   if(libMode==="marked"){
     const ms=S.filters.markState||"*";
-    if(ms!=="*") v=v.filter(it=>it.type==="dir" || (ms==="yes" ? !!it.mark : !it.mark));
+    if(ms!=="*") v=v.filter(it=>it.type==="dir" || ((it.mark || MARK_MAP[it.path] || "")===ms));
   }
   /* P0-8 之二：「工作流」主视图里选的生成参数分类（wfClass）。
      归位到公共链后，提示词搜索也受它约束（same as applyFilter，原先只在一侧）。 */

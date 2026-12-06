@@ -58,7 +58,7 @@ window.mvReleaseStageImg=releaseStageImg;
 function clearSoloView(){
   if(!S.solo) return;
   S.solo=null;
-  document.body.classList.remove("solo");
+  document.body.classList.remove("solo","solo-multi");
 }
 
 function scrambleKey(it){
@@ -529,7 +529,7 @@ $("#lbMore").onclick=e=>{
 
 async function openLb(i, solo){
   // solo=true：调用方（uploadSolo）已经填好 S.solo，这里只是别把它清掉。
-  // 其余入口（网格 / 胶片条 / 翻页）一律回到库模式 —— 否则 S.solo 还在时
+  // 网格等图库入口会清除单图会话，避免 S.solo 还在时
   // 会从「只有一张」的单图列表里取到下标相同的另一张，出现「点 A 打开 B」。
   if(!solo) clearSoloView();
   const it=curList()[i];
@@ -2049,17 +2049,25 @@ function soloKind(f){
   return "other";
 }
 async function soloPostOne(file){
-  const r=await fetch("/api/solo",{method:"POST",
-    headers:{"Content-Type":file.type||"application/octet-stream"},body:file});
-  const j=await r.json().catch(()=>({}));
-  if(!r.ok || !j.ok) throw new Error(j.error||r.statusText);
-  return { type:"image", path:j.path, name:file.name||j.name,
-           size:file.size, mtime:Math.floor(Date.now()/1000) };
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),30000);
+  try{
+    const r=await fetch("/api/solo",{method:"POST", signal:controller.signal,
+      headers:{"Content-Type":file.type||"application/octet-stream"},body:file});
+    const j=await r.json().catch(()=>({}));
+    if(!r.ok || !j?.ok) throw new Error(j?.error||r.statusText||("HTTP "+r.status));
+    return { type:"image", path:j.path, name:file.name||j.name,
+             size:file.size, mtime:Math.floor(Date.now()/1000) };
+  }catch(e){
+    if(controller.signal.aborted) throw new Error("上传超时");
+    throw e;
+  }finally{ clearTimeout(timer); }
 }
 /* 收一批文件 -> 全部落 SOLO_DIR -> 打开第一张，其余用 ←/→ 翻。
    单张时与旧行为完全一致（S.solo.items 只有一条）。
    并发 3：串行上传 20 张大图要等到天荒地老，全并发又会让暂存区清理
    （solo_prune）在同一批里互相踩。3 是「够快且不出乱」的折中。 */
+let _soloGen=0;
 async function uploadSoloMany(list){
   const files=(list||[]).filter(Boolean);
   if(!files.length) return;
@@ -2075,6 +2083,7 @@ async function uploadSoloMany(list){
       : "没有可打开的文件","err");
     return;
   }
+  const gen=++_soloGen;
   const overflow=Math.max(0, imgs.length-SOLO_BATCH_MAX);
   if(overflow) imgs.length=SOLO_BATCH_MAX;
   setBotState("busy", imgs.length>1 ? ("正在打开 "+imgs.length+" 张…") : "正在打开图片…", null, false);
@@ -2082,13 +2091,14 @@ async function uploadSoloMany(list){
   const done=new Array(imgs.length), errs=[];
   let cur=0;
   const worker=async()=>{
-    while(cur<imgs.length){
+    while(gen===_soloGen && cur<imgs.length){
       const k=cur++;
       try{ done[k]=await soloPostOne(imgs[k]); }
       catch(e){ errs.push((imgs[k].name||"?")+"："+e.message); }
     }
   };
   await Promise.all(Array.from({length:Math.min(3,imgs.length)},worker));
+  if(gen!==_soloGen) return;
 
   const items=done.filter(Boolean);
   if(!items.length){
@@ -2100,8 +2110,10 @@ async function uploadSoloMany(list){
   clearScramblePreviews();
   S.solo={ items, idx:0 };
   document.body.classList.add("solo");
+  document.body.classList.toggle("solo-multi", items.length>1);
   setBotState("idle","",null,false);
   await openLb(0, true);
+  if(gen!==_soloGen) return;
   // 没有配方时不弹「已打开」：那会和 openLb 里弹出的解释互相打架，
   // 而此刻真正需要被看到的是「为什么没有」。
   if(hasGenMeta(S.curMeta)) toast("已打开："+items[0].name,"ok");

@@ -117,7 +117,10 @@ $("#btnDupes").onclick=()=>{
           +`<div class="dc">${it.keep?ico("check")+" 保留":"点击保留"}</div>`;
         /* 点缩略图只翻转 keep，不走 render（重建 DOM 会让缩略图重新加载）；
            但底栏的待删数必须跟着变，否则「删 N 张」会停在点击前的数字。 */
-        d.onclick=()=>{ it.keep=!it.keep; d.classList.toggle("keep",it.keep); paintDel(); };
+        d.onclick=()=>{ it.keep=!it.keep; d.classList.toggle("keep",it.keep);
+          const dc=d.querySelector(".dc");
+          if(dc) dc.innerHTML=it.keep ? ico("check")+" 保留" : "点击保留";
+          paintDel(); };
         imgs.appendChild(d);
       }
       gd.appendChild(imgs);
@@ -441,6 +444,14 @@ $("#btnTrash").onclick=async()=>{
         }
       }finally{
         if(_raBtn && _raBtn.isConnected) _raBtn.disabled = false;
+        if(!dlg.mask.isConnected) setBotState("idle","",null,false);
+        else if(bad.length || partial.length) setBotState("warn",`已还原 ${ok}/${items.length} 个`,null,false);
+        else setBotState("done",`已还原 ${ok} 个`,null,false);
+      }
+      if(!dlg.mask.isConnected){
+        window.mvUpdateTrashBadge?.();
+        load(S.path||S.root,{silent:true});
+        return;
       }
       if(bad.length)
         toastErr(`已还原 ${ok}/${items.length} 个`,
@@ -570,7 +581,7 @@ $("#btnStats").onclick=()=>{
     dlg.body.querySelectorAll(".brow[data-fk]").forEach(r=>{
       r.onclick=()=>{
         const k=r.dataset.fk, v=r.dataset.fv;
-        dlg.mask.remove();                       // 关掉统计弹窗，回到网格
+        dlg.close();                       // 关掉统计弹窗，回到网格
         filterByMeta(k,v);
       };
     });

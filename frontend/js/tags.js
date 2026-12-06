@@ -43,6 +43,7 @@ function renderTagPanel(){
     if(j.error){ toast(j.error,"err"); return; }
     it.tags=j.tags||[];
     renderTagPanel(); refreshTagStats();
+    syncCardTags(it); refreshStatsSoon(); renderTagSuggestions(it);
   });
   // chip 点击可改名(管理弹窗放 P2,这里点击=无操作占位)
   // 输入联想
@@ -217,18 +218,24 @@ function prepCardTags(){
   }
 }
 /* 打开大图时渲染标签面板 */
+let tagPanelTimer;
 window._renderTagPanelOnOpen=function(){
+  clearInterval(tagPanelTimer);
   if(S.solo) return;   // 单图模式：S.idx 指的是库里上一张，别拿它去算建议
   const it = (S.idx>=0) ? S.view[S.idx] : null;
   if(it){
     renderTagPanel(); setTimeout(prepCardTags,0);
     // meta 就绪后(轮询检测 curMeta 变化)渲染 AI 建议
     const _i=S.idx, _p=it.path;                 // 轮询期间可能已切图：用索引+路径双重校验
-    const _t=setInterval(()=>{
-      if(!lb.classList.contains("on")){ clearInterval(_t); return; }
-      if(S.curMeta){ clearInterval(_t);
-        const cur=S.view[S.idx];
-        if(S.idx===_i && cur && cur.path===_p) renderTagSuggestions(it); }
+    let attempts=0;
+    tagPanelTimer=setInterval(()=>{
+      const cur=S.view[S.idx];
+      if(!lb.classList.contains("on") || S.solo || S.idx!==_i || cur?.path!==_p){
+        clearInterval(tagPanelTimer);
+        return;
+      }
+      if(S.curMeta) renderTagSuggestions(it);
+      if(S.curMeta || ++attempts>=20) clearInterval(tagPanelTimer);
     },300);
   }
 };
@@ -608,7 +615,6 @@ function openTagManager(){
       tagStatsStore(SUGGEST_TAGS);
       renderTagNav();
       openTagManager();
-      renderTagNav();
     };
   });
 }
@@ -677,6 +683,14 @@ function applyTagRenameLocal(map){
     }
   };
   visit(S.view); visit(S.tagView); visit(S.items);
+  const filtersBefore=JSON.stringify([TAG_FILTER,TAG_EXCLUDE]);
+  fix(TAG_FILTER); fix(TAG_EXCLUDE);
+  TAG_EXCLUDE=TAG_EXCLUDE.filter(tag=>!TAG_FILTER.includes(tag));
+  if(filtersBefore!==JSON.stringify([TAG_FILTER,TAG_EXCLUDE])){
+    renderChips();
+    setTagFilter([...TAG_FILTER]);
+  }
+  renderTagPanel();
   /* 注：S.dirs 只是子文件夹卡片 {name,path,n}，不带 items，无需遍历 */
   /* 大图正开着 → 重新渲染元数据面板（标签 chip 在其中；用当前已缓存的 meta，不重发请求） */
   if(typeof curItem==="function" && S.curMeta){

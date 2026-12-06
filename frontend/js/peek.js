@@ -153,9 +153,7 @@
   function stageImg(){
     const st = stageEl();
     if(!st) return null;
-    const im = st.querySelector("img");
-    if(!im || im.classList.contains("lb-ph")) return null;
-    return im;
+    return st.querySelector("img:not(.lb-ph)");
   }
   /* 当前能不能快查（不含「原图解码好没有」这一条，那条在 open/refresh 里单独说） */
   function allowed(){
@@ -388,8 +386,8 @@
     if(d !== hudD){ hudDim.textContent = d; hudD = d; }
 
     const bits = [];
-    const p = (srcImg && srcImg.dataset.source) || "";
-    const ext = (p.split(".").pop() || "").toUpperCase();
+    const item = typeof curItem==="function" ? curItem() : null;
+    const ext = (/\.([^.]+)$/.exec(item?.name||"")?.[1] || "").toUpperCase();
     if(ext && ext.length <= 5) bits.push(ext);
     try{
       const i = (typeof curItem === "function") ? curItem() : null;

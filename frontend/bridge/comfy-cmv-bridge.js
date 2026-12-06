@@ -98,8 +98,9 @@
   function ssGet(k) { try { return sessionStorage.getItem(k); } catch (e) { return null; } }
   function ssSet(k, v) { try { sessionStorage.setItem(k, v); } catch (e) {} }
 
+  var manualCmv = (localStorage.getItem('cmv.bridge.cmv') || '').replace(/\/+$/, '');
   var CFG = {
-    cmv: (localStorage.getItem('cmv.bridge.cmv') || '').replace(/\/+$/, ''),   // '' = 自动探测
+    cmv: manualCmv,
     token: localStorage.getItem('cmv.bridge.token') || '',
     interval: 1500,                    // 轮询间隔（毫秒）
     maxBackoff: 30000                  // CMV 不在线时的退避上限
@@ -121,7 +122,7 @@
   var TAG = '[cmv-bridge]';
   var CANDS = 12;                      // 探测范围：8765 起 12 个端口（CMV 被占用会自动后移）
 
-  var busy = false, fails = 0, timer = 0, warned = false, toutWarned = false;
+  var busy = false, probing = false, fails = 0, timer = 0, warned = false, toutWarned = false;
   // 去重与重试（V2.8.4 两阶段取件）：服务端取走件后会挂起等回执，失败会被放回队列重投，
   // 所以同一件可能被取到多次 —— 用 done 记住「已了结的（成功或已放弃）」，
   // 用 tries 限制失败重试次数。done 不设上限：键是整数、每条约几十字节，一个会话最多几千件。
@@ -169,10 +170,15 @@
   }
 
   function alive(base) {
-    return fetch(base + '/api/bridge/status', { cache: 'no-store' })
+    var ac = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    var to = ac ? setTimeout(function () { ac.abort(); }, PULL_TIMEOUT) : 0;
+    var opt = { cache: 'no-store' };
+    if (ac) opt.signal = ac.signal;
+    return fetch(base + '/api/bridge/status', opt)
       .then(function (r) { return r.json(); })
       .then(function (j) { return (j && j.ok) ? base : null; })
-      .catch(function () { return null; });
+      .catch(function () { return null; })
+      .finally(function () { if (to) clearTimeout(to); });
   }
 
   function scan(omit) {
@@ -189,18 +195,10 @@
 
   // CMV 端口可能因被占用而后移（8765 被占 → 8766 …），所以先试默认端口，
   // 不通再并发扫一遍。正常情况下只多一次请求。
+  var DEFAULT_CMV = 'http://127.0.0.1:8765';
   function probeHost() {
-    if (CFG.cmv) {                       // 手动指定（localStorage）时直接采用
-      window.__cmvBridgeUrl = CFG.cmv;
-      return Promise.resolve(CFG.cmv);
-    }
-    var base = 'http://127.0.0.1:8765';
-    return alive(base).then(function (hit) {
-      return hit || scan(base);
-    }).then(function (hit) {
-      CFG.cmv = hit || base;
-      window.__cmvBridgeUrl = CFG.cmv;
-      return CFG.cmv;
+    return alive(DEFAULT_CMV).then(function (hit) {
+      return hit || scan(DEFAULT_CMV);
     });
   }
 
@@ -447,7 +445,7 @@
     // ★ v1.5.0（P0-10）：busy=1 告诉服务端「本页正忙 / 正在载入」，此时不要跑
     //    abort 兜底回收 —— 载入是独立链路、不占取件循环，循环照常发空轮询；
     //    旧判据（同端口又来人 + 挂起超 12s）会把正在载入的件抢走重投 ⇒ 进画布两遍。
-    var b = (busy || loadingBusy()) ? '&busy=1' : '';
+    var b = loadingBusy() ? '&busy=1' : '';
     return CFG.cmv + '/api/pull?port=' + encodeURIComponent(PORT)
          + '&tab=' + encodeURIComponent(TAB) + b
          + (CFG.token ? '&token=' + encodeURIComponent(CFG.token) : '');
@@ -460,8 +458,35 @@
     return false;
   }
 
+  function scheduleTick(wait) {
+    clearTimeout(timer);
+    timer = setTimeout(tick, wait);
+  }
+
+  function startPolling(base, wait) {
+    CFG.cmv = base;
+    window.__cmvBridgeUrl = base;
+    log('已就绪：ComfyUI :' + PORT + ' ← ComfyMediaViewer ' + base
+        + '（标签页 ' + TAB + '）');
+    scheduleTick(wait);
+  }
+
+  function discoverCmv(wait) {
+    if (probing) return;
+    probing = true;
+    clearTimeout(timer);
+    CFG.cmv = '';
+    fails = 0;
+    probeHost().catch(function (e) {
+      log('地址探测失败，稍后重试', e && e.message);
+    }).then(function (base) {
+      probing = false;
+      startPolling(base || DEFAULT_CMV, wait);
+    });
+  }
+
   function tick() {
-    if (busy) return;
+    if (!CFG.cmv || busy || probing) return;
     busy = true;
     // 没有超时的话，CMV 卡死/断点时这个请求永不返回：busy 一直为真、心跳停摆、投递彻底卡死
     var ac = (typeof AbortController !== 'undefined') ? new AbortController() : null;
@@ -521,30 +546,30 @@
                 st ? ('HTTP ' + st) : '');
           }
         }
-        if (fails >= 6) { CFG.cmv = ''; probeHost(); }   // 地址可能变了，重探一次
       })
       .then(function () {
         if (to) clearTimeout(to);          // 成败都要收掉：否则已完成请求仍可能被 abort 打扰
         busy = false;
+        if (fails >= 6 && !manualCmv) {
+          discoverCmv(CFG.interval);
+          return;
+        }
         /* 退避：超时也计入（timeouts 已在上面封顶 3 ⇒ 1.5s→3s→6s→12s）。
            超时通常一轮就恢复（服务端已把件放回），不必像网络不通那样涨到 30s。 */
         var n = fails ? Math.min(fails, 6) : timeouts;
         var wait = n ? Math.min(CFG.interval * Math.pow(2, n), CFG.maxBackoff) : CFG.interval;
-        timer = setTimeout(tick, wait);
+        scheduleTick(wait);
       });
   }
 
   // 后台标签的定时器会被浏览器降频，切回来时立刻补一次，避免「要等一会儿才收到」
   document.addEventListener('visibilitychange', function () {
-    if (!document.hidden && !busy) {
+    if (!document.hidden && !busy && !probing && CFG.cmv) {
       clearTimeout(timer);
       tick();
     }
   });
 
-  probeHost().then(function () {
-    log('已就绪：ComfyUI :' + PORT + ' ← ComfyMediaViewer ' + CFG.cmv
-        + '（标签页 ' + TAB + '）');
-    setTimeout(tick, 300);
-  });
+  if (manualCmv) startPolling(manualCmv, 300);
+  else discoverCmv(300);
 })();

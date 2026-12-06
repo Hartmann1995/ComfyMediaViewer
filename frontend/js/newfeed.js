@@ -106,7 +106,7 @@
     /* 只在「普通浏览」里出现：收藏 / 最近 / 已标记 / 批量 / 单图 都各自有语义，
        在那里挂一个新图浮窗只会误导（那些视图的数据源根本不是当前目录）。 */
     const show = NF.fresh.length > 0 && !favMode && !libMode && !batchOn && !S.solo
-                 && document.body.dataset.view !== "cmp";
+                 && !document.getElementById("cmp")?.classList.contains("on");
     box.hidden = !show;
     if(!show) return;
 
@@ -338,7 +338,7 @@
 
   function canFollow(){
     return !favMode && !libMode && !batchOn && !S.solo
-      && document.body.dataset.view !== "cmp";
+      && !document.getElementById("cmp")?.classList.contains("on");
   }
 
   async function onDirChange(path){

@@ -312,8 +312,8 @@ body.solo #lbSolo{
   font-size:var(--fs-meta);line-height:1.7;white-space:nowrap;
 }
 body.solo #lbCat, body.solo #lbMark, body.solo #btnFav, body.solo #btnOpenFolder,
-body.solo #btnDel, body.solo #navL, body.solo #navR, body.solo #filmTgl,
-body.solo #lbFilm, body.solo #tagPanel{display:none !important}
+body.solo #btnDel, body.solo #tagPanel,
+body.solo:not(.solo-multi) :is(#navL,#navR,#filmTgl,#lbFilm){display:none !important}
 /* 顶栏「刷新」同理：单图看的是库外文件，刷新库目录没有意义 —— 留着就是个死按钮 */
 body.solo #btnRefresh{display:none !important}
 
