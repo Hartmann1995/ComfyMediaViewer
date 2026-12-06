@@ -70,6 +70,8 @@ dev/
 tests/*
 !tests/test_cmv_trash.py
 !tests/test_cmv_templates.py
+!tests/test_cmv_security_and_parsers.py
+!tests/test_cmv_frontend.cjs
 tools/
 _review/
 

@@ -16,19 +16,25 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: 安装运行依赖
+        run: python -m pip install -r requirements.txt
+
       - name: Python 语法编译
         run: >
           python -m py_compile
           server.py nsfw.py lora_links.py ws_client.py build_manual.py make_icon.py
 
       - name: 行为回归测试
+        env:
+          LOCALAPPDATA: ${{ runner.temp }}\cmv-python-tests
+          CMV_EXE_DIR: ${{ runner.temp }}\cmv-python-tests
         run: python -m unittest discover -s tests -p "test_cmv_*.py" -v
 
       - name: 前端脚本语法
         shell: bash
         run: |
           fail=0
-          for f in frontend/js/*.js tauri-app/frontend/*.js; do
+          for f in frontend/js/*.js frontend/bridge/*.js tauri-app/frontend/*.js; do
             echo "check $f"
             node --check "$f" || fail=1
           done
@@ -37,7 +43,15 @@ jobs:
       - name: 随包模型校验和
         shell: bash
         run: |
-          python -c "import hashlib,sys; g=hashlib.md5(open('models/nsfw/nsfwjs.onnx','rb').read()).hexdigest(); print('md5=' + g); sys.exit(0 if g == '8378845657f32646d1bcbda233249104' else 1)"
+          python -c "import hashlib,sys; g=hashlib.sha256(open('models/nsfw/nsfwjs.onnx','rb').read()).hexdigest(); print('sha256=' + g); sys.exit(0 if g == '510dce55edcd1cf8281cbe906dedb3f4963f8814bc1edfbd42d3bf261148df2d' else 1)"
+
+      - name: 前端交互回归
+        run: node --test tests/test_cmv_frontend.cjs
+
+      - name: Rust 桌面壳单元测试
+        env:
+          LOCALAPPDATA: ${{ runner.temp }}\cmv-rust-tests
+        run: cargo test --manifest-path tauri-app/src-tauri/Cargo.toml --locked
 
       - name: 构建必需文件
         shell: bash

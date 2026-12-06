@@ -1,5 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 import glob as _glob
+import numpy  # 验证当前构建环境可导入推理依赖
+import onnxruntime
 
 # 内容安全（NSFW，V2.12.5）：**引擎与模型都随包**（用户 2026-09-19 决策 1A + 3）。
 #   理由：这个程序是要发给别人用的 —— 让对方为了一个可选功能去联网下 10 MB 模型、
@@ -9,6 +11,7 @@ import glob as _glob
 #         ⇒ exe 从 14.5 MB 涨到 **约 60 MB**（打包前估算）；**实测 43.05 MB**（UPX 压完，V2.12.5 产物）。
 #   用 glob 而不是写死文件名：只放轻量档就只打轻量档，手动丢进来的精确档会自动带上。
 _nsfw_models = [(p, 'models/nsfw') for p in sorted(_glob.glob('models/nsfw/*.onnx'))]
+assert _nsfw_models, 'missing models/nsfw/*.onnx'
 
 # _MEI 残留自清（V2.12.6）：onefile 每次运行都会把资源解到 %TEMP%\_MEIxxxx，
 #   删它的动作握在 bootloader 父进程手里，只在「正常退出」后执行 —— 于是被强杀的
@@ -24,11 +27,8 @@ a = Analysis(
     pathex=[],
     binaries=[],
     datas=[('frontend', 'frontend'), ('app.ico', '.')] + _mei_marker + _nsfw_models,
-    # nsfw 是我们自己的模块；onnxruntime / numpy 由 nsfw.py 的顶层 import 自动被
-    # modulegraph 发现，不必列在这里 —— 列了反而会在「没装依赖」的构建机上直接失败。
-    # lora_links 情况相同（server.py 顶层 import），列出来只是把「必须在包里」写成显式断言，
-    # 免得哪天改成延迟 import 后静默丢掉。
-    hiddenimports=['ws_client', 'pystray', 'pystray._win32', 'nsfw', 'lora_links'],
+    hiddenimports=['ws_client', 'pystray', 'pystray._win32', 'nsfw', 'lora_links',
+                   'onnxruntime', 'numpy'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -70,8 +70,7 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
-    upx_exclude=[],
+    upx=False,
     runtime_tmpdir=None,
     console=False,
     icon='app.ico',
