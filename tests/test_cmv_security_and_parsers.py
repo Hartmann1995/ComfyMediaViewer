@@ -460,17 +460,19 @@ class OptionalDependencies(unittest.TestCase):
             (manager / "cache" / "model").mkdir(parents=True)
             (manager / "settings.json").write_text(
                 json.dumps({"active_library": "active", "libraries": {"active": []}}), encoding="utf-8")
+            alias_path = os.path.join(str(models), "..", "loras", model.name)
             for db, mid in ((manager / "cache" / "model" / "active.sqlite", 10),
                             (manager / "cache" / "model_cache.sqlite", 20)):
                 with sqlite3.connect(db) as connection:
                     connection.execute("CREATE TABLE models (model_type, file_path, modified, size, sha256, civitai_model_id, civitai_id)")
                     connection.executemany("INSERT INTO models VALUES (?, ?, ?, ?, ?, ?, ?)", [
                         ("lora", None, 0, 0, None, 999, None),
-                        ("lora", str(model), model.stat().st_mtime, model.stat().st_size, None, mid, None),
+                        ("lora", alias_path, model.stat().st_mtime, model.stat().st_size, None, mid, None),
                     ])
                 connection.close()
             with patch.dict(os.environ, {"LORA_MANAGER_SETTINGS_DIR": str(manager), "LOCALAPPDATA": directory}):
                 result = lora_links.Resolver()._resolve(model.name, None, root, root)
+            self.assertEqual(result.get("source"), "LoRA Manager")
             self.assertIn("/models/10", result["url"])
 
     def test_lora_cache_discards_corrupt_entries(self):

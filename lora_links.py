@@ -153,7 +153,11 @@ class Resolver:
                             rows = connection.execute("SELECT file_path, modified, size, sha256, civitai_model_id, civitai_id FROM models WHERE model_type IN ('lora','loras')").fetchall()
                             for path, modified, size, digest, mid, vid in rows:
                                 if isinstance(path, str) and path:
-                                    records.setdefault(os.path.normcase(os.path.abspath(path)), {
+                                    try:
+                                        resolved = str(Path(path).resolve())
+                                    except OSError:
+                                        resolved = os.path.abspath(path)
+                                    records.setdefault(os.path.normcase(resolved), {
                                         'modified': modified, 'size': size, 'sha256': digest,
                                         'civitai': {'modelId': mid, 'id': vid},
                                     })
