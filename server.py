@@ -2892,12 +2892,27 @@ def _latent_scale_size(nodes, last_sampler_id, source_size, num):
     return next(iter(known)) if len(known) == 1 else None
 
 
+def _lora_switch_value(v):
+    """归一化加载器的槽位开关；未识别的值返回 None。"""
+    if isinstance(v, float) and not math.isfinite(v):
+        return None
+    if isinstance(v, (int, float)):  # 包含 bool
+        return bool(v)
+    if isinstance(v, str):
+        key = v.strip().lower()
+        if key in ("false", "0", "off", "no"):
+            return False
+        if key in ("true", "1", "on", "yes"):
+            return True
+    return None
+
+
 def _entry_active(e: dict) -> bool:
-    """多槽位加载器条目的启用开关；无开关字段视为启用。"""
+    """多槽位加载器条目的启用开关；无可识别的开关字段视为启用。"""
     for k in ("active", "on", "enabled", "enable"):
-        v = e.get(k)
-        if isinstance(v, bool):
-            return v
+        active = _lora_switch_value(e.get(k))
+        if active is not None:
+            return active
     return True
 
 
@@ -3143,16 +3158,12 @@ def _lora_slot_on(inputs: dict, suffix: str) -> bool:
     """`lora_name_N` 这种槽位有没有配套开关、且是开着的。
 
     原生 LoraLoader 没有开关（键不存在 ⇒ 视为启用）；堆叠类节点会另写
-    `lora_switch_N` / `switch_N` / `enabled_N`（bool 或 "true"/"false" 字符串）。
-    旧实现完全不看它 ⇒ **关掉的槽位仍被报成生效**，与 2026-11-11 那次
-    「读出根本没有的 LoRA」是同一类错。只有明确的布尔才改变判定，认不出就按启用。
+    `lora_switch_N` / `switch_N` / `enabled_N`，使用和多槽位条目一样的开关值。
     """
     for key in ("lora_switch", "switch", "enabled", "lora_enabled"):
-        v = inputs.get(key + suffix)
-        if isinstance(v, bool):
-            return v
-        if isinstance(v, str) and v.strip().lower() in ("true", "false"):
-            return v.strip().lower() == "true"
+        active = _lora_switch_value(inputs.get(key + suffix))
+        if active is not None:
+            return active
     return True
 
 
@@ -3183,34 +3194,43 @@ def _lora_entries_from_loader(n, num_resolve=None, resolve_str=None):
     """
     i2 = _inp(n)
     out = []
+    # 已找到合法的槽位时，该来源就能判定实际启用项，包括全部关闭的情况。
+    has_slots = False
 
     lv = i2.get("loras")
     if isinstance(lv, dict):                      # LoraManager: {"__value__": [...]}
         lv = lv.get("__value__")
     if isinstance(lv, list):
         for e in lv:
-            if isinstance(e, dict) and isinstance(e.get("name"), str):
-                if not _entry_active(e):          # 跳过未启用的槽位
-                    continue
-                st = _strength_fmt(e.get("strength", e.get("strengthModel")))
-                out.append(e["name"] + (f" ({st:g})" if st is not None else ""))
-    if out:
+            if not isinstance(e, dict):
+                continue
+            name = e.get("name")
+            if not isinstance(name, str) or not _lora_name_real(name):
+                continue
+            has_slots = True
+            if not _entry_active(e):
+                continue
+            st = _strength_fmt(e.get("strength", e.get("strengthModel")))
+            out.append(name + (f" ({st:g})" if st is not None else ""))
+    if has_slots:
         return out
 
     for k, v in i2.items():                       # rgthree Power Lora Loader
         if (re.fullmatch(r"lora(_\d+)?", k) and isinstance(v, dict)
-                and isinstance(v.get("lora"), str)):
+                and isinstance(v.get("lora"), str) and _lora_name_real(v["lora"])):
+            has_slots = True
             if not _entry_active(v):
                 continue
             st = _strength_fmt(v.get("strength"))
             out.append(v["lora"] + (f" ({st:g})" if st is not None else ""))
-    if out:
+    if has_slots:
         return out
 
     for k, v in i2.items():                       # 常规格式: lora_name / lora_name_2
         if re.fullmatch(r"lora_name(_\d+)?", k) and isinstance(v, str):
             if not _lora_name_real(v):
                 continue
+            has_slots = True
             sfx = k[len("lora_name"):]
             if not _lora_slot_on(i2, sfx):
                 continue
@@ -3219,7 +3239,7 @@ def _lora_entries_from_loader(n, num_resolve=None, resolve_str=None):
             if st is None and num_resolve is not None:
                 st = _strength_fmt(num_resolve(raw, ("value", "float", "strength_model")))
             out.append(v + (f" ({st:g})" if st is not None else ""))
-    if out:
+    if has_slots:
         return out
 
     for k, v in i2.items():                       # 槽位表被 JSON.stringify 成字符串
@@ -3231,15 +3251,15 @@ def _lora_entries_from_loader(n, num_resolve=None, resolve_str=None):
         # 2026-11-08 实测 Anima_00126_：15 条里有 10 条是重复项。
         if _flat_key(k).startswith(("temp", "tmp", "draft", "pending")):
             continue
-        ents = _lora_entries_from_json(v)
-        if not ents:
-            continue
-        for e in ents:
+        for e in _lora_entries_from_json(v) or ():
+            if not _lora_name_real(e["name"]):
+                continue
+            has_slots = True
             if not _entry_active(e):
                 continue
             st = _entry_strength(e)
             out.append(e["name"] + (f" ({st:g})" if st is not None else ""))
-    if out:
+    if has_slots:
         return out
 
     # ---- 来源 5：LoRA 语法串（`<lora:名字:强度>`）-----------------------------
@@ -3251,6 +3271,9 @@ def _lora_entries_from_loader(n, num_resolve=None, resolve_str=None):
             continue
         txt = v if isinstance(v, str) else None
         if txt is None and isinstance(v, list) and resolve_str is not None:
+            key = k.lower()
+            if "stack" in key or key == "loras":
+                continue                      # _walk_nodes 会访问上游堆叠节点
             txt = resolve_str(v, k)               # 连线：PrimitiveStringMultiline.value
         if not isinstance(txt, str) or "<" not in txt:
             continue
@@ -3951,7 +3974,10 @@ def parse_comfy_prompt(obj: dict) -> dict:
         # 旧代码先兜底跟 `model` 走空，再跟 `av_latent` → 333 → `prompt` → 312
         # PrimitiveStringMultiline，最后在 `value` 上命中 —— 把正向提示词整段
         # 当成了「采样器」。采样器名只可能挂在名字类字段上，跟着数据流走必错。
+        skip_text = "text" in uinp and _is_lora_slot_node(_ct_key(up), uinp)
         for k in (key, "value", "string", "text", "sampler_name", "scheduler"):
+            if k == "text" and skip_text:
+                continue
             if k and k in uinp and uinp[k] is not None:
                 r = resolve_str(uinp[k], key, depth + 1)
                 if r:
@@ -3966,11 +3992,6 @@ def parse_comfy_prompt(obj: dict) -> dict:
             return None
         up = obj.get(node_ref[0])
         return _inp(up).get(key) if isinstance(up, dict) else None
-
-    seed = next((inp[k] for k in ("seed", "noise_seed", "seed_value")
-                 if inp.get(k) is not None), None)
-    if seed is None:                    # SamplerCustom*：种子在 noise 节点（RandomNoise.noise_seed）
-        seed = from_ref(inp.get("noise"), "noise_seed")
 
     def resolve_num(v, keys, depth=0):
         """数值输入（seed/steps/cfg）可能是连线引用，沿连线取真实数值。"""
@@ -3990,6 +4011,12 @@ def parse_comfy_prompt(obj: dict) -> dict:
         if not isinstance(up, dict):
             return None
         uinp = _inp(up)
+        if len(v) == 2 and type(v[1]) is int and (
+                "ksamplerconfig" in _ct_key(up) or {"steps_total", "refiner_step"} <= uinp.keys()):
+            outputs = ("steps_total", "refiner_step", "cfg")
+            if 0 <= v[1] < len(outputs):
+                return resolve_num(uinp.get(outputs[v[1]]), keys, depth + 1)
+            return None
         for k in keys:
             if k in uinp and uinp[k] is not None:
                 return resolve_num(uinp[k], keys, depth + 1)
@@ -4013,63 +4040,126 @@ def parse_comfy_prompt(obj: dict) -> dict:
             return False
         return all(32 <= ord(ch) < 127 for ch in t)
 
-    _sn_key = "sampler_name" if inp.get("sampler_name") is not None else "sampler"
-    for k_src, k_dst, num_keys in (
-            (_sn_key, "sampler", None), ("scheduler", "scheduler", None),
-            ("steps", "steps", ("steps", "steps_total", "value")),
-            ("cfg", "cfg", ("cfg", "value"))):
-        v = inp.get(k_src)
-        if v is None:
-            continue
-        if num_keys:
-            v = resolve_num(v, num_keys)
-        elif not isinstance(v, str):
-            v = resolve_str(v, k_src)   # 名称可能是连线引用，沿连线取真实字符串
-        if v is None or isinstance(v, (list, dict)):
-            continue
-        if k_dst in ("sampler", "scheduler") and not _name_ok(v):
-            continue
-        s[k_dst] = v
-    if not s.get("sampler"):
-        # SamplerCustom*：采样器名字挂在 sampler 引用的节点上（KSamplerSelect.sampler_name）
-        _sn = from_ref(inp.get("sampler"), "sampler_name")
-        if isinstance(_sn, str) and _name_ok(_sn):
-            s["sampler"] = _sn.strip()
-    if not s.get("sampler"):
-        # 再退一步：引用的节点本身没有名字类字段（MiniMaxH3MultiRateSamplerEXPT8 这类
-        # 多功能采样器，步数/速率各有自己的键），就把**节点类型**显示出来。
-        # 宁可显示「这是哪个采样节点」，也不要空白（会让人以为参数丢了）或提示词（错）。
-        _ref = inp.get("sampler")
-        _up = obj.get(_ref[0]) if (isinstance(_ref, list) and _ref
-                                   and isinstance(_ref[0], str)) else None
-        if isinstance(_up, dict):
-            _ct = _ct_key(_up)
-            if "sampler" in _ct and isinstance(_up.get("class_type"), str):
-                s["sampler"] = _up["class_type"].strip()
-    if seed is not None:
-        seed = resolve_num(seed, ("seed", "value", "noise_seed"))
-    if seed is not None:
-        s["seed"] = seed
-
-    # G2（2026-12-01）：**重绘幅度**。图片里一直有，但旧版只用它来判断「这是不是
-    # 真采样节点」（3803 / 4548 那两处），从不落到 `s` —— 于是 i2i 图看不出重绘强度，
-    # 回传时也补不回模板（_apply_parsed 的 wv[6]）。t2i 恒为 1，前端按「≠1 才显示」
-    # 处理，不占版面。
-    _dn = inp.get("denoise")
-    if _dn is not None:
-        _dn = resolve_num(_dn, ("denoise", "value"))
-        if isinstance(_dn, (int, float)) and not isinstance(_dn, bool):
-            s["denoise"] = round(float(_dn), 4)
-
     def _sampling_window(inputs):
         out = {}
         for key in ("start_at_step", "end_at_step"):
-            value = _num(resolve_num(inputs.get(key), (key, "value")), as_int=True)
+            keys = (key, "refiner_step", "value", "int", "number", "Number")
+            value = _num(resolve_num(inputs.get(key), keys), as_int=True)
             if value is not None:
                 out[key] = value
         return out
 
-    s.update(_sampling_window(inp))
+    def _sigmas_params(link, out):
+        """回溯自定义采样器的 sigma 链，补齐调度器和分段参数。"""
+        seen, splits = set(), []
+        for _ in range(8):
+            if not (isinstance(link, list) and len(link) == 2 and isinstance(link[0], str)
+                    and type(link[1]) is int and link[0] not in seen):
+                return
+            nid, slot = link
+            up = obj.get(nid)
+            if not isinstance(up, dict):
+                return
+            seen.add(nid)
+            uinp = _inp(up)
+            ct = _ct_key(up)
+            if ct in ("splitsigmas", "splitsigmasdenoise"):
+                if slot not in (0, 1):
+                    return
+                if ct == "splitsigmas":
+                    step = _num(resolve_num(uinp.get("step"), ("step", "refiner_step", "value",
+                                                               "int", "number", "Number")), as_int=True)
+                    splits.append((slot, step, None))
+                else:
+                    denoise = _num(resolve_num(uinp.get("denoise"), ("denoise", "value")))
+                    if denoise is not None:
+                        out.setdefault("denoise", round(denoise, 4))
+                    splits.append((slot, None, denoise))
+                link = uinp.get("sigmas")
+                continue
+            if "scheduler" in ct:
+                scheduler = resolve_str(uinp.get("scheduler"), "scheduler")
+                if _name_ok(scheduler):
+                    out.setdefault("scheduler", scheduler)
+                steps = resolve_num(uinp.get("steps"), ("steps", "steps_total", "value"))
+                if steps is not None:
+                    out.setdefault("steps", steps)
+                denoise = _num(resolve_num(uinp.get("denoise"), ("denoise", "value")))
+                if denoise is not None:
+                    out.setdefault("denoise", round(denoise, 4))
+            break
+        else:
+            return
+        if not splits:
+            return
+
+        # SplitSigmas 的 step 以输入 sigma 序列为基准。先应用最上游的切分，
+        # 后续切分才可用上一段的起点还原成整条调度链上的步数。
+        start, end = 0, _num(out.get("steps"), as_int=True)
+        for slot, step, denoise in reversed(splits):
+            if denoise is not None and end is not None and 0 < denoise <= 1:
+                step = end - start - round((end - start) * denoise)
+            if step is None or step < 0:
+                return
+            boundary = start + step
+            if end is not None:
+                boundary = min(boundary, end)
+            if slot == 0:
+                end = boundary
+            else:
+                start = boundary
+        out.setdefault("start_at_step", start)
+        if end is not None:
+            out.setdefault("end_at_step", end)
+
+    def _sampling_params(inputs):
+        """整图摘要与逐段参数共用同一套采样节点解析。"""
+        out = _sampling_window(inputs)
+        sampler_key = "sampler_name" if inputs.get("sampler_name") is not None else "sampler"
+        sampler = resolve_str(inputs.get(sampler_key), sampler_key)
+        if not _name_ok(sampler):
+            sampler = from_ref(inputs.get("sampler"), "sampler_name")
+        if _name_ok(sampler):
+            out["sampler"] = sampler.strip()
+        else:
+            # 某些自定义 sampler 对象没有名称字段，使用节点类型作为可辨认的名称。
+            sampler_ref = inputs.get("sampler")
+            if isinstance(sampler_ref, list) and sampler_ref and isinstance(sampler_ref[0], str):
+                up = obj.get(sampler_ref[0])
+                if isinstance(up, dict) and "sampler" in _ct_key(up):
+                    class_type = up.get("class_type")
+                    if isinstance(class_type, str):
+                        out["sampler"] = class_type.strip()
+        scheduler = resolve_str(inputs.get("scheduler"), "scheduler")
+        if _name_ok(scheduler):
+            out["scheduler"] = scheduler
+
+        seed_keys = ("seed", "noise_seed", "seed_value")
+        seed = next((inputs[k] for k in seed_keys if inputs.get(k) is not None), None)
+        if seed is None:
+            seed = from_ref(inputs.get("noise"), "noise_seed")
+        cfg = inputs.get("cfg")
+        if cfg is None:
+            guider = inputs.get("guider")
+            cfg = from_ref(guider, "cfg")
+            if cfg is None:
+                cfg = from_ref(guider, "cfg_conds")
+        for key, value, keys in (
+                ("steps", inputs.get("steps"), ("steps", "steps_total", "value")),
+                ("cfg", cfg, ("cfg", "cfg_conds", "value")),
+                ("seed", seed, seed_keys + ("value",))):
+            number = resolve_num(value, keys)
+            if number is not None:
+                out[key] = number
+        denoise = _num(resolve_num(inputs.get("denoise"), ("denoise", "value")))
+        if denoise is not None:
+            out["denoise"] = round(denoise, 4)
+        if inputs.get("sigmas") is not None:
+            _sigmas_params(inputs["sigmas"], out)
+        return out
+
+    main_sampling = _sampling_params(inp)
+    s.update(main_sampling)
 
     def ref(k):
         v = inp.get(k)
@@ -4548,12 +4638,8 @@ def parse_comfy_prompt(obj: dict) -> dict:
             ct = _ct_key(n)
             i2 = _inp(n)
             if "lora" in ct and "trigger" not in ct:
-                # 四条来源分支已抽到模块级 `_lora_entries_from_loader`（跨段补齐要复用），
-                # 这里只负责接到 `loras` 上；强度是连线引用时用 resolve_num 解出数值。
-                # 2026-11-25：多传 resolve_str —— LoRA 语法串槽位（`lora_syntax`）常是
-                # 连线到 PrimitiveStringMultiline，不给这个就只能读字面量。
                 for _t in _lora_entries_from_loader(n, resolve_num, resolve_str):
-                    loras.append(_t)
+                    _lora_add(loras, _t)
             elif "checkpointloader" in ct and isinstance(i2.get("ckpt_name"), str):
                 ckpt.append(i2["ckpt_name"])
             elif "unetloader" in ct and isinstance(i2.get("unet_name"), str):
@@ -4582,12 +4668,9 @@ def parse_comfy_prompt(obj: dict) -> dict:
     # 口径（与前端约定）：
     #   · `s["model"]` **语义不变**，仍是第一段 —— 筛选下拉 / 出图统计 / 搜索索引 / 导出
     #     全都依赖它，改了会让全库统计口径漂移。
-    #   · 新增 `s["models"] = [{name, stage, sampler?, scheduler?, steps?, cfg?, seed?, w?, h?}]`：
-    #     stage 从 1 起，按「主采样器在前、其余按节点出现顺序」排；**同一模型只留首次出现**。
-    #   · **只有 ≥2 条不同模型时才写这个字段**：单模型图（全库绝大多数）一个字节都不多，
-    #     前端「维持现状」那条分支也就不需要额外判空。
-    #   · 每段参数是**该段采样器节点自己的**，取不到就不写那个键（前端显示 —）。
-    #     顶层 `sampler/steps/cfg/seed` 仍是主采样器那一份，语义不变。
+    #   · 至少有两个采样器节点才写 `s["models"]`。段号从 1 起，主采样器排在首位，
+    #     其余按上面的采样器顺序追加。同一个模型文件可以用于多个采样段。
+    #   · 每段仅写可解析的采样参数（含步段）。顶层仍使用主采样器的参数。
     #   · `w/h` 是该段采样时的 latent 尺寸（int，由下面潜变量块补写）——两段 hires 流里
     #     第一段 1216×832、第二段 1824×1248，**不能用一个 size 代表全图**。
     def _sampler_model(n):
@@ -4615,62 +4698,6 @@ def parse_comfy_prompt(obj: dict) -> dict:
         # got[0] = 离采样器最近的那个 loader（DFS 先走 model 分支）—— 那才是这一段
         # 实际吃进去的权重；再往上游的 base 模型只算「用来拼的原料」。
         return next((x for x in got if x), None)
-
-    def _stage_params(n):
-        """某一段采样器节点上的 sampler/scheduler/steps/cfg/seed（取不到就不写该键）。
-
-        ⚠️ 与顶层那份取值逻辑**同源但不复用**：顶层写的是 `s[...]`（整图口径），这里要
-           按段各取一份。字段拼写差异这里必须再认一遍 —— KSamplerAdvanced 的种子是
-           `noise_seed`、SamplerCustom 的种子在 noise 节点的 `noise_seed` 上、
-           自定义采样器的名字键是 `sampler`（不是 `sampler_name`）。
-        """
-        if not isinstance(n, dict):
-            return {}
-        i2 = _inp(n)
-        o = {}
-        _nk = "sampler_name" if i2.get("sampler_name") is not None else "sampler"
-        _v = i2.get(_nk)
-        if _v is not None:
-            if not isinstance(_v, str):
-                _v = resolve_str(_v, _nk)      # 名字可能是连线引用（选择器 / To String）
-            if isinstance(_v, str) and _v.strip():
-                o["sampler"] = _v.strip()
-        if not o.get("sampler"):
-            _sn = from_ref(i2.get("sampler"), "sampler_name")
-            if isinstance(_sn, str) and _sn.strip():
-                o["sampler"] = _sn.strip()
-        _sc = i2.get("scheduler")
-        if _sc is not None:
-            if not isinstance(_sc, str):
-                _sc = resolve_str(_sc, "scheduler")
-            if isinstance(_sc, str) and _sc.strip():
-                o["scheduler"] = _sc.strip()
-        for _k, _keys in (("steps", ("steps", "steps_total", "value")),
-                          ("cfg", ("cfg", "value"))):
-            _x = i2.get(_k)
-            if _x is None:
-                continue
-            _x = resolve_num(_x, _keys)
-            if isinstance(_x, (int, float)) and not isinstance(_x, bool):
-                o[_k] = _x
-        _sd = next((i2[k] for k in ("seed", "noise_seed", "seed_value")
-                    if i2.get(k) is not None), None)
-        if _sd is None:                    # SamplerCustom*：种子在 noise 节点上
-            _sd = from_ref(i2.get("noise"), "noise_seed")
-        if _sd is not None:
-            _sd = resolve_num(_sd, ("seed", "noise_seed", "seed_value", "value"))
-        if isinstance(_sd, (int, float)) and not isinstance(_sd, bool):
-            o["seed"] = int(_sd)
-        # G2/G3（2026-12-01）：每段的**重绘幅度**。hires 第二段常态是 0.4~0.6，
-        # 只显示步数不显示 denoise，等于把「这一段改了多少」藏起来。
-        _dn2 = i2.get("denoise")
-        if _dn2 is not None:
-            _dn2 = resolve_num(_dn2, ("denoise", "value"))
-            if isinstance(_dn2, (int, float)) and not isinstance(_dn2, bool):
-                o["denoise"] = round(float(_dn2), 4)
-        # KSamplerAdvanced 没有 denoise，用「从第几步到第几步」表达同样的意思。
-        o.update(_sampling_window(i2))
-        return o
 
     if s.get("model") or len(ordered_ids) > 1:
         _seq, _seg_seen = [], set()
@@ -4703,14 +4730,7 @@ def parse_comfy_prompt(obj: dict) -> dict:
             _out = []
             for _i, (_nm, _nd) in enumerate(_seq):
                 _e = {"name": _nm, "stage": _i + 1}
-                _p = _stage_params(_nd)
-                if _nd is ks:
-                    # 第一段补顶层那份：两条路取自同一个节点，这里只是防「_stage_params
-                    # 的某条分支没覆盖到」时第一段反而比顶层更空（显示上会很怪）。
-                    for _k in ("sampler", "scheduler", "steps", "cfg", "seed", "denoise"):
-                        if _k not in _p and s.get(_k) is not None:
-                            _p[_k] = s[_k]
-                _e.update(_p)
+                _e.update(main_sampling if _nd is ks else _sampling_params(_inp(_nd)))
                 _out.append(_e)
             s["models"] = _out
 

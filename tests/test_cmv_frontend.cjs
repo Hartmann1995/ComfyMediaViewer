@@ -11,6 +11,66 @@ function section(text, from, to) {
   return text.slice(start, end);
 }
 
+function metaViewer() {
+  const meta = {innerHTML:"", querySelectorAll:()=>[]};
+  const button = {style:{}, dataset:{}};
+  let skin;
+  const context = vm.createContext({
+    meta, $:()=>button, fmtSize:String, fmtTime:String,
+    document:{documentElement:{getAttribute:()=>skin}},
+    bindLoraLinks:()=>{}, setIcoLabel:()=>{}, mvLbSyncCopy:()=>{},
+  });
+  vm.runInContext(section(source("frontend/js/viewer.js"),
+    "function esc(s)", "/* ---------------- 缩放"), context);
+  return {
+    needSplit:context.metaNeedStageSplit,
+    render:(name, parsed)=>{
+      skin = name;
+      context.renderMeta({parsed}, {type:"image", size:10, mtime:0});
+      return meta.innerHTML;
+    },
+  };
+}
+
+test("sampling panel splits distinct windows, sizes and partially missing stage data", () => {
+  const {needSplit, render} = metaViewer();
+  const params = {sampler:"er_sde", scheduler:"normal", steps:40, cfg:4, seed:123};
+  const first = {name:"base", stage:1, ...params};
+  const second = {name:"refiner", stage:2, ...params};
+  assert.equal(needSplit([{...first, start_at_step:0, end_at_step:20},
+    {...second, start_at_step:20, end_at_step:40}]), true);
+  assert.equal(needSplit([{w:1536,h:1024},{w:2304,h:1536}]), true);
+  assert.equal(needSplit([first,{name:"refiner",stage:2}]), true);
+  assert.equal(needSplit([{name:"base",stage:1},{name:"refiner",stage:2}]), false);
+  assert.equal(needSplit([first,second]), false);
+  assert.equal(needSplit([{...first, start_at_step:0, end_at_step:40},
+    {...second, start_at_step:0, end_at_step:10000}]), false);
+  for (const skin of ["darkroom","classic"]) {
+    const html = render(skin, {...params, models:[first,{name:"refiner",stage:2}]});
+    assert.match(html, /采样链路/);
+    assert.match(html, />—<\//);
+  }
+});
+
+test("both skins show partial windows and retain the original end step in a tooltip", () => {
+  const {render} = metaViewer();
+  const params = {sampler:"er_sde", scheduler:"normal", steps:40, cfg:4, seed:123};
+  const first = {name:"base", stage:1, ...params, start_at_step:0, end_at_step:20};
+  const second = {name:"refiner", stage:2, ...params, start_at_step:20, end_at_step:10000};
+  for (const skin of ["darkroom","classic"]) {
+    const html = render(skin, {...params, models:[first,second]});
+    assert.match(html, /采样链路/);
+    assert.match(html, /步段 0→20/);
+    assert.match(html, /data-tip="end_at_step = 10000"[^>]*>步段 20→40/);
+    assert.doesNotMatch(html, /→10000/);
+    const symmetric = render(skin, {...params, models:[first,{...second,start_at_step:0}]});
+    assert.match(symmetric, /步段 0→40/);
+    assert.doesNotMatch(render(skin, {...params, start_at_step:0, end_at_step:40}), /步段/);
+    assert.match(render(skin, {...params, start_at_step:20, end_at_step:40}), /20→40/);
+    assert.match(render(skin, {...params, start_at_step:20}), /20→—/);
+  }
+});
+
 test("marked status filters use both the item's state and MARK_MAP", () => {
   const code = section(source("frontend/js/filters.js"),
     '  if(libMode==="marked"){\n    const ms=', '  /* P0-8 之二');

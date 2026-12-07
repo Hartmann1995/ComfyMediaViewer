@@ -936,14 +936,42 @@ function metaFold(title, txt, showCount, kind){
 }
 
 /* 单段 / 多段采样流水卡：统一为同一套发丝线分段卡视觉语言。
-   数据：parsed.models = [{name, stage, sampler?, scheduler?, steps?, cfg?, seed?, denoise?, w?, h?}]，
+   parsed.models 的每段含模型名、段号和可选的采样参数、步段、尺寸。
    后端只在 ≥2 段时写入；多段各段参数不同时走 metaStageFlow，共享参数时走 metaModelBox + metaSamplingBody，
    单段直接走 metaSamplingBody。 */
+const metaStageFields=["sampler","scheduler","steps","cfg","seed","denoise"];
+function metaStepWindow(o, forceShow=false){
+  if(o.start_at_step==null && o.end_at_step==null) return null;
+  const start=Number(o.start_at_step??0);
+  const rawEnd=o.end_at_step==null?null:Number(o.end_at_step);
+  const total=o.steps==null?null:Number(o.steps);
+  if(!Number.isFinite(start) || (rawEnd!=null && !Number.isFinite(rawEnd))) return null;
+  const hasTotal=Number.isFinite(total);
+  const partial=start>0 || (rawEnd!=null && (!hasTotal || rawEnd<total));
+  if(!forceShow && !partial) return null;
+  const end=rawEnd!=null && hasTotal?Math.min(rawEnd,total):rawEnd;
+  return {start,end,text:start+"→"+(end??"—"),tip:end!==rawEnd?"end_at_step = "+rawEnd:""};
+}
+function metaStageSize(o){
+  return o.w&&o.h?o.w+"×"+o.h:"";
+}
 function metaStageHas(o){
-  return ["sampler","scheduler","steps","cfg","seed","denoise"].some(k=>o[k]!=null && o[k]!=="");
+  return metaStageFields.some(k=>o[k]!=null && o[k]!=="")
+    || !!(metaStepWindow(o,true) || metaStageSize(o));
 }
 function metaStageSig(o){
-  return ["sampler","scheduler","steps","cfg","seed","denoise"].map(k=>o[k]==null?"":o[k]).join("\u0001");
+  const win=metaStepWindow(o,true);
+  return [...metaStageFields.map(k=>o[k]??""),win?.start??"",win?.end??"",metaStageSize(o)].join("\u0001");
+}
+function metaNeedStageSplit(stages){
+  if(!stages || stages.length<2) return false;
+  const withParams=stages.filter(metaStageHas).length;
+  return withParams>0 && (withParams<stages.length || new Set(stages.map(metaStageSig)).size>1);
+}
+
+function metaStepWindowLabel(win, cls="", prefix=""){
+  return '<span'+(cls?' class="'+cls+'"':'')+(win.tip?' data-tip="'+esc(win.tip)+'"':'')+'>'
+    +prefix+esc(win.text)+'</span>';
 }
 
 function normDim(s){
@@ -967,6 +995,8 @@ function metaSamplingBody(P, opts){
     tags.push('<span class="st-tag cpv" data-tip="点击复制" data-cp="'+esc(szTxt)+'">'+esc(szTxt)+'</span>');
   }
   if(P.denoise!=null && Number(P.denoise)!==1) tags.push('<span class="st-tag st-dn">重绘 '+esc(String(P.denoise))+'</span>');
+  const win=metaStepWindow(P);
+  if(win) tags.push(metaStepWindowLabel(win,"st-tag st-win","步段 "));
   if(P.guidance!=null) tags.push('<span class="st-tag">Guidance '+esc(String(P.guidance))+'</span>');
   if(P.clip_skip!=null) tags.push('<span class="st-tag">CLIP '+esc(String(P.clip_skip))+'</span>');
   const hasSeed=P.seed!=null && P.seed!=="";
@@ -1023,8 +1053,12 @@ function metaModelBox(list, hash, sharedItemHtml){
    （模型 / 采样器 / 步数 · CFG / 种子）+ 可选尺寸/重绘微标行。
    和单段卡用同一套 .st-kvgrid ⇒ 面板里不管几段，标签都落在同一条竖线上。 */
 function metaStageFlow(list, hash, ambiguous){
-  const sizes=list.map(o=>(o.w&&o.h)?(o.w+"×"+o.h):"");
-  const showSize=new Set(sizes.filter(Boolean)).size>1;
+  const sizes=list.map(metaStageSize);
+  const showSize=new Set(sizes).size>1;
+  const showWindow=list.some(o=>metaStepWindow(o));
+  const hasSteps=list.some(o=>o.steps!=null);
+  const hasCfg=list.some(o=>o.cfg!=null);
+  const hasSeed=list.some(o=>o.seed!=null && o.seed!=="");
   const cell=v=>(v==null||v==="")?"—":String(v);
   /* 每段也用单段卡那套「标签 + 值」网格（标签列定宽、值同一竖线起排）：
      段号从「和模型名挤在一行」改为独立段头 —— 徽章不再把长模型名压窄。 */
@@ -1036,25 +1070,27 @@ function metaStageFlow(list, hash, ambiguous){
     const hasDn=o.denoise!=null && o.denoise!=="" && Number(o.denoise)!==1;
     const sz=showSize && sizes[i] ? '<span class="st-tag">'+esc(sizes[i])+'</span>' : "";
     const dn=hasDn ? '<span class="st-tag st-dn">重绘 '+esc(String(o.denoise))+'</span>' : "";
+    const win=showWindow?metaStepWindow(o,true):null;
+    const windowTag=win?metaStepWindowLabel(win,"st-tag st-win","步段 "):"";
     const hs=(i===0&&hash) ? '<span class="hs">'+esc(hash)+'</span>' : "";
     const sd=cell(o.seed);
     const seg=String(o.stage||i+1);
-    const hasTags=!!(sz||dn);
+    const tags=sz+dn+windowTag;
     let rows=kv("模型",
       '<b class="val"><span class="nm cpv" data-tip="'+esc(nm+(i===0&&hash?" ("+hash+")":""))+'（点击复制）"'
         +' data-cp="'+cpNm+'">'+esc(nm||"—")+'</span>'+hs+'</b>', true);
     rows+=kv("采样器", sp
       ? '<b class="sp cpv" data-tip="'+esc(sp)+'（点击复制）" data-cp="'+esc(sp)+'">'+esc(sp)+'</b>'
       : '<b>—</b>', true);
-    if(o.steps!=null) rows+=kv("步数", '<b>'+esc(cell(o.steps))+'</b>');
-    if(o.cfg!=null) rows+=kv("CFG", '<b>'+esc(cell(o.cfg))+'</b>');
-    if(sd!=="—") rows+=kv("种子",
-      '<b class="sd cpv" data-tip="点击复制种子" data-cp="'+esc(sd)+'">'+esc(sd)+'</b>', true);
+    if(hasSteps) rows+=kv("步数", '<b>'+esc(cell(o.steps))+'</b>');
+    if(hasCfg) rows+=kv("CFG", '<b>'+esc(cell(o.cfg))+'</b>');
+    if(hasSeed) rows+=kv("种子", sd==="—" ? '<b>—</b>'
+      : '<b class="sd cpv" data-tip="点击复制种子" data-cp="'+esc(sd)+'">'+esc(sd)+'</b>', true);
     return '<div class="st-item st-c'+(i%4)+'">'
       +'<div class="st-top st-seghd"><span class="sno">'+esc(seg)+'</span>'
         +'<span class="st-seglbl">第 '+esc(seg)+' 段</span></div>'
       +'<div class="st-kvgrid">'+rows+'</div>'
-      +(hasTags?'<div class="st-tags">'+sz+dn+'</div>':'')
+      +(tags?'<div class="st-tags">'+tags+'</div>':'')
       +'</div>';
   }).join("");
   return '<div class="sgtab st-flow"><div class="lh"><span>'
@@ -1271,12 +1307,7 @@ function renderMetaDarkroom(j,it){
   if(P){
     const MDLS=P.models||[];
     const STAGES=MDLS.length>1?MDLS:null;
-    let needTable=false;
-    if(STAGES){
-      const withP=STAGES.filter(metaStageHas);
-      needTable = withP.length>=2
-        && (withP.length<STAGES.length || new Set(STAGES.map(metaStageSig)).size>1);
-    }
+    const needTable=metaNeedStageSplit(STAGES);
     const ovDim=(it.type==="image"&&m.IHDR)?m.IHDR:"";
     const hasUp=!!(P.size&&P.size_out&&normDim(P.size_out)!==normDim(P.size));
     /* 总览已展示与 IHDR 相同的尺寸时不再重复，仅在有放大过程或与文件尺寸不一致（如视频/裁切）时补充显示 */
@@ -1412,7 +1443,7 @@ function legacyMetaModelBox(list, hash){
 }
 
 function legacyMetaSampTable(list, ambiguous){
-  const sizes=list.map(o=>(o.w&&o.h)?(o.w+"×"+o.h):"");
+  const sizes=list.map(metaStageSize);
   const sizeCol=new Set(sizes).size>1;
   const cell=v=>(v==null||v==="")?"—":String(v);
   const head='<div class="sgr head"><span></span><span>采样器</span>'
@@ -1430,15 +1461,19 @@ function legacyMetaSampTable(list, ambiguous){
       +'<span class="sd cpv" data-tip="点击复制" data-cp="'+esc(cell(o.seed))+'">'
         +esc(cell(o.seed))+'</span></div>';
   }).join("");
-  /* G2/G3（2026-12-01）：denoise **不进列**。面板内容宽约 300px，现在已经是
-     5~6 列（带尺寸时 6 列，采样器列只剩 ~92px），再加一列会把采样器名挤成省略号。
-     改成表下一行窄注，只列 denoise≠1 的段 —— hires 第二段 0.55 这类信息不丢，
-     而 t2i 图（全段 denoise=1）一个像素都不变。 */
-  const _dns = list.map((o,i)=>({i:i+1,v:o.denoise}))
-    .filter(o=>o.v!=null && o.v!=="" && Number(o.v)!==1);
-  const note = _dns.length
-    ? '<div class="sgnote">'+_dns.map(o=>'第 '+o.i+' 段 重绘 '+esc(String(o.v))).join(' · ')+'</div>'
-    : "";
+  /* 步段和重绘幅度使用表下窄注，给采样器列留出宽度。 */
+  const showWindow=list.some(o=>metaStepWindow(o));
+  const notes=list.flatMap((o,i)=>{
+    const stage='第 '+esc(String(o.stage||i+1))+' 段 ';
+    const parts=[];
+    const win=showWindow?metaStepWindow(o,true):null;
+    if(win) parts.push(stage+metaStepWindowLabel(win,"","步段 "));
+    if(o.denoise!=null && o.denoise!=="" && Number(o.denoise)!==1){
+      parts.push(stage+'重绘 '+esc(String(o.denoise)));
+    }
+    return parts;
+  });
+  const note=notes.length?'<div class="sgnote">'+notes.join(' · ')+'</div>':"";
   return '<div class="sgtab'+(sizeCol?" v1":"")+'"><div class="lh"><span>'
     +(ambiguous?"采样节点（顺序未确定）":"采样链路")+'</span></div>'
     +head+body+'</div>'+note;
@@ -1500,15 +1535,7 @@ function renderMetaClassic(j,it){
        拿到的是 undefined，走的分支与旧版完全一致。 */
     const MDLS=P.models||[];
     const STAGES=MDLS.length>1?MDLS:null;
-    /* 出不出采样表，三条：① 至少两段读到了参数（否则没得比）；
-       ② 每段都读到了 ⇒ 四者签名全等就**不出表**（沿用字段表那四行，外观不变）；
-       ③ 只要有一段读不到 ⇒ 出表（缺的显示 —），因为「不显示」会被读成「和第一段一样」。 */
-    let needTable=false;
-    if(STAGES){
-      const withP=STAGES.filter(metaStageHas);
-      needTable = withP.length>=2
-        && (withP.length<STAGES.length || new Set(STAGES.map(metaStageSig)).size>1);
-    }
+    const needTable=metaNeedStageSplit(STAGES);
     if(P.model && !STAGES){
       const full=P.model+(P.model_hash?` (${P.model_hash})`:"");
       rows.push(["模型", full,
@@ -1524,6 +1551,8 @@ function renderMetaClassic(j,it){
       if(P.steps!=null) rows.push(["步数",P.steps]);
       if(P.cfg!=null) rows.push(["CFG",P.cfg]);
       if(P.seed!=null) rows.push(["Seed",P.seed]);
+      const win=metaStepWindow(P);
+      if(win) rows.push(["步段",win.text,metaStepWindowLabel(win)]);
       /* G2（2026-12-01）：重绘幅度只在 i2i（≠1）时出现 —— t2i 恒为 1，显示出来
          只是噪音；多段图这一段由表格下的窄注承载（各段各自的值），因为顶层的
          P.denoise 只代表主采样器那一段。 */

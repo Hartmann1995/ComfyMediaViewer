@@ -1922,10 +1922,11 @@ html[data-skin="darkroom"] #meta .st-list{
   background:var(--panel);
 }
 html[data-skin="darkroom"] #meta .a1row{
-  display:flex;
+  display:grid;
+  grid-template-columns:calc(44px*var(--fsx)) minmax(0,1fr) auto;
   align-items:center;
-  gap:var(--sp-2);
-  padding:calc(6px*var(--fsx)) calc(9px*var(--fsx));
+  column-gap:calc(8px*var(--fsx));
+  padding:calc(6px*var(--fsx)) calc(10px*var(--fsx));
   border-bottom:1px solid var(--hairline);
   transition:background-color var(--dur-fast) var(--ease-std);
 }
@@ -1993,9 +1994,9 @@ html[data-skin="darkroom"] #meta .st-c3 .sno{
   color:var(--tg-purple-tx);
 }
 html[data-skin="darkroom"] #meta .mbx .nm{
-  flex:1;
   min-width:0;
-  font-size:var(--fs-sm);
+  font-family:var(--mono);
+  font-size:var(--fs-meta);
   font-weight:var(--fw-semi);
   color:var(--tx);
   cursor:copy;

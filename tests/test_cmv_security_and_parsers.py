@@ -414,6 +414,158 @@ class Parsers(unittest.TestCase):
         self.assertEqual(multi["widgets_values"], [{"lora": "keep"}, {}])
         self.assertEqual(single["widgets_values"], ["new.safetensors", 0.8, 0.3])
 
+    def test_loramanager_shared_stacker_only_counts_enabled_loras_in_both_stages(self):
+        def node(kind, **inputs):
+            return {"class_type": kind, "inputs": inputs}
+
+        slots = [{"name": f"lora-{i}.safetensors", "strength": 0.75, "active": i < 5}
+                 for i in range(9)]
+        stack_text = " ".join(f"<lora:lora-{i}:0.75>" for i in range(9))
+        graph = {
+            "1": node("UNETLoader", unet_name="base.safetensors"),
+            "2": node("UNETLoader", unet_name="refiner.safetensors"),
+            "3": node("Lora Stacker (LoraManager)", loras={"__value__": slots}, text=stack_text),
+            "4": node("Lora Loader (LoraManager)", model=["1", 0],
+                      loras={"__value__": []}, lora_stack=["3", 0]),
+            "5": node("Lora Loader (LoraManager)", model=["2", 0],
+                      loras={"__value__": []}, lora_stack=["3", 0]),
+            "6": node("KSampler", model=["4", 0], steps=40),
+            "7": node("KSampler", model=["5", 0], steps=40, latent_image=["6", 0]),
+        }
+        expected = [f"lora-{i}.safetensors (0.75)" for i in range(5)]
+        parsed = server.parse_comfy_prompt(graph)
+        self.assertEqual(parsed["loras"], expected)
+        self.assertEqual([stage["loras"] for stage in parsed["models"]], [expected, expected])
+
+        # 非堆叠输入名也不能读取上游槽位节点的 text 快照。
+        graph["4"]["inputs"]["lora_syntax"] = ["3", 0]
+        parsed = server.parse_comfy_prompt(graph)
+        self.assertEqual(parsed["loras"], expected)
+        self.assertEqual([stage["loras"] for stage in parsed["models"]], [expected, expected])
+
+        # 主模型链同时从加载器和堆叠节点收到同一文件时，只计一条。
+        graph["4"]["inputs"]["loras"]["__value__"] = [slots[0]]
+        parsed = server.parse_comfy_prompt(graph)
+        self.assertEqual(parsed["loras"], expected)
+        self.assertEqual([stage["loras"] for stage in parsed["models"]], [expected, expected])
+
+    def test_disabled_structured_lora_slots_block_text_fallback(self):
+        slot = {"name": "disabled.safetensors", "strength": 0.75, "active": False}
+        encodings = (
+            {"loras": {"__value__": [slot]}},
+            {"lora_1": {"lora": slot["name"], "strength": 0.75, "on": "off"}},
+            {"lora_name": slot["name"], "strength_model": 0.75, "lora_switch": False},
+            {"lora_data": json.dumps([slot])},
+        )
+        for encoded in encodings:
+            with self.subTest(fields=list(encoded)):
+                graph = {
+                    "1": {"class_type": "Lora Loader (LoraManager)", "inputs": {
+                        **encoded, "lora_syntax": "<lora:disabled:0.75>",
+                        "text": "<lora:disabled:0.75>",
+                    }},
+                    "2": {"class_type": "KSampler", "inputs": {"model": ["1", 0], "steps": 20}},
+                }
+                self.assertFalse(server.parse_comfy_prompt(graph).get("loras"))
+
+    def test_lora_syntax_link_reads_text_nodes_but_not_structured_stack_inputs(self):
+        graph = {
+            "1": {"class_type": "PrimitiveStringMultiline", "inputs": {"value": "<lora:demo:0.7>"}},
+            "2": {"class_type": "LoRA Text Loader", "inputs": {
+                "loras": {"__value__": []}, "lora_syntax": ["1", 0],
+            }},
+            "3": {"class_type": "KSampler", "inputs": {"model": ["2", 0], "steps": 20}},
+        }
+        self.assertEqual(server.parse_comfy_prompt(graph)["loras"], ["demo (0.7)"])
+        for key in ("lora_stack", "loras"):
+            with self.subTest(key=key):
+                graph["2"]["inputs"] = {key: ["1", 0]}
+                self.assertFalse(server.parse_comfy_prompt(graph).get("loras"))
+
+    def test_lora_slot_switch_accepts_boolean_numeric_and_string_values(self):
+        for value in (False, 0, 0.0, " false ", "0", "OFF", "no"):
+            with self.subTest(disabled=value):
+                self.assertFalse(server._entry_active({"enabled": value}))
+                self.assertFalse(server._lora_slot_on({"enabled_1": value}, "_1"))
+        for value in (True, 1, -1, 0.5, " TRUE ", "1", "on", "yes"):
+            with self.subTest(enabled=value):
+                self.assertTrue(server._entry_active({"enabled": value}))
+                self.assertTrue(server._lora_slot_on({"enabled_1": value}, "_1"))
+        self.assertTrue(server._entry_active({}))
+        self.assertFalse(server._entry_active({"active": "unknown", "on": "no"}))
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(nonfinite=value):
+                self.assertIsNone(server._lora_switch_value(value))
+                self.assertFalse(server._entry_active({"active": value, "on": "no"}))
+
+    def test_advanced_sampler_windows_follow_rgthree_output_slots(self):
+        def node(kind, **inputs):
+            return {"class_type": kind, "inputs": inputs}
+
+        graph = {
+            "1": node("UNETLoader", unet_name="anima_baseV10.safetensors"),
+            "2": node("UNETLoader", unet_name="anima-aesthetic-v1.1.safetensors"),
+            "3": node("KSampler Config (rgthree)", steps_total=40, refiner_step=20, cfg=4,
+                      sampler_name="er_sde", scheduler="normal"),
+            "4": node("PrimitiveInt", **{"Number": 0}),
+            "5": node("KSamplerAdvanced", model=["1", 0], noise_seed=2**64 - 1,
+                      steps=["3", 0], cfg=["3", 2], sampler_name=["3", 3], scheduler=["3", 4],
+                      start_at_step=["4", 0], end_at_step=["3", 1]),
+            "6": node("KSamplerAdvanced", model=["2", 0], noise_seed=2**64 - 1,
+                      steps=["3", 0], cfg=["3", 2], sampler_name=["3", 3], scheduler=["3", 4],
+                      start_at_step=["3", 1], end_at_step=["3", 0], latent_image=["5", 0]),
+        }
+        parsed = server.parse_comfy_prompt(graph)
+        stages = parsed["models"]
+        self.assertEqual([stage["name"] for stage in stages],
+                         ["anima_baseV10.safetensors", "anima-aesthetic-v1.1.safetensors"])
+        keys = ("sampler", "scheduler", "steps", "cfg", "seed", "start_at_step", "end_at_step")
+        common = ("er_sde", "normal", 40, 4, 2**64 - 1)
+        self.assertEqual([tuple(stage[k] for k in keys) for stage in stages],
+                         [common + (0, 20), common + (20, 40)])
+        self.assertEqual(tuple(parsed[k] for k in keys), common + (0, 20))
+
+    def test_custom_sampler_windows_follow_guiders_and_split_sigmas(self):
+        def node(kind, **inputs):
+            return {"class_type": kind, "inputs": inputs}
+
+        graph = {
+            "1": node("UNETLoader", unet_name="base.safetensors"),
+            "2": node("UNETLoader", unet_name="refiner.safetensors"),
+            "3": node("CFGGuider", model=["1", 0], cfg=4),
+            "4": node("DualCFGGuider", model=["2", 0], cfg_conds=4.5, cfg_cond2_negative=2),
+            "5": node("BasicScheduler", model=["1", 0], scheduler="normal", steps=40, denoise=1),
+            "6": node("SplitSigmas", sigmas=["5", 0], step=20),
+            "7": node("KSamplerSelect", sampler_name="er_sde"),
+            "8": node("RandomNoise", noise_seed=123),
+            "9": node("DisableNoise"),
+            "10": node("SamplerCustomAdvanced", guider=["3", 0], sampler=["7", 0],
+                       sigmas=["6", 0], noise=["8", 0]),
+            "11": node("SamplerCustomAdvanced", guider=["4", 0], sampler=["7", 0],
+                       sigmas=["6", 1], noise=["9", 0], latent_image=["10", 0]),
+        }
+        keys = ("sampler", "scheduler", "steps", "cfg", "denoise", "start_at_step", "end_at_step")
+        parsed = server.parse_comfy_prompt(graph)
+        first = ("er_sde", "normal", 40, 4, 1, 0, 20)
+        self.assertEqual(tuple(parsed[k] for k in keys), first)
+        self.assertEqual([tuple(stage[k] for k in keys) for stage in parsed["models"]],
+                         [first, ("er_sde", "normal", 40, 4.5, 1, 20, 40)])
+        self.assertEqual(parsed["models"][0]["seed"], 123)
+        self.assertNotIn("seed", parsed["models"][1])
+
+        # 容许 SamplerCustom 直连 model/cfg，并按上一个切分之后的步段推算。
+        graph["12"] = node("SplitSigmasDenoise", sigmas=["6", 1], denoise=0.5)
+        graph["13"] = node("CustomSamplerObject")
+        graph["11"] = node("SamplerCustom", model=["2", 0], cfg=6, sampler=["13", 0],
+                           sigmas=["12", 1], latent_image=["10", 0])
+        parsed = server.parse_comfy_prompt(graph)
+        self.assertEqual(tuple(parsed["models"][1][k] for k in keys),
+                         ("CustomSamplerObject", "normal", 40, 6, 0.5, 30, 40))
+        graph["12"]["inputs"]["sigmas"] = ["12", 0]
+        stage = server.parse_comfy_prompt(graph)["models"][1]
+        self.assertNotIn("start_at_step", stage)
+        self.assertNotIn("end_at_step", stage)
+
     def test_two_stage_custom_guider_loras_are_in_stage_and_flat_lists(self):
         def node(kind, **inputs):
             return {"class_type": kind, "inputs": inputs}
