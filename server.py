@@ -11829,8 +11829,7 @@ def _dh_save(root_prefix=None, prune=False):
 def _dhash(p: Path) -> int:
     """dHash 64 位感知哈希：9x8 灰度相邻像素比较。
 
-    ⚠️ 取像素的方式是**跨版本契约**：改了 convert/resize 的顺序，历史缓存与本轮结果
-    就会对不上，「完全重复」的判定随之漂移。因此这里只做不改变像素的优化。
+    取像素的顺序与磁盘中的感知哈希缓存保持一致。
     """
     from PIL import ImageOps
     with Image.open(p) as im:
@@ -11852,13 +11851,36 @@ def _dhash(p: Path) -> int:
     return bits
 
 
+def _dupe_content_hash(path: str, expected: os.stat_result) -> bytes:
+    def signature(st):
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+    before = signature(expected)
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        opened = os.fstat(f.fileno())
+        if signature(opened) != before:
+            raise OSError("file changed during duplicate scan")
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+        after = os.fstat(f.fileno())
+        current = os.stat(path)
+        if (signature(after) != before or after.st_ctime_ns != opened.st_ctime_ns
+                or signature(current) != before or current.st_ctime_ns != expected.st_ctime_ns):
+            raise OSError("file changed during duplicate scan")
+    return digest.digest()
+
+
+def _dupe_group(entries, *, exact, maxdist):
+    ordered = sorted(entries, key=lambda entry: -entry[1].st_mtime_ns)
+    items = [{"path": fp, "name": os.path.basename(fp),
+              "size": st.st_size, "mtime": int(st.st_mtime)} for fp, st in ordered]
+    return {"items": items, "exact": exact, "maxdist": maxdist}
+
+
 def find_dupes(path: Path, recursive: bool, limit: int = 3000,
                near: int = 6) -> dict:
-    """扫描目录找相似图片：精确哈希分桶后，桶代表间按汉明距离 ≤ near 合并。
-
-    `limit` 是**扫描文件数**上限，`limit <= 0` 表示不设上限（全库）。此前后端把 3000
-    写死、端点也不收参数，11942 张的库永远只能覆盖 25%，而用户看到的却是「没有重复图」。
-    """
+    """用感知哈希筛选候选，用整个文件的 SHA-256 确认完全重复。"""
     cap = limit if limit and limit > 0 else None      # None = 不设上限
     files = []
     stack = [(str(path), 0)]
@@ -11921,63 +11943,55 @@ def find_dupes(path: Path, recursive: bool, limit: int = 3000,
                     continue
                 got[fp] = (h, st)
                 _dh_store(fp, st, h)
-    # 按**扫描顺序**回填（而不是完成顺序）：`failed_names` 与分组结果因此可复现，
-    # 不会因为线程调度不同两次扫描报出不同的前 5 个失败文件名。
-    # 原来这里是裸 `continue` —— 这些文件完全不参与比对，返回 `groups: []`，
-    # 用户看到「没有重复图」就当成结论，其实是静默漏检。安全方向（不会误删）
-    # 但结论不可信，所以把失败数如实带出去（与 truncated 同一个口径）。
+    buckets = {}
+    for fp in files:
+        if fp in got:
+            h, st = got[fp]
+            buckets.setdefault(h, []).append((fp, st))
+
+    out = []
+    similar = {}
+    for h, entries in buckets.items():
+        sizes = {}
+        for fp, st in entries:
+            sizes.setdefault(st.st_size, []).append((fp, st))
+        for same_size in sizes.values():
+            if len(same_size) == 1:
+                similar.setdefault(h, []).extend(same_size)
+                continue
+            digests = {}
+            for fp, st in same_size:
+                try:
+                    digest = _dupe_content_hash(fp, st)
+                except OSError:
+                    bad.add(fp)
+                    continue
+                digests.setdefault(digest, []).append((fp, st))
+            for copies in digests.values():
+                if len(copies) > 1:
+                    out.append(_dupe_group(copies, exact=True, maxdist=0))
+                # 相似组为每种内容展示一个代表，副本在完全重复组中处理。
+                similar.setdefault(h, []).append(max(copies, key=lambda entry: entry[1].st_mtime_ns))
+
+    # 合并时检查与组内每个不同哈希的距离，保持任意两张图都在阈值内。
+    groups = []
+    for h in sorted(similar):
+        for i, (hashes, maxdist) in enumerate(groups):
+            distance = max(bin(k ^ h).count("1") for k in hashes)
+            if distance <= near:
+                hashes.append(h)
+                groups[i] = (hashes, max(maxdist, distance))
+                break
+        else:
+            groups.append(([h], 0))
+    for hashes, maxdist in groups:
+        entries = [entry for h in hashes for entry in similar[h]]
+        if len(entries) > 1:
+            out.append(_dupe_group(entries, exact=False, maxdist=maxdist))
+
     failed = [os.path.basename(fp) for fp in files if fp in bad]
     for nm in failed[:5]:
-        log(f"[dupes] 跳过无法解码的图 {nm}")
-    exact = {}                       # hash -> [(hash, path, stat), ...]
-    for fp in files:
-        e = got.get(fp)
-        if e:
-            exact.setdefault(e[0], []).append((None, fp, e[1]))
-    # 桶间近邻合并：**组内全对**距离都 ≤ near 才并入一个组（B6-5）
-    #
-    # 为什么不是「只跟组代表比」：那样组内两两距离可以到 2*near。实测复刻该分组逻辑
-    # （dev 的合成哈希实验）：三张图 A/B/C 满足 d(A,B)=6、d(A,C)=6、d(B,C)=12
-    # （sorted 之后 A 当代表）会并成**同一组**，组内最大两两距离 12 = near 的两倍 ——
-    # 64 位里 19% 比特不同，很可能是同场景不同曝光 / 不同裁剪 / 加了水印的**不同图**，
-    # 而前端把整组当「重复图」默认保留第一张、删其余 ⇒ 用户按「重复」一键删就是真丢图。
-    # 全对检查维持不变量「组内任意两张距离都 ≤ near」，从根上消灭 2*near 这个野值。
-    # （注：阈值本身不松 —— 独立比特模型下随机 64 位两两距离 ≤6 的比例实测 0/200000。）
-    groups = []                      # [ [entries...] ]
-    for h in sorted(exact):
-        placed = None
-        for g in groups:
-            if all(bin(m[0] ^ h).count("1") <= near for m in g):
-                placed = g
-                break
-        if placed is None:
-            placed = [(h, x[1], x[2]) for x in exact[h]]
-            groups.append(placed)
-        else:
-            placed.extend((h, x[1], x[2]) for x in exact[h])
-    out = []
-    for g in groups:
-        if len(g) < 2:
-            continue
-        items = [{"path": fp, "name": os.path.basename(fp),
-                  "size": st.st_size, "mtime": int(st.st_mtime)}
-                 for _, fp, st in g]
-        items.sort(key=lambda x: -x["mtime"])       # 最新在前，前端默认保留第一张
-        # B6-5：把「是不是完全重复」与「组内最大距离」如实带出去 —— 前端据此把
-        # 近似组与完全重复组分开呈现，并且**不给近似组「一键全删」的入口**
-        # （近似组里可能是不同图，全删 = 真丢图）。组太大时不作结论（maxdist=-1）。
-        hs = [m[0] for m in g]
-        md = 0
-        if len(hs) <= 1000:
-            for i in range(len(hs)):
-                hi = hs[i]
-                for j in range(i + 1, len(hs)):
-                    d = bin(hi ^ hs[j]).count("1")
-                    if d > md:
-                        md = d
-        else:
-            md = -1
-        out.append({"items": items, "exact": (md == 0), "maxdist": md})
+        log(f"[dupes] 无法比对 {nm}")
     out.sort(key=lambda g: -len(g["items"]))
     truncated = (cap is not None and len(files) >= cap) or len(out) > 100
     # 只有「没被截断」的扫描才有资格 prune：截断时没扫到的部分不代表文件没了。
@@ -11992,7 +12006,7 @@ def find_dupes(path: Path, recursive: bool, limit: int = 3000,
             # truncated 只反映扫描上限 —— 两种截断都要如实上报。
             "truncated": truncated,
             "limit": cap or 0,          # 0 = 本次不设上限（全库）
-            # B6-P2-5：解码失败/读不了的图数量 + 前几个名字。前端据此提示
+            # 解码、读文件或校验时失败的图，前端据此提示
             # 「有 N 张图无法比对，本次结论不完整」，而不是让人把空结果当结论。
             "failed": len(failed), "failed_names": failed[:5]}
 

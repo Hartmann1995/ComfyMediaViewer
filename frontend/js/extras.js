@@ -59,10 +59,10 @@ $("#btnDupes").onclick=()=>{
     +'<option value="0"'+( _scope==="0"?" selected":"")+'>全库（首次慢，之后走缓存）</option>'
     +'</select></label>'
     +'<button class="primary" id="dGo">开始扫描</button>'
-    +'<button id="dKeepNew" data-tip="每组只保留修改时间最新的一张">保留最新</button>'
-    +'<button id="dKeepBig" data-tip="每组只保留体积最大的一张">保留最大</button></div>'
-    +'<div id="dBody"><div style="color:var(--tx2)">按感知哈希找相似图（缩放/轻微后期不影响判断）。'
-    +`每组默认保留最新一张，点缩略图切换保留项，未勾选的可一键删除（进${delShort()}）。</div></div>`;
+    +'<button id="dKeepNew" data-tip="每组完全重复图只保留最新的一张">保留最新</button>'
+    +'<button id="dKeepBig" data-tip="每组完全重复图只保留最大的一张">保留最大</button></div>'
+    +'<div id="dBody"><div style="color:var(--tx2)">完全重复的文件默认保留最新一张，'
+    +`相似图片默认全部保留。点缩略图可调整保留项，删除的图片移入${delShort()}。</div></div>`;
   /* 底栏：左说明 + 右危险操作。按钮文案与禁用态由 paintDel() 按当前待删数实时改写 ——
      原来固定写「删除全部组的未勾选项」，要删几张得等确认弹窗才知道。 */
   dlg.foot.innerHTML='<span class="bfs" id="dStat"></span>'
@@ -94,20 +94,18 @@ $("#btnDupes").onclick=()=>{
       const gd=document.createElement("div"); gd.className="dupGroup";
       const hd=document.createElement("div");
       hd.style.cssText="display:flex;align-items:center;gap:8px;margin-bottom:8px";
-      /* B6-5：把「完全重复」与「只是相似」分开说清楚。
-         后端给 exact（组内最大距离 == 0）/ maxdist。
-         为什么会存在「相似但不是同一张」：感知哈希阈值内可能挂着不同曝光 / 不同裁剪 /
-         加了水印的**不同图**，全删就是真丢图。所以近似组在界面上必须显式区分，并且
-         不参与「一键删全部组」。maxdist<0 = 组太大后端不作结论，按「相似」处理。 */
       const near = !g.exact;
       const tag = near
         ? `<span style="font-size:calc(11px*var(--fsx));color:var(--warn-tx);background:var(--warn-bg);`
           +`border:1px solid var(--warn-bd);border-radius:calc(4px*var(--fsx));padding:1px 6px">相似`
-          +`（不保证同一张图${g.maxdist>=0?`，差异 ${g.maxdist}/64`:""}）</span>`
+          +`（${g.maxdist>0?`感知哈希差异 ${g.maxdist}/64`:"文件内容有差异"}）</span>`
         : `<span style="font-size:calc(11px*var(--fsx));color:var(--tx2)">完全重复</span>`;
       hd.innerHTML=`<b style="font-size:calc(12px*var(--fsx))">${g.items.length} 张相似</b>`+tag
         +`<button class="dDel danger-solid" style="margin-left:auto;font-size:calc(12px*var(--fsx));padding:3px 10px">删除未勾选</button>`;
       gd.appendChild(hd);
+      const groupDelete=hd.querySelector(".dDel");
+      const paintGroupDelete=()=>{ groupDelete.disabled=g.items.every(it=>it.keep); };
+      paintGroupDelete();
       const imgs=document.createElement("div"); imgs.className="dupImgs";
       for(const it of g.items){
         const d=document.createElement("div"); d.className="dupItem"+(it.keep?" keep":"");
@@ -120,34 +118,25 @@ $("#btnDupes").onclick=()=>{
         d.onclick=()=>{ it.keep=!it.keep; d.classList.toggle("keep",it.keep);
           const dc=d.querySelector(".dc");
           if(dc) dc.innerHTML=it.keep ? ico("check")+" 保留" : "点击保留";
-          paintDel(); };
+          paintGroupDelete(); paintDel(); };
         imgs.appendChild(d);
       }
       gd.appendChild(imgs);
       /* P1-7：这是**删除入口**，此前是全弹窗里唯一不二次确认的一个 ——
          误点一次就把这一组未勾选的图全删了（同文件的「删除全部组的未勾选项」
          「彻底删除」「全部还原」「清空回收站」都问了）。补上，文案与它们同口径。 */
-      hd.querySelector(".dDel").onclick=()=>{
+      groupDelete.onclick=()=>{
         const paths=g.items.filter(x=>!x.keep).map(x=>x.path);
         if(!paths.length){ toast("该组没有未勾选的项","err"); return; }
         confirmDialog("删除未勾选的图片",
-          `将删除本组 ${paths.length} 张未勾选的图（移入${delTipWhere()}）。`, async()=>{
-          const failed=await delPaths(paths);
-          /* P1-19：failed 集合里的路径已 normPath 归一化（见 delPaths），这里必须同样归一化
-             再比对 —— 否则带 `..` / 大小写 / 分隔符差异的路径永远匹配不上，
-             失败项会被静默移出分组，用户失去重试入口。 */
-          for(const it of g.items) if(failed.has(normPath(it.path))) it.keep=true;   // 失败项恢复保留位，不假删
-          g.items=g.items.filter(x=>x.keep);
-          groups=groups.filter(gr=>gr.items.length>=2);
-          render();
-        });
+          `将删除本组 ${paths.length} 张未勾选的图（移入${delTipWhere()}）。`, ()=>delPaths(paths));
       };
       body.appendChild(gd);
     }
     paintDel();
   };
   const delPaths=async paths=>{
-    if(!paths.length) return new Set();
+    if(!paths.length) return;
     let ok=0, fb=0; const failed=new Set();
     try{
       const j=await api("/api/delete",{method:"POST",headers:{"Content-Type":"application/json"},
@@ -157,13 +146,18 @@ $("#btnDupes").onclick=()=>{
       for(const p of (j.failed||[])) failed.add(normPath(p));   // 归一化后再比对
       noteDeleteMeta(j);                     // §6.1：元数据没写回要说出来
     }catch(e){ for(const p of paths) failed.add(normPath(p)); }
-    /* F7-P2-6（2026-10-20）：与 batch.js 的「以 deleted 数为界」对齐。
-       原写法把「没出现在 failed 里」直接当成已删 —— 服务端若因超上限 `dropped` 了尾部
-       路径（它们不在 failed 里），会被 purgePaths 从内存抹掉：界面显示删了、磁盘还在。
-       当前服务端已把 dropped 并入 failed（所以不可达），但两处口径必须一致，别留隐患。 */
-    const candidates=paths.filter(p=>!failed.has(normPath(p)));
-    const dead = failed.size ? candidates.slice(0, ok) : candidates;
+    const dead=paths.filter(p=>!failed.has(normPath(p))).slice(0, ok);
+    const removed=new Set(dead.map(normPath));
     purgePaths(dead);
+    // 同一路径可能是相似组的代表，也出现在完全重复组中。
+    for(const g of groups){
+      const lostKeeper=g.exact && g.items.some(it=>it.keep && removed.has(normPath(it.path)));
+      g.items=g.items.filter(it=>!removed.has(normPath(it.path)));
+      for(const it of g.items) if(failed.has(normPath(it.path))) it.keep=true;
+      if(lostKeeper && g.items.length && g.items.every(it=>!it.keep)) g.items[0].keep=true;
+    }
+    groups=groups.filter(g=>g.items.length>=2);
+    render();
     const msg = failed.size ? `已删除 ${ok} 张，失败 ${failed.size} 张`
                             : `已删除 ${ok} 张（${delDoneMsg()}）`;
     if(dead.length){
@@ -172,7 +166,6 @@ $("#btnDupes").onclick=()=>{
       else toastAction(msg, "撤销", ()=>undoDelete(dead), failed.size?"err":"ok");
     }
     else if(failed.size) toast(`删除失败 ${failed.size} 张`,"err");
-    return failed;
   };
   /* F7-P1-4（2026-10-17）：扫描防重入 + 世代令牌。此前按钮点完不 disabled、也没有令牌，
      连点 3 次就是 3 个全库感知哈希扫描（9700 张量级每次几十秒，CPU / IO 全打满），
@@ -193,10 +186,7 @@ $("#btnDupes").onclick=()=>{
         +"&rec="+(dlg.body.querySelector("#dRec").checked?"1":"0")
         +"&limit="+encodeURIComponent(scope));
       if(tok!==dupTok || gv!==viewGen) return;   // 已有更新的一次扫描 / 目录早换了 ⇒ 本次作废
-      /* B6-5：带上 exact / maxdist —— 后端按「组内全对距离 ≤ near」分组，
-         exact=true 表示组内最大距离为 0（真·同一张图）。缺字段时按**保守**处理
-         （当作「相似」，不给一键全删），宁可多问一次也不误删。 */
-      groups=j.groups.map(g=>({items:g.items.map((it,i)=>({...it,keep:i===0})),
+      groups=j.groups.map(g=>({items:g.items.map((it,i)=>({...it,keep:g.exact!==true || i===0})),
                               exact:g.exact===true, maxdist:g.maxdist}));
       stat.textContent=`扫描 ${j.scanned} 张，发现 ${groups.length} 组相似`
         +(j.truncated?"（已达扫描上限，结果可能不全）"
@@ -212,25 +202,23 @@ $("#btnDupes").onclick=()=>{
       if(tok===dupTok) go.disabled=false;       // 被更新的一次接管时，按钮状态归它管
     }
   };
-  /* 一键保留：按每组最新 / 最大重设 keep 标记 */
+  /* 保留策略仅应用于完全重复的文件。 */
   const keepBy=(key,label)=>{
-    if(!groups.length){ toast("先点「开始扫描」","err"); return; }
-    for(const g of groups){
+    const exactGroups=groups.filter(g=>g.exact);
+    if(!exactGroups.length){ toast("没有完全重复的组","err"); return; }
+    for(const g of exactGroups){
       let best=g.items[0];
       for(const it of g.items) if((it[key]||0)>(best[key]||0)) best=it;
       for(const it of g.items) it.keep=(it===best);
     }
     render();
-    toast(`已按「${label}」每组保留一张`,"ok");
+    toast(`已按「${label}」为每组完全重复图保留一张`,"ok");
   };
   dlg.body.querySelector("#dKeepNew").onclick=()=>keepBy("mtime","保留最新");
   dlg.body.querySelector("#dKeepBig").onclick=()=>keepBy("size","保留最大");
   delBtn.onclick=()=>{
-    /* B6-5：这里只处理**完全重复**组。近似组（组内最大距离 > 0）里可能挂着不同曝光 /
-       不同裁剪 / 带水印的**不同图** —— 「一键删掉所有未勾选项」在那种组上等于批量丢图，
-       而用户在弹窗里根本来不及逐张看。近似组仍可逐组用组内的「删除未勾选」处理
-       （那一步有二次确认，且用户已经看着缩略图做过取舍）。 */
-    const use=groups.filter(g=>g.exact), nearN=groups.length-use.length;
+    const use=groups.filter(g=>g.exact && g.items.some(it=>!it.keep));
+    const nearN=groups.filter(g=>!g.exact).length;
     const paths=[];
     for(const g of use) for(const it of g.items) if(!it.keep) paths.push(it.path);
     if(!paths.length){
@@ -242,30 +230,7 @@ $("#btnDupes").onclick=()=>{
                       : "";
     confirmDialog("批量删除重复图",
       `将删除 ${use.length} 组「完全重复」中未勾选的 ${paths.length} 张（移入${delTipWhere()}）`
-      + extra + "。", async()=>{
-      let ok=0;
-      /* 失败集合一律存归一化路径：服务端回传的分隔符/大小写可能与本地 it.path 不一致，
-         直接比较会把删掉的图误判成失败、继续留在分组里 */
-      const failed=new Set();
-      try{
-        const j=await api("/api/delete",{method:"POST",headers:{"Content-Type":"application/json"},
-          body:JSON.stringify({paths})});       // 单请求批量，失败文件保留
-        ok=j.deleted||0;
-        for(const p of (j.failed||[])) failed.add(normPath(p));
-        noteDeleteMeta(j);                   // §6.1：元数据没写回要说出来
-      }catch(e){ for(const p of paths) failed.add(normPath(p)); }
-      /* F7-P2-6：与 delPaths / batch.js 同口径 —— 有失败时只认「服务端 deleted 计数」以内的
-         那部分已删（同一类缺陷在本文件出现了两处，审计只点了 delPaths 那处）。 */
-      const _cand=paths.filter(p=>!failed.has(normPath(p)));
-      const dead = failed.size ? _cand.slice(0, ok) : _cand;
-      purgePaths(dead);
-      for(const gr of groups) gr.items=gr.items.filter(x=>x.keep || failed.has(normPath(x.path)));
-      groups=groups.filter(gr=>gr.items.length>=2);
-      render();
-      stat.textContent=`剩余 ${groups.length} 组相似`;
-      toast(failed.size ? `已删除 ${ok} 张，失败 ${failed.size} 张` : `已删除 ${ok} 张重复图`,
-            failed.size?"err":"ok");
-    });
+      + extra + "。", ()=>delPaths(paths));
   };
 };
 
