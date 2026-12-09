@@ -16,15 +16,31 @@ function bindLoraLinks(container, parsed) {
   const links = Array.from(container.querySelectorAll('.lora-civitai'));
   if (!links.length) return;
   const hashes = new Map();
-  const key = name => String(name).replace(/\\/g, '/').split('/').pop()
+  const key = name => String(name).trim().replace(/\\/g, '/').replace(/^(\.\/)+/, '')
     .replace(/\.(safetensors|ckpt|pt|bin)$/i, '').toLowerCase();
+  const basename = path => path.split('/').pop();
+  const names = [...new Set(links.map(link => link.dataset.name))];
+  const byFilename = keys => {
+    const grouped = new Map();
+    for (const path of new Set(keys)) {
+      const base = basename(path);
+      if (!grouped.has(base)) grouped.set(base, []);
+      grouped.get(base).push(path);
+    }
+    return grouped;
+  };
   const raw = parsed && parsed['Lora hashes'];
   if (typeof raw === 'string') {
     for (const part of raw.replace(/^"|"$/g, '').split(',')) {
       const m = /^\s*(.+?)\s*:\s*([a-f\d]{8,64})\s*$/i.exec(part);
-      if (m) hashes.set(key(m[1]), m[2]);
+      if (m) {
+        const path = key(m[1]), hash = m[2].toLowerCase();
+        hashes.set(path, hashes.has(path) && hashes.get(path) !== hash ? '' : hash);
+      }
     }
   }
+  const visibleByFilename = byFilename(names.map(key));
+  const hashesByFilename = byFilename(hashes.keys());
   links.forEach(link => {
     link.href = loraSearchUrl(link.dataset.name, link.dataset.host);
     link.onclick = async event => {
@@ -40,8 +56,15 @@ function bindLoraLinks(container, parsed) {
       }
     };
   });
-  const items = [...new Set(links.map(link => link.dataset.name))].slice(0, 64)
-    .map(name => ({name, hash: hashes.get(key(name)) || ''}));
+  const items = names.slice(0, 64).map(name => {
+    const path = key(name), base = basename(path);
+    if (path !== base && hashes.has(path)) return {name, hash: hashes.get(path)};
+    const candidates = hashesByFilename.get(base) || [];
+    const [match] = candidates;
+    const unique = visibleByFilename.get(base).length === 1 && candidates.length === 1;
+    const compatible = unique && (path === base || match === base);
+    return {name, hash: compatible ? hashes.get(match) : ''};
+  });
   const labels = {missing: '本机未找到模型，按名称搜索 C 站', ambiguous: '存在同名模型，需在 C 站确认',
     not_found: '未找到对应版本，按名称搜索 C 站', unavailable: 'C 站查询暂不可用，点击搜索',
     changed: '模型文件正在变化，点击搜索', busy: '查询繁忙，点击搜索'};

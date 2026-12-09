@@ -109,6 +109,69 @@ class RequestBoundaries(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(json.loads(self.settings.read_bytes())["trash_keep_days"], 29)
 
+    def write_prompt_png(self, graph):
+        from PIL.PngImagePlugin import PngInfo
+
+        meta = PngInfo()
+        meta.add_text("prompt", json.dumps(graph))
+        meta.add_text("workflow", json.dumps({"seed": 2**64 - 1}))
+        server.Image.new("RGB", (8, 8)).save(self.photo, pnginfo=meta)
+
+    @unittest.skipUnless(server.HAS_PIL, "Pillow required")
+    def test_metadata_response_preserves_top_level_and_stage_seeds(self):
+        seed = 2**64 - 1
+        graph = {
+            "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "base.safetensors"}},
+            "2": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "refiner.safetensors"}},
+            "3": {"class_type": "KSampler", "inputs": {"model": ["1", 0], "steps": 20, "seed": seed}},
+            "4": {"class_type": "KSampler", "inputs": {"model": ["2", 0], "steps": 20, "seed": 0,
+                                                        "latent_image": ["3", 0]}},
+        }
+        self.write_prompt_png(graph)
+        code, _, body = self.request("/api/meta?" + urlencode({"p": str(self.photo)}))
+        self.assertEqual(code, 200)
+        response = json.loads(body)
+        self.assertEqual(response["parsed"]["seed"], str(seed))
+        self.assertEqual([m["seed"] for m in response["parsed"]["models"]], [str(seed), "0"])
+        self.assertEqual(json.loads(response["meta"]["prompt"]), graph)
+        self.assertEqual(json.loads(response["meta"]["workflow"])["seed"], seed)
+
+    @unittest.skipUnless(server.HAS_PIL, "Pillow required")
+    def test_search_reparses_unchanged_images_when_parser_cache_upgrades(self):
+        graph = {
+            "1": {"class_type": "Lora Loader (LoraManager)", "inputs": {
+                "loras": {"__value__": [{"name": "disabled.safetensors", "strength": 0.75, "active": False}]},
+                "lora_syntax": "<lora:disabled:0.75>",
+            }},
+            "2": {"class_type": "KSampler", "inputs": {"model": ["1", 0], "steps": 20}},
+        }
+        self.write_prompt_png(graph)
+        gallery = str(self.gallery)
+        cache = self.data / "prompt_index.json"
+        initial = dict(server.IDX, root=None, map={})
+        with patch.multiple(server, IDX_FILE=cache, IDX_GEN=[1], IDX=dict(initial)):
+            with patch.object(server, "PARSER_VER", 30), patch.object(
+                    server, "parse_meta", return_value={"loras": ["disabled (0.75)"]}):
+                server._index_builder(gallery, 1)
+            self.assertIn("disabled (0.75)", json.loads(cache.read_text("utf-8"))["map"][str(self.photo)]["loras"])
+        with patch.multiple(server, IDX_FILE=cache, IDX_GEN=[1], IDX=dict(initial)):
+            server._index_builder(gallery, 1)
+            self.assertEqual(server.IDX["map"][str(self.photo)]["loras"], "")
+            self.assertEqual(server.search_index("disabled")["results"], [])
+            self.assertEqual(json.loads(cache.read_text("utf-8"))["pver"], server.PARSER_VER)
+
+    def test_data_directory_migration_preserves_manual_labels(self):
+        with patch.object(server, "_NSFW_MANUAL", {"at": -1.0, "map": {}}):
+            server.set_nsfw_manual(str(self.photo), "nsfw")
+            expected = server.load_nsfw_manual()
+            self.assertEqual(expected, {str(self.photo.resolve()): "nsfw"})
+        target = self.root / "new-data"
+        result = server._migrate_data(self.data, target)
+        self.assertEqual(result["failed"], 0)
+        with patch.multiple(server, DATA_DIR=target, NSFW_MANUAL_FILE=target / "nsfw_manual.json",
+                            _NSFW_MANUAL={"at": -1.0, "map": {}}):
+            self.assertEqual(server.load_nsfw_manual(), expected)
+
     def test_export_guards_application_data_and_cleans_failed_writes(self):
         for dest in (self.settings, self.trash_index):
             self.assertFalse(server._export_dest_allowed(str(dest))[0])

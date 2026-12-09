@@ -276,14 +276,38 @@ test("duplicate keep toggle updates both the label and selection", () => {
   const checked = [];
   const d = {querySelector:()=>label, classList:{toggle:(key,value)=>checked.push([key,value])}};
   const it = {keep:false};
-  let repaints=0;
-  vm.runInNewContext(code, {d,it,ico:()=>"✓",paintDel:()=>{repaints++;}});
+  let repaints=0, groupRepaints=0;
+  vm.runInNewContext(code, {d,it,ico:()=>"✓",
+    paintDel:()=>{repaints++;}, paintGroupDelete:()=>{groupRepaints++;}});
   d.onclick();
   assert.equal(label.innerHTML, "✓ 保留");
   d.onclick();
   assert.equal(label.innerHTML, "点击保留");
   assert.deepEqual(checked, [["keep",true],["keep",false]]);
   assert.equal(repaints, 2);
+  assert.equal(groupRepaints, 2);
+});
+
+test("LoRA hash hints preserve full paths and require a unique short name", () => {
+  let requested;
+  const context = vm.createContext({api:async (_url, options)=>{
+    requested=JSON.parse(options.body).items.map(item=>item.hash);
+    return {items:[]};
+  }});
+  vm.runInContext(source("frontend/js/lora-links.js"), context);
+  const bind = (names, raw) => {
+    const links=names.map(name=>({isConnected:true,dataset:{name}}));
+    context.bindLoraLinks({querySelectorAll:()=>links}, {"Lora hashes":raw});
+    return requested;
+  };
+  assert.deepEqual(bind(["portraits/style", "scenes\\Style.safetensors"],
+    "Portraits\\style.safetensors: aaaaaaaa, scenes/style: bbbbbbbb"), ["aaaaaaaa","bbbbbbbb"]);
+  assert.deepEqual(bind(["portraits/style", "scenes/style"], "style: bbbbbbbb"), ["",""]);
+  assert.deepEqual(bind(["style"], "portraits/style: aaaaaaaa, scenes/style: bbbbbbbb"), [""]);
+  assert.deepEqual(bind(["portraits/style"], "scenes/style: bbbbbbbb"), [""]);
+  assert.deepEqual(bind(["portraits/style"], "style: aaaaaaaa"), ["aaaaaaaa"]);
+  assert.deepEqual(bind(["style"], "portraits/style.safetensors: aaaaaaaa"), ["aaaaaaaa"]);
+  assert.deepEqual(bind(["portraits/style"], "portraits/style: aaaaaaaa, portraits/style: bbbbbbbb"), [""]);
 });
 
 test("restore all releases sticky progress on success, failure, and closing the dialog", async () => {

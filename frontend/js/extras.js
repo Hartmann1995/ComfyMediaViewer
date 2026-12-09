@@ -56,7 +56,7 @@ $("#btnDupes").onclick=()=>{
     +'<label style="display:flex;gap:4px;align-items:center;font-size:calc(12px*var(--fsx));color:var(--tx2)">'
     +'扫描范围<select id="dScope" style="width:auto">'
     +'<option value="3000"'+( _scope==="3000"?" selected":"")+'>前 3000 张（快）</option>'
-    +'<option value="0"'+( _scope==="0"?" selected":"")+'>全库（首次慢，之后走缓存）</option>'
+    +'<option value="0"'+( _scope==="0"?" selected":"")+'>全库（首次扫描较慢）</option>'
     +'</select></label>'
     +'<button class="primary" id="dGo">开始扫描</button>'
     +'<button id="dKeepNew" data-tip="每组完全重复图只保留最新的一张">保留最新</button>'
@@ -179,20 +179,27 @@ $("#btnDupes").onclick=()=>{
     const tok=++dupTok, gv=viewGen;
     go.disabled=true;
     const scope=dlg.body.querySelector("#dScope").value;
+    const recursive=dlg.body.querySelector("#dRec").checked;
     try{ savePref("mv.dupeScope", scope); }catch(_){}
-    stat.textContent="扫描中…（"+(scope==="0"?"全库首次约一两分钟，之后只算新图":"大目录可能几十秒")+"）";
+    stat.textContent="扫描中…（"+(scope==="0"?"全库扫描可能需要几分钟":"大目录可能几十秒")+"）";
     try{
       const j=await api("/api/dupes?path="+encodeURIComponent(S.path||S.root)
-        +"&rec="+(dlg.body.querySelector("#dRec").checked?"1":"0")
+        +"&rec="+(recursive?"1":"0")
         +"&limit="+encodeURIComponent(scope));
       if(tok!==dupTok || gv!==viewGen) return;   // 已有更新的一次扫描 / 目录早换了 ⇒ 本次作废
       groups=j.groups.map(g=>({items:g.items.map((it,i)=>({...it,keep:g.exact!==true || i===0})),
                               exact:g.exact===true, maxdist:g.maxdist}));
-      stat.textContent=`扫描 ${j.scanned} 张，发现 ${groups.length} 组相似`
-        +(j.truncated?"（已达扫描上限，结果可能不全）"
-          :(String(j.limit)==="0"?"（已覆盖全库）":""))
-        +(j.failed?`；另有 ${j.failed} 张无法解码，未参与比对`
-            +(j.failed_names&&j.failed_names.length?`（如 ${j.failed_names[0]}）`:""):"");
+      const notes=[];
+      if(j.scan_limited) notes.push("已达图片扫描上限");
+      if(j.groups_limited) notes.push("仅显示前 100 组");
+      if(j.skipped_dirs) notes.push(`跳过 ${j.skipped_dirs} 个目录`
+        +(j.skipped_dir_names?.length?`（如 ${j.skipped_dir_names[0]}）`:""));
+      if(j.failed) notes.push(`${j.failed} 个条目无法读取或校验`
+        +(j.failed_names?.length?`（如 ${j.failed_names[0]}）`:""));
+      const coverage=j.truncated || notes.length ? "（结果不完整）"
+        : String(j.limit)==="0" ? (recursive?"（已覆盖全库）":"（已覆盖当前目录）") : "";
+      stat.textContent=`扫描 ${j.scanned} 张，发现 ${groups.length} 组相似`+coverage
+        +(notes.length?"；"+notes.join("；"):"");
       /* 显隐 / 禁用 / 文案统一由 render → paintDel 负责（同一次重绘里一起更新） */
       render();
     }catch(e){

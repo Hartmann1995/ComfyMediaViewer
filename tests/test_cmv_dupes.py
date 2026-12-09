@@ -62,3 +62,37 @@ class DuplicateScan(unittest.TestCase):
             result = server.find_dupes(self.root, False)
         self.assertFalse(result["groups"])
         self.assertEqual(result["failed"], 2)
+
+    def test_recursive_scan_reports_the_depth_limit(self):
+        self.png("top.png")
+        depth = Path(*(["nested"] * 11))
+        self.png(depth / "deep.png")
+        result = server.find_dupes(self.root, True, limit=0)
+        self.assertEqual(result["scanned"], 1)
+        self.assertTrue(result["truncated"])
+        self.assertEqual(result["skipped_dirs"], 1)
+        self.assertEqual(result["skipped_dir_names"], [str(depth)])
+
+    def test_recursive_scan_reports_unreadable_directories(self):
+        self.png("top.png")
+        self.png("unreadable/file.png")
+        scandir = server.os.scandir
+
+        def reject_subdirectory(path):
+            if Path(path).name == "unreadable":
+                raise PermissionError(path)
+            return scandir(path)
+
+        with patch.object(server.os, "scandir", side_effect=reject_subdirectory):
+            result = server.find_dupes(self.root, True, limit=0)
+        self.assertTrue(result["truncated"])
+        self.assertEqual(result["skipped_dirs"], 1)
+        self.assertEqual(result["skipped_dir_names"], ["unreadable"])
+
+    def test_hitting_limit_exactly_does_not_truncate_a_complete_scan(self):
+        self.png("first.png")
+        self.assertFalse(server.find_dupes(self.root, True, limit=1)["truncated"])
+        self.png("subfolder/second.png")
+        result = server.find_dupes(self.root, True, limit=1)
+        self.assertTrue(result["truncated"])
+        self.assertTrue(result["scan_limited"])

@@ -7630,7 +7630,7 @@ def thumb_for(p: Path, size: int = 320):
 
 IDX_FILE = DATA_DIR / "prompt_index.json"
 IDX_IMG_EXTS = (".png", ".jpg", ".jpeg", ".webp")   # 参与提示词索引的格式
-PARSER_VER = 30         # 采样依赖顺序、静音节点和高级采样区间变更后重建旧索引。
+PARSER_VER = 31         # 刷新缓存中的 Anima 采样段和 LoraManager 启用状态。
 # 30（2026-12-04）：`parsed.models[i]` 多了一个 `loras`（该段 model 链上读到的 LoRA），
 #   界面据此把 LoRA 按段分组。**必须升版**：老索引里没有这个字段，不重建的话
 #   已入库的图仍按平表显示 —— 用户会以为「改了一点效果都没有」。
@@ -11884,6 +11884,9 @@ def find_dupes(path: Path, recursive: bool, limit: int = 3000,
     cap = limit if limit and limit > 0 else None      # None = 不设上限
     files = []
     stack = [(str(path), 0)]
+    skipped_dirs = {}
+    scan_limited = False
+    bad = set()
     # 2026-11-08：查重也按隐藏名单剪枝 —— 否则「检测出 300 组重复」里有一半是
     # 用户明确不想管的备份目录，误导性比少检更糟。
     hid = hidden_snapshot()
@@ -11891,7 +11894,7 @@ def find_dupes(path: Path, recursive: bool, limit: int = 3000,
     # 此前只有深度上限 —— junction/符号链接自环会让同一目录反复入栈，
     # limit=3000 的扫描预算被环目录吃满，真正的图反而一张都扫不到。
     visited = {os.path.realpath(str(path))}
-    while stack and (cap is None or len(files) < cap):
+    while stack and not scan_limited:
         d, lvl = stack.pop()
         try:
             with os.scandir(d) as it:
@@ -11899,27 +11902,31 @@ def find_dupes(path: Path, recursive: bool, limit: int = 3000,
                 # 顺序，同一图库两次查重可能扫到不同子集（结果不可复现）。按名字
                 # 排序后再取，至少让「先扫到哪些」是确定的。
                 for e in sorted(it, key=lambda x: (x.name.lower(), x.name)):
-                    if cap is not None and len(files) >= cap:
-                        break
                     try:
                         if e.is_dir():
-                            if recursive and lvl < 10 and not _hid_hit(hid, e.path):
+                            if recursive and not _hid_hit(hid, e.path):
                                 rp = os.path.realpath(e.path)
                                 if rp not in visited:
-                                    visited.add(rp)
-                                    stack.append((e.path, lvl + 1))
+                                    if lvl >= 10:
+                                        skipped_dirs.setdefault(rp, e.path)
+                                    else:
+                                        visited.add(rp)
+                                        skipped_dirs.pop(rp, None)
+                                        stack.append((e.path, lvl + 1))
                         elif os.path.splitext(e.name)[1].lower() in IMAGE_EXTS:
+                            if cap is not None and len(files) >= cap:
+                                scan_limited = True
+                                break
                             files.append(e.path)
                     except OSError:
-                        continue
+                        bad.add(e.path)
         except OSError:
-            continue
+            skipped_dirs[os.path.realpath(d)] = d
     # 2026-11-15：哈希阶段改成「缓存优先 + 线程池」。原来是一张接一张地解原图，
     # 8 线程实测 42 → 7.3 ms/张；缓存命中时只 stat（本机全量第二轮约 1.5s）。
     cmap = _dh_map()
     got = {}                         # fp -> (hash, stat)
     todo = []                        # 缓存未命中，交给线程池
-    bad = set()                      # 解不了 / stat 不了（不进比对，必须让人知道）
     for fp in files:
         try:
             st = os.stat(fp)
@@ -11989,22 +11996,24 @@ def find_dupes(path: Path, recursive: bool, limit: int = 3000,
         if len(entries) > 1:
             out.append(_dupe_group(entries, exact=False, maxdist=maxdist))
 
-    failed = [os.path.basename(fp) for fp in files if fp in bad]
+    failed = sorted(os.path.basename(fp) for fp in bad)
     for nm in failed[:5]:
         log(f"[dupes] 无法比对 {nm}")
     out.sort(key=lambda g: -len(g["items"]))
-    truncated = (cap is not None and len(files) >= cap) or len(out) > 100
+    groups_limited = len(out) > 100
+    truncated = scan_limited or groups_limited or bool(skipped_dirs)
     # 只有「没被截断」的扫描才有资格 prune：截断时没扫到的部分不代表文件没了。
     # 另外只在**当前图库内**落盘：门禁/脚本会把 find_dupes 当普通函数调（夹具在临时目录），
     # 那种调用绝不该把临时路径写进用户真实数据目录（实测 e12 一行就写进去 40 条）。
     _root = STATE.get("root") or ""
     _cacheable = bool(_root) and _dir_cmp(str(path)).startswith(_dir_cmp(_root))
     if _cacheable:
-        _dh_save(str(path), prune=(cap is None or len(files) < cap))
+        _dh_save(str(path), prune=not (scan_limited or skipped_dirs or bad))
     return {"groups": out[:100], "scanned": len(files),
-            # ε-11（§6.4）：组数截断（>100 组丢弃）此前不带任何信号，
-            # truncated 只反映扫描上限 —— 两种截断都要如实上报。
             "truncated": truncated,
+            "scan_limited": scan_limited, "groups_limited": groups_limited,
+            "skipped_dirs": len(skipped_dirs),
+            "skipped_dir_names": [os.path.relpath(d, path) for d in list(skipped_dirs.values())[:5]],
             "limit": cap or 0,          # 0 = 本次不设上限（全库）
             # 解码、读文件或校验时失败的图，前端据此提示
             # 「有 N 张图无法比对，本次结论不完整」，而不是让人把空结果当结论。
@@ -14255,8 +14264,14 @@ c.focus();
             # 视频：读容器里的 prompt / workflow，产出的结构与 png_meta 一致，
             # 所以下面那句 parse_meta(meta) 原样就能用 —— 图片视频共用一条解析路径
             meta = video_meta(p)
+        parsed = parse_meta(meta)
+        if parsed:
+            # JSON 数字进入浏览器后只有 53 位整数精度。工作流仍使用原始嵌入文本。
+            for params in [parsed, *(parsed.get("models") or [])]:
+                if params.get("seed") is not None:
+                    params["seed"] = str(params["seed"])
         out = {"name": p.name, "size": st.st_size, "mtime": int(st.st_mtime),
-               "meta": meta, "parsed": parse_meta(meta),
+               "meta": meta, "parsed": parsed,
                # E5-7：区分「读失败」与「本来就没有」。为 None 时前端照旧说「没有内嵌生成信息」；
                # 有值时前端改说「读取失败：<原因>」—— 不再把「读不到」讲成「本来没有」。
                "metaError": meta_fail_reason(p)}
@@ -15844,7 +15859,7 @@ def _dir_usage(d: Path) -> dict:
 # 迁移清单：CMV 自己的数据。edge-profile 刻意不在列 —— 那是浏览器配置（可再生、体积大），
 # 搬到新位置只会让「切换」变得又慢又占地方。
 DATA_FILES = ("settings.json", "favorites.json", "tags.json",
-              "recent.json", "marks.json", "prompt_index.json")
+              "recent.json", "marks.json", "prompt_index.json", "nsfw_manual.json")
 DATA_SUBDIRS = ("thumbs", "trash")
 
 
@@ -15893,12 +15908,11 @@ def _migrate_data(src: Path, dst: Path, conflict_backup: bool = True) -> dict:
             try:
                 ss, ds = s.stat(), d.stat()
                 if ds.st_size == ss.st_size:
-                    # ε-11：判「同一份」小文件（各 JSON，≤1MB）直接比内容 ——
-                    # 同名不同内容常是同秒写入，size+mtime 会误判成相同而静默跳过；
-                    # 大文件（缩略图缓存等）退回 mtime 口径（内容比对太贵，且缓存可再生）。
-                    if ss.st_size <= (1 << 20):
+                    # 小文件与人工纠正数据直接比内容，避免同秒改写被误判为相同。
+                    if ss.st_size <= (1 << 20) or s.name == "nsfw_manual.json":
                         with open(str(s), "rb") as _a, open(str(d), "rb") as _b:
-                            same = _a.read() == _b.read()
+                            same = all(chunk == _b.read(len(chunk))
+                                       for chunk in iter(lambda: _a.read(1 << 20), b""))
                     else:
                         same = int(ds.st_mtime) == int(ss.st_mtime)
                     if same:
