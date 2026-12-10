@@ -150,7 +150,7 @@ class RequestBoundaries(unittest.TestCase):
         cache = self.data / "prompt_index.json"
         initial = dict(server.IDX, root=None, map={})
         with patch.multiple(server, IDX_FILE=cache, IDX_GEN=[1], IDX=dict(initial)):
-            with patch.object(server, "PARSER_VER", 30), patch.object(
+            with patch.object(server, "PARSER_VER", server.PARSER_VER - 1), patch.object(
                     server, "parse_meta", return_value={"loras": ["disabled (0.75)"]}):
                 server._index_builder(gallery, 1)
             self.assertIn("disabled (0.75)", json.loads(cache.read_text("utf-8"))["map"][str(self.photo)]["loras"])
@@ -560,6 +560,84 @@ class Parsers(unittest.TestCase):
             with self.subTest(nonfinite=value):
                 self.assertIsNone(server._lora_switch_value(value))
                 self.assertFalse(server._entry_active({"active": value, "on": "no"}))
+
+    def test_sampling_chain_follows_saved_output_and_static_switches(self):
+        def node(kind, **inputs):
+            return {"class_type": kind, "inputs": inputs}
+
+        def sample(source, seed, **inputs):
+            return node("KSamplerAdvanced", model=["model", 0], latent_image=[source, 0],
+                        noise_seed=seed, steps=["steps", 0], **inputs)
+
+        graph = {
+            "unused": sample("first", 901),
+            "preview": node("PreviewImage", images=["unused", 0]),
+            "muted": {**node("SaveImage", images=["unused", 0]), "mode": 2},
+            "model": node("UNETLoader", unet_name="model.safetensors"),
+            "latent": node("EmptyLatentImage", width=512, height=512),
+            "quality": node("PrimitiveBoolean", value=True),
+            "steps": node("ComfySwitchNode", switch=["quality", 0], on_false=8, on_true=30),
+            "ratio": node("PrimitiveFloat", value=0.5),
+            "split": node("ComfyMathExpression", expression="max(1, round(a * (1 - b)))",
+                          **{"values.a": ["steps", 0], "values.b": ["ratio", 0]}),
+            "use_mix": node("ComfyMathExpression", expression="a > 0", **{"values.a": ["ratio", 0]}),
+            "first": sample("latent", 101, start_at_step=0, end_at_step=["split", 1]),
+            "second": sample("first", 102, start_at_step=["split", 1], end_at_step=16),
+            "switch": node("ComfySwitchNode", switch=["use_mix", 2],
+                           on_false=["unused", 0], on_true=["second", 0]),
+            "save": node("SaveImage", images=["switch", 0]),
+        }
+        for nodes in (graph, dict(reversed(list(graph.items())))):
+            parsed = server.parse_comfy_prompt(nodes)
+            self.assertFalse(parsed.get("_sampler_order_ambiguous"))
+            self.assertEqual([(s["seed"], s["steps"], s["start_at_step"], s["end_at_step"])
+                              for s in parsed["models"]], [(101, 30, 0, 15), (102, 30, 15, 16)])
+
+        graph["use_mix"]["inputs"]["expression"] = "a.real > 0"
+        parsed = server.parse_comfy_prompt(graph)
+        self.assertTrue(parsed["_sampler_order_ambiguous"])
+        self.assertEqual({s["seed"] for s in parsed["models"]}, {101, 102, 901})
+
+    def test_sampling_chain_marks_distinct_saves_as_candidates(self):
+        def node(kind, **inputs):
+            return {"class_type": kind, "inputs": inputs}
+
+        graph = {
+            "model": node("UNETLoader", unet_name="model.safetensors"),
+            "latent": node("EmptyLatentImage", width=512, height=512),
+            "first": node("KSampler", model=["model", 0], steps=20, latent_image=["latent", 0]),
+            "second": node("KSampler", model=["model", 0], steps=20, latent_image=["first", 0]),
+            "save1": node("SaveImage", images=["first", 0]),
+            "save2": node("SaveImage", images=["second", 0]),
+        }
+        parsed = server.parse_comfy_prompt(graph)
+        self.assertTrue(parsed["_sampler_order_ambiguous"])
+        self.assertEqual(len(parsed["models"]), 2)
+
+        graph["save1"]["inputs"]["images"] = ["second", 0]
+        self.assertFalse(server.parse_comfy_prompt(graph).get("_sampler_order_ambiguous"))
+
+        for kind, media_input in (("VHS_VideoCombine", "images"), ("SaveVideo", "video")):
+            with self.subTest(video_output=kind):
+                graph["save1"]["inputs"]["images"] = ["first", 0]
+                graph["save2"] = node(kind, **{media_input: ["second", 0]})
+                parsed = server.parse_comfy_prompt(graph)
+                self.assertTrue(parsed["_sampler_order_ambiguous"])
+                self.assertEqual(len(parsed["models"]), 2)
+
+                graph["save1"]["inputs"]["images"] = ["missing", 0]
+                parsed = server.parse_comfy_prompt(graph)
+                self.assertFalse(parsed.get("_sampler_order_ambiguous"))
+                self.assertEqual(len(parsed["models"]), 2)
+
+        del graph["save1"], graph["save2"]
+        graph["dynamic"] = node("RuntimeBoolean")
+        graph["switch"] = node("ComfySwitchNode", switch=["dynamic", 0],
+                               on_true=["first", 0], on_false=["latent", 0])
+        graph["save"] = node("SaveImage", images=["switch", 0])
+        parsed = server.parse_comfy_prompt(graph)
+        self.assertTrue(parsed["_sampler_order_ambiguous"])
+        self.assertEqual(len(parsed["models"]), 1)
 
     def test_advanced_sampler_windows_follow_rgthree_output_slots(self):
         def node(kind, **inputs):

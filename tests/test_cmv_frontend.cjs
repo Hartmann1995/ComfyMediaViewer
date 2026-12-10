@@ -52,6 +52,20 @@ test("sampling panel splits distinct windows, sizes and partially missing stage 
   }
 });
 
+test("both skins label unresolved sampling candidates without a stage count", () => {
+  const {render} = metaViewer();
+  const stages = [{name:"base", stage:1, steps:20, sampler:"euler", denoise:0.5},
+    {name:"refiner", stage:2, steps:20, sampler:"euler", denoise:0.5}];
+  for (const skin of ["darkroom","classic"]) {
+    for (const models of [stages, stages.slice(0, 1)]) {
+      const html = render(skin, {models, _sampler_order_ambiguous:true});
+      assert.match(html, /候选采样节点/);
+      assert.match(html, new RegExp(models.length + " 个"));
+      assert.doesNotMatch(html, /采样链路|第\s*\d+\s*段|class="cnt">\d+ 段/);
+    }
+  }
+});
+
 test("both skins show partial windows and retain the original end step in a tooltip", () => {
   const {render} = metaViewer();
   const params = {sampler:"er_sde", scheduler:"normal", steps:40, cfg:4, seed:123};

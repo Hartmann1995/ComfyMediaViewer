@@ -1088,14 +1088,14 @@ function metaStageFlow(list, hash, ambiguous){
       : '<b class="sd cpv" data-tip="点击复制种子" data-cp="'+esc(sd)+'">'+esc(sd)+'</b>', true);
     return '<div class="st-item st-c'+(i%4)+'">'
       +'<div class="st-top st-seghd"><span class="sno">'+esc(seg)+'</span>'
-        +'<span class="st-seglbl">第 '+esc(seg)+' 段</span></div>'
+        +'<span class="st-seglbl">'+(ambiguous?"候选节点":"第 "+esc(seg)+" 段")+'</span></div>'
       +'<div class="st-kvgrid">'+rows+'</div>'
       +(tags?'<div class="st-tags">'+tags+'</div>':'')
       +'</div>';
   }).join("");
   return '<div class="sgtab st-flow"><div class="lh"><span>'
-    +(ambiguous?"采样节点（顺序未确定）":"采样链路")+'</span>'
-    +'<span class="cnt">'+list.length+' 段</span></div>'
+    +(ambiguous?"候选采样节点":"采样链路")+'</span>'
+    +'<span class="cnt">'+list.length+(ambiguous?" 个":" 段")+'</span></div>'
     +'<div class="st-list">'+items+'</div></div>';
 }
 
@@ -1306,15 +1306,16 @@ function renderMetaDarkroom(j,it){
   /* ② 生成参数 */
   if(P){
     const MDLS=P.models||[];
-    const STAGES=MDLS.length>1?MDLS:null;
-    const needTable=metaNeedStageSplit(STAGES);
+    const ambiguous=P._sampler_order_ambiguous;
+    const STAGES=MDLS.length>1||(ambiguous&&MDLS.length)?MDLS:null;
+    const needTable=ambiguous||metaNeedStageSplit(STAGES);
     const ovDim=(it.type==="image"&&m.IHDR)?m.IHDR:"";
     const hasUp=!!(P.size&&P.size_out&&normDim(P.size_out)!==normDim(P.size));
     /* 总览已展示与 IHDR 相同的尺寸时不再重复，仅在有放大过程或与文件尺寸不一致（如视频/裁切）时补充显示 */
     const showSize=!!(P.size && (hasUp || !ovDim || normDim(P.size)!==normDim(ovDim)));
     const wfMap={t2i:["文生图","t2i"],i2i:["图生图","i2i"],cn:["ControlNet","cn"]};
     const wfMeta=P.wfk?(wfMap[P.wfk]||[P.wfk,"other"]):null;
-    const loraBox = (P.loras&&P.loras.length) ? metaLoras(P.loras, STAGES) : "";
+    const loraBox = (P.loras&&P.loras.length) ? metaLoras(P.loras, ambiguous?null:STAGES) : "";
     let body="";
     if(STAGES && needTable){
       /* 多段异参数：仅有非重复的全局补充（放大尺寸 / Guidance / CLIP 跳层）时才在链路之上出铭牌条 */
@@ -1327,7 +1328,7 @@ function renderMetaDarkroom(j,it){
         body+='<dl class="mdl mdl-grid">'+packed.map(r=>'<div class="mrow has-cp" style="--sp:'+r.span+'"><dt>'+esc(r.k)+'</dt><dd'
           +(r.cls?' class="'+r.cls+'"':"")+'><span class="cpv" data-tip="点击复制" data-cp="'+esc(r.v)+'">'+esc(r.v)+'</span></dd></div>').join("")+'</dl>';
       }
-      body+=metaStageFlow(STAGES, P.model_hash, P._sampler_order_ambiguous);
+      body+=metaStageFlow(STAGES, P.model_hash, ambiguous);
     }else if(STAGES){
       /* 多模型共享同一套采样参数：模型行 + 共享采样参数收进同一张发丝线卡片 */
       const sharedItem=metaSamplingBody(P, {showModel:false, showSize, hasUp});
@@ -1426,7 +1427,7 @@ function legacyMetaFold(title, txt, showCount){
     +'</div>';
 }
 
-function legacyMetaModelBox(list, hash){
+function legacyMetaModelBox(list, hash, ambiguous){
   const row=(o,i)=>{
     const nm=String(o.name||"");
     const cp=esc((i===0&&hash)?(nm+" ("+hash+")"):nm);
@@ -1438,7 +1439,7 @@ function legacyMetaModelBox(list, hash){
       +'</div>';
   };
   return '<div class="mbx"><div class="lh"><span>模型</span>'
-    +'<span class="cnt">'+list.length+' 段</span></div>'
+    +'<span class="cnt">'+list.length+(ambiguous?" 个候选":" 段")+'</span></div>'
     +list.map(row).join("")+'</div>';
 }
 
@@ -1464,7 +1465,8 @@ function legacyMetaSampTable(list, ambiguous){
   /* 步段和重绘幅度使用表下窄注，给采样器列留出宽度。 */
   const showWindow=list.some(o=>metaStepWindow(o));
   const notes=list.flatMap((o,i)=>{
-    const stage='第 '+esc(String(o.stage||i+1))+' 段 ';
+    const number=esc(String(o.stage||i+1));
+    const stage=ambiguous?'候选 '+number+' ':'第 '+number+' 段 ';
     const parts=[];
     const win=showWindow?metaStepWindow(o,true):null;
     if(win) parts.push(stage+metaStepWindowLabel(win,"","步段 "));
@@ -1475,7 +1477,7 @@ function legacyMetaSampTable(list, ambiguous){
   });
   const note=notes.length?'<div class="sgnote">'+notes.join(' · ')+'</div>':"";
   return '<div class="sgtab'+(sizeCol?" v1":"")+'"><div class="lh"><span>'
-    +(ambiguous?"采样节点（顺序未确定）":"采样链路")+'</span></div>'
+    +(ambiguous?"候选采样节点":"采样链路")+'</span></div>'
     +head+body+'</div>'+note;
 }
 
@@ -1531,11 +1533,11 @@ function renderMetaClassic(j,it){
     /* 2026-11-03：多段采样流（先底模出图、再换模型精修/放大）要把每段模型都显示出来。
        单模型图：**一个像素都不变** —— 仍是字段表里的「模型」行（全名 + hash + 点击复制）。
        多段图：模型升格为独立区块（metaModelBox），采样参数差异用表格承载（metaSampTable）。
-       数据：parsed.models = [{name, stage, ...}]，**后端只在 ≥2 段时才写** ⇒ 单模型图这里
-       拿到的是 undefined，走的分支与旧版完全一致。 */
+       数据：parsed.models 包含多段链路，也可能包含一个或多个无法确定是否参与的候选节点。 */
     const MDLS=P.models||[];
-    const STAGES=MDLS.length>1?MDLS:null;
-    const needTable=metaNeedStageSplit(STAGES);
+    const ambiguous=P._sampler_order_ambiguous;
+    const STAGES=MDLS.length>1||(ambiguous&&MDLS.length)?MDLS:null;
+    const needTable=ambiguous||metaNeedStageSplit(STAGES);
     if(P.model && !STAGES){
       const full=P.model+(P.model_hash?` (${P.model_hash})`:"");
       rows.push(["模型", full,
@@ -1577,7 +1579,7 @@ function renderMetaClassic(j,it){
           贪婪会把名字里的括号吃掉；`^(.*?)\s*\(([\d.]+)\)$` 只认**最后一组纯数字括号**，
           且 `([\d.]+)` 限定数字/点，名字里的 "(v2)" 不会误判成权重。 */
     /* 2026-12-04：把 STAGES 一并传入 —— 多段图要按段分组（见 legacyMetaLoras 头注）。 */
-    const loraBox = (P.loras&&P.loras.length) ? legacyMetaLoras(P.loras, STAGES) : "";
+    const loraBox = (P.loras&&P.loras.length) ? legacyMetaLoras(P.loras, ambiguous?null:STAGES) : "";
     let body = rows.length
       ? '<dl class="mdl">'+rows.map(r=>'<div class="mrow"><dt>'+esc(r[0])+'</dt><dd>'
           +(r[2]!=null ? r[2]
@@ -1586,8 +1588,8 @@ function renderMetaClassic(j,it){
       : "";
     /* 模型区块 / 采样表排在字段之后、提示词之前 —— 与定稿时的实物一致
        （出图尺寸在上，模型与采样链路两块相邻，靠段号上下对应）。 */
-    if(STAGES) body += legacyMetaModelBox(STAGES, P.model_hash);
-    if(STAGES && needTable) body += legacyMetaSampTable(STAGES, P._sampler_order_ambiguous);
+    if(STAGES) body += legacyMetaModelBox(STAGES, P.model_hash, ambiguous);
+    if(STAGES && needTable) body += legacyMetaSampTable(STAGES, ambiguous);
     /* 2026-11-07：正向为空但链路是打标/反推节点 ⇒ 换成「为什么读不到」的说明块
        （有缓存则附一块明确标注的缓存）；两者都没有时 metaRuntimePrompt 返回空串，
        与旧行为完全一致。

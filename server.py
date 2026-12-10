@@ -18,6 +18,7 @@ ComfyUI 媒体浏览器 V2.13.5
 """
 
 import argparse
+import ast
 import concurrent.futures
 import contextlib
 import ctypes
@@ -29,6 +30,7 @@ import ipaddress
 import json
 import math
 import mimetypes
+import operator
 import os
 import queue
 import re
@@ -3852,6 +3854,145 @@ def _prompt_sampler(node):
             and any(k in inputs for k in ("steps", "cfg", "denoise", "noise_seed", "add_noise")))
 
 
+def _prompt_link(value):
+    return (isinstance(value, list) and len(value) == 2 and isinstance(value[0], str)
+            and type(value[1]) is int and value[1] >= 0)
+
+
+_MATH_BINARY = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+                ast.Div: operator.truediv}
+_MATH_COMPARE = {ast.Gt: operator.gt, ast.GtE: operator.ge, ast.Lt: operator.lt,
+                 ast.LtE: operator.le, ast.Eq: operator.eq, ast.NotEq: operator.ne}
+_MATH_CALLS = {"min": min, "max": max, "round": round, "abs": abs, "sqrt": math.sqrt}
+
+
+def _prompt_math(expression, lookup):
+    """只解析短标量表达式。未知语法留给 ComfyUI 运行时处理。"""
+    if not isinstance(expression, str) or len(expression) > 256:
+        return None
+
+    def evaluate(expr):
+        if isinstance(expr, ast.Constant):
+            result = expr.value
+        elif isinstance(expr, ast.Name):
+            result = lookup(expr.id)
+        elif isinstance(expr, ast.UnaryOp) and isinstance(expr.op, (ast.UAdd, ast.USub)):
+            value = evaluate(expr.operand)
+            result = -value if isinstance(expr.op, ast.USub) else +value
+        elif isinstance(expr, ast.BinOp) and type(expr.op) in _MATH_BINARY:
+            result = _MATH_BINARY[type(expr.op)](evaluate(expr.left), evaluate(expr.right))
+        elif isinstance(expr, ast.Compare) and len(expr.ops) == 1 and type(expr.ops[0]) in _MATH_COMPARE:
+            result = _MATH_COMPARE[type(expr.ops[0])](evaluate(expr.left), evaluate(expr.comparators[0]))
+        elif (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and not expr.keywords
+              and expr.func.id in _MATH_CALLS and (expr.func.id != "round" or len(expr.args) == 1)):
+            result = _MATH_CALLS[expr.func.id](*(evaluate(arg) for arg in expr.args))
+        else:
+            raise ValueError("unsupported expression")
+        if type(result) not in (int, float, bool) or not abs(result) <= 2**64:
+            raise ValueError("unsupported value")
+        return result
+
+    try:
+        return evaluate(ast.parse(expression.strip(), mode="eval").body)
+    except (SyntaxError, ArithmeticError, TypeError, ValueError, RecursionError):
+        return None
+
+
+def _comfy_switch_arm(value):
+    selected = _lora_switch_value(value)
+    if selected is not None:
+        return "on_true" if selected else "on_false"
+    return None
+
+
+def _prompt_scalar_reader(nodes):
+    """求出已知常量节点及其连线的值，不调用任何 ComfyUI 或自定义节点代码。"""
+    cache = {}
+
+    def read(value, depth=0):
+        if not _prompt_link(value):
+            return value if type(value) in (int, float, str, bool) else None
+        if depth >= _RESOLVE_MAX_DEPTH:
+            return None
+        node_id, slot = value
+        key = (node_id, slot, depth)
+        if key in cache:
+            return cache[key]
+        node = nodes.get(node_id)
+        if not isinstance(node, dict) or not _node_executes(node):
+            return None
+        kind, inputs = _ct_key(node), _inp(node)
+        result = None
+        if kind in ("primitiveboolean", "primitivefloat", "primitiveint") and slot == 0:
+            result = read(inputs.get("value"), depth + 1)
+        elif kind == "comfyswitchnode" and slot == 0:
+            arm = _comfy_switch_arm(read(inputs.get("switch"), depth + 1))
+            if arm:
+                result = read(inputs.get(arm), depth + 1)
+        elif kind == "comfymathexpression" and slot < 3:
+            number = _prompt_math(inputs.get("expression"),
+                                  lambda name: read(inputs.get("values." + name), depth + 1))
+            if number is not None:
+                result = (float, int, bool)[slot](number)
+        cache[key] = result
+        return result
+
+    return read
+
+
+def _prompt_sampling_paths(nodes, sampler_ids, read_scalar):
+    """由保存出口追上游，返回相关节点、已选连线和未确定分支的标记。"""
+    upstream, unresolved = {}, {}
+    outputs = {}
+    for node_id, node in nodes.items():
+        if not isinstance(node, dict) or not _node_executes(node):
+            continue
+        kind, inputs = _ct_key(node), _inp(node)
+        links = {name: value[0] for name, value in inputs.items() if _prompt_link(value)}
+        # 图像和视频复用同一个解析器，工作流可能同时保存预览图和视频。
+        if kind in ("saveimage", "saveanimatedpng", "saveanimatedwebp", "josiamediasave",
+                    "savevideo", "vhsvideocombine"):
+            outputs[node_id] = links.get("video") or links.get("latents") or _pixel_input_ref(node)
+        if kind == "comfyswitchnode":
+            arm = _comfy_switch_arm(read_scalar(inputs.get("switch")))
+            if arm:
+                links.pop("on_false" if arm == "on_true" else "on_true", None)
+            else:
+                unresolved[node_id] = (links.get("on_false"), links.get("on_true"))
+        elif (arm := _switch_selected_input(node)) is not None:
+            links = {name: ref for name, ref in links.items()
+                     if name == arm or not name.startswith("input")}
+        elif "switch" in kind:
+            arms = tuple(links.get(name) for name in inputs if re.fullmatch(r"input\d+", name))
+            if len(arms) > 1:
+                unresolved[node_id] = arms
+        upstream[node_id] = tuple(links.values())
+
+    def reachable(start):
+        seen, stack = set(), [start]
+        while stack:
+            node_id = stack.pop()
+            if node_id not in seen and node_id in upstream:
+                seen.add(node_id)
+                stack.extend(upstream[node_id])
+        return seen
+
+    sampler_set = set(sampler_ids)
+    connected_outputs = [node_id for node_id, source in outputs.items() if source in upstream]
+    active = set(upstream) if not connected_outputs else set()
+    output_samplers = set()
+    for output in connected_outputs:
+        branch = reachable(output)
+        active.update(branch)
+        output_samplers.add(frozenset(branch & sampler_set))
+
+    uncertain = len(output_samplers) > 1 or any(
+        node_id in active and len({frozenset(reachable(arm) & sampler_set) for arm in arms}) > 1
+        for node_id, arms in unresolved.items()
+    )
+    return active, upstream, uncertain
+
+
 def _sampler_order(samplers, upstream):
     """按依赖排列采样器，并标明是否只有一种可能顺序。"""
     if len(samplers) < 2:
@@ -3894,22 +4035,15 @@ def parse_comfy_prompt(obj: dict) -> dict:
     _empty_sides = []        # 确认「该侧提示词就是空」的侧别（B2-P2-4 的回执）
     if not isinstance(obj, dict):        # 畸形 PNG：prompt 解出来可能压根不是节点字典
         return s
-    active = [n for n in obj.values() if isinstance(n, dict) and _node_executes(n)]
     sampler_ids = [nid for nid, n in obj.items() if _prompt_sampler(n)]
-    ordered_ids, unique_order = sampler_ids, True
-    if len(sampler_ids) > 1:
-        upstream = {}
-        for nid, node in obj.items():
-            selected = _switch_selected_input(node) if isinstance(node, dict) else None
-            upstream[nid] = [
-                value[0] for name, value in _inp(node).items()
-                if (not selected or name == selected or not name.startswith("input"))
-                and isinstance(value, list) and len(value) == 2
-                and isinstance(value[0], str) and isinstance(value[1], int)
-            ]
-        ordered_ids, unique_order = _sampler_order(sampler_ids, upstream)
-        if not unique_order:
-            s["_sampler_order_ambiguous"] = True
+    read_scalar = _prompt_scalar_reader(obj)
+    available, upstream, uncertain = _prompt_sampling_paths(obj, sampler_ids, read_scalar)
+    obj = {nid: node for nid, node in obj.items() if nid in available}
+    active = list(obj.values())
+    ordered_ids, unique_order = _sampler_order([nid for nid in sampler_ids if nid in available], upstream)
+    unique_order = unique_order and not uncertain
+    if not unique_order:
+        s["_sampler_order_ambiguous"] = True
     ks = obj[ordered_ids[0]] if ordered_ids and unique_order else None
     if ks is None:
         for types in (("KSampler", "KSamplerAdvanced"), ("SamplerCustom", "SamplerCustomAdvanced")):
@@ -4011,6 +4145,9 @@ def parse_comfy_prompt(obj: dict) -> dict:
         if not isinstance(up, dict):
             return None
         uinp = _inp(up)
+        if _ct_key(up) in ("comfyswitchnode", "comfymathexpression"):
+            number = read_scalar(v)
+            return resolve_num(number, keys, depth + 1)
         if len(v) == 2 and type(v[1]) is int and (
                 "ksamplerconfig" in _ct_key(up) or {"steps_total", "refiner_step"} <= uinp.keys()):
             outputs = ("steps_total", "refiner_step", "cfg")
@@ -4583,6 +4720,8 @@ def parse_comfy_prompt(obj: dict) -> dict:
         i2 = _inp(n)
         if "on_true" not in i2 or "on_false" not in i2:
             return None
+        if _ct_key(n) == "comfyswitchnode":
+            return _comfy_switch_arm(read_scalar(i2.get("switch")))
         v = i2.get("switch")
         for _ in range(8):                    # 沿连线取字面量，带防环上限
             if isinstance(v, bool):
@@ -4668,8 +4807,7 @@ def parse_comfy_prompt(obj: dict) -> dict:
     # 口径（与前端约定）：
     #   · `s["model"]` **语义不变**，仍是第一段 —— 筛选下拉 / 出图统计 / 搜索索引 / 导出
     #     全都依赖它，改了会让全库统计口径漂移。
-    #   · 至少有两个采样器节点才写 `s["models"]`。段号从 1 起，主采样器排在首位，
-    #     其余按上面的采样器顺序追加。同一个模型文件可以用于多个采样段。
+    #   · `s["models"]` 保存多段链路或候选节点。同一个模型文件可以用于多个采样段。
     #   · 每段仅写可解析的采样参数（含步段）。顶层仍使用主采样器的参数。
     #   · `w/h` 是该段采样时的 latent 尺寸（int，由下面潜变量块补写）——两段 hires 流里
     #     第一段 1216×832、第二段 1824×1248，**不能用一个 size 代表全图**。
@@ -4699,7 +4837,7 @@ def parse_comfy_prompt(obj: dict) -> dict:
         # 实际吃进去的权重；再往上游的 base 模型只算「用来拼的原料」。
         return next((x for x in got if x), None)
 
-    if s.get("model") or len(ordered_ids) > 1:
+    if s.get("model") or len(ordered_ids) > 1 or not unique_order:
         _seq, _seg_seen = [], set()
 
         def _add_seg(nm, node):
@@ -4726,7 +4864,7 @@ def parse_comfy_prompt(obj: dict) -> dict:
             node = obj[node_id]
             if node is not ks:
                 _add_seg(_sampler_model(node), node)
-        if len(_seq) >= 2:
+        if len(_seq) >= 2 or (_seq and not unique_order):
             _out = []
             for _i, (_nm, _nd) in enumerate(_seq):
                 _e = {"name": _nm, "stage": _i + 1}
@@ -7630,7 +7768,7 @@ def thumb_for(p: Path, size: int = 320):
 
 IDX_FILE = DATA_DIR / "prompt_index.json"
 IDX_IMG_EXTS = (".png", ".jpg", ".jpeg", ".webp")   # 参与提示词索引的格式
-PARSER_VER = 31         # 刷新缓存中的 Anima 采样段和 LoraManager 启用状态。
+PARSER_VER = 32         # 按保存出口和开关分支重新解析旧索引的采样链路。
 # 30（2026-12-04）：`parsed.models[i]` 多了一个 `loras`（该段 model 链上读到的 LoRA），
 #   界面据此把 LoRA 按段分组。**必须升版**：老索引里没有这个字段，不重建的话
 #   已入库的图仍按平表显示 —— 用户会以为「改了一点效果都没有」。
