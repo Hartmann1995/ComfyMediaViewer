@@ -2779,8 +2779,8 @@ def _truthy(v):
 def _const_of(obj: dict, v, depth=0):
     """把一个「可能是连线」的输入解析成常量（bool / 数值 / 字符串）；做不到返回 None。
 
-    只认**常量类**节点（Primitive*）、数学表达式和开关本身；其余一律不跟 ——
-    跟着数据流走会把采样器名、提示词正文一类的东西解析成条件，历史上踩过。
+    只认**常量类**节点（Primitive*）、数学表达式、分辨率选择器和开关本身；其余一律
+    不跟 —— 跟着数据流走会把采样器名、提示词正文一类的东西解析成条件，历史上踩过。
     """
     if depth > _RESOLVE_MAX_DEPTH:
         return None
@@ -2800,10 +2800,64 @@ def _const_of(obj: dict, v, depth=0):
             if isinstance(k, str) and k.startswith("values."):
                 env[k[7:]] = _const_of(obj, val, depth + 1)
         return _math_eval(i2.get("expression"), env)
+    if "resolutionselector" in ct or ("aspect_ratio" in i2 and "megapixels" in i2):
+        # 输出顺序：0 = 宽、1 = 高（TT / Krea 双档选择器都是这个序）。
+        wh = _resolution_selector_size(obj, i2, depth + 1)
+        idx = v[1] if isinstance(v[1], int) else 0
+        return wh[idx] if wh and idx in (0, 1) else None
     for k in ("value", "seed", "noise_seed", "boolean", "int", "float", "string", "text"):
         if k in i2:
             return _const_of(obj, i2[k], depth + 1)
     return None
+
+
+_ASPECT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*[:x×]\s*(\d+(?:\.\d+)?)")
+
+
+def _resolution_selector_size(obj: dict, i2: dict, depth=0):
+    """「宽高比 + 百万像素 + 对齐倍数」型分辨率选择器 → (宽, 高)。
+
+    典型节点：Krea 双档 ResolutionSelector（inputs: aspect_ratio / megapixels /
+    multiple）。它在**运行时**由这三个数算出 base 宽高，API prompt 里只有输入，
+    没有输出 —— 旧逻辑因此整条尺寸链读不到（连带 `EmptyFlux2LatentImage` 的
+    width/height 是连线，`latent_source_size` 直接 None）。
+
+    口径按节点自身语义反推：总面积 = megapixels × 1e6，按宽高比分配后对齐到
+    multiple（缺省 32）。实测 KreaMossMix 样图：2.0MP / 16:9 / 32 ⇒ 1888×1056，
+    与成品 2488×1392 的比值 1.318 完全一致（放大链之后再乘的）。
+
+    宽高比或像素数读不出来就返回 None —— 尺寸宁可不写，也不给一个猜的。
+    """
+    ar_txt = i2.get("aspect_ratio")
+    if not isinstance(ar_txt, str):
+        return None
+    m = _ASPECT_RE.search(ar_txt)
+    if not m:
+        return None
+    try:
+        rw, rh = float(m.group(1)), float(m.group(2))
+    except (TypeError, ValueError):
+        return None
+    if rw <= 0 or rh <= 0:
+        return None
+    mp = _const_of(obj, i2.get("megapixels"), depth + 1)
+    if isinstance(mp, bool) or not isinstance(mp, (int, float)) or mp <= 0:
+        return None
+    mult = _const_of(obj, i2.get("multiple"), depth + 1)
+    if isinstance(mult, bool) or not isinstance(mult, int) or mult <= 0:
+        mult = 32
+    ar = rw / rh
+    total = float(mp) * 1_000_000.0
+    try:
+        w = math.sqrt(total * ar)
+        h = w / ar
+    except (ValueError, OverflowError):
+        return None
+
+    def _align(x):
+        return max(mult, int(round(x / mult)) * mult)
+
+    return (_align(w), _align(h))
 
 
 def _switch_selected_key(node: dict, obj: dict, depth=0):
@@ -3065,13 +3119,17 @@ def _scaled_dimensions(node, size, num):
     return None
 
 
-def _pixel_input_ref(node):
+def _pixel_input_ref(node, obj=None):
     inputs = _inp(node)
     kind = _ct_key(node)
     if "controlnetapply" in kind or "applycontrolnet" in kind:
         return None
     if _sampler_type(kind):
         keys = ("latent_image", "latent")
+    elif obj is not None and (branch := _switch_selected_key(node, obj)):
+        # ComfySwitchNode 的 on_true/on_false 也只是一次搬运：不认它，尺寸链会在
+        # 开关处断掉（2026-12-11 样图：Krea 两段拿不到 w/h）。
+        keys = (branch,)
     elif selected := _switch_selected_input(node):
         keys = (selected,)
     else:
@@ -3081,9 +3139,25 @@ def _pixel_input_ref(node):
                  and len(link) == 2 and isinstance(link[0], str)), None)
 
 
+# 「会改变像素尺寸、但不是 _SCALE_* 白名单里那三个」的节点。
+# VAE 解码的倍率取决于 VAE 本体（Krea 的 Wan VAE 是 2 倍），PNG 里看不出来 ——
+# 遇到它们不能把 size 原样透传，否则算出来的成品尺寸只是「原样乘了几个 scale_by」，
+# 实测得到 623×348，而成品是 2488×1392。宁可标成「不确定」不填。
+_RESAMPLE_HINTS = ("decode", "resize", "scale", "upscale")
+
+
+def _is_resample_node(node) -> bool:
+    k = _ct_key(node)
+    return any(h in k for h in _RESAMPLE_HINTS)
+
+
 def _pixel_path_sizes(nodes, targets, source_size, num):
-    """按图像或潜变量连线回溯画布尺寸。"""
-    resolved = {}
+    """按图像或潜变量连线回溯画布尺寸 → ({节点: (w,h)}, {尺寸已不可信的节点})。
+
+    第二个返回值是「这段链路上有一处算不出的缩放/解码」——调用方据此**不写**尺寸，
+    而不是把上游的数原样报出去。
+    """
+    resolved, unclear = {}, set()
     for target in targets:
         path = {}
         nid = target
@@ -3096,23 +3170,40 @@ def _pixel_path_sizes(nodes, targets, source_size, num):
                 resolved[nid] = size
                 break
             path[nid] = node
-            nid = _pixel_input_ref(node)
+            nid = _pixel_input_ref(node, nodes)
         if nid in path:
             continue
         size = resolved.get(nid)
+        dirty = nid in unclear
         for upstream_id, node in reversed(path.items()):
-            size = _scaled_dimensions(node, size, num) or size
+            scaled = _scaled_dimensions(node, size, num) if size is not None else None
+            if scaled is not None:
+                size = scaled
+            elif size is not None and _is_resample_node(node):
+                # 认识这个节点，但不知道它把尺寸改成多少（VAE 解码倍率取决于 VAE 本体）。
+                # 值按「原样透传」估一份给需要 best-effort 的调用方，同时标记不可信 ——
+                # 不然这里写成 None 会把下游本来正确的成品尺寸一起毁掉。
+                dirty = True
+            if dirty:
+                unclear.add(upstream_id)
             resolved[upstream_id] = size
-    return resolved
+    return resolved, unclear
 
 
 def _latent_scale_size(nodes, last_sampler_id, source_size, num):
-    """优先用保存节点的尺寸。没有保存节点时，查看最后一个采样器的图像输出链。"""
+    """优先用保存节点的尺寸。没有保存节点时，查看最后一个采样器的图像输出链。
+
+    返回 `(size, exact)`。`exact=False` 表示这条链跨过了「认识、但算不出倍率」的
+    节点（典型是 VAE 解码 —— 倍率取决于 VAE 本体，PNG 里看不出来），此时 size
+    只是「把 scale_by 连乘了一遍」的估算，需要调用方再按量级把关；
+    `exact=True` 是逐段精确算出来的，**不该**再卡量级（768 起手固定放大到
+    1920 是 2.5 倍，两段 1.5×2 是 3 倍，都是正常用法）。
+    """
     downstream, outputs = {}, []
     for nid, node in nodes.items():
         if not isinstance(node, dict) or not _node_executes(node):
             continue
-        parent = _pixel_input_ref(node)
+        parent = _pixel_input_ref(node, nodes)
         if parent is None:
             continue
         downstream.setdefault(parent, []).append(nid)
@@ -3133,9 +3224,14 @@ def _latent_scale_size(nodes, last_sampler_id, source_size, num):
             else:
                 outputs.append(nid)
 
-    sizes = _pixel_path_sizes(nodes, outputs, source_size, num)
+    # 这里**不用** unclear 过滤：成品尺寸常跨过 VAE 解码（倍率取决于 VAE 本体，
+    # PNG 里看不出来），一刀切会把原本正确的 1.5× 结果也丢掉。改成把 unclear
+    # 作为 `exact` 标记交回调用方：只有估算值才按量级把关，精确值原样采用。
+    sizes, unclear = _pixel_path_sizes(nodes, outputs, source_size, num)
     known = {sizes.get(nid) for nid in outputs}
-    return next(iter(known)) if len(known) == 1 else None
+    if len(known) != 1:
+        return None, False
+    return next(iter(known)), not any(nid in unclear for nid in outputs)
 
 
 def _entry_active(e: dict) -> bool:
@@ -4255,6 +4351,17 @@ def parse_comfy_prompt(obj: dict) -> dict:
         up = obj.get(v[0])
         if not isinstance(up, dict):
             return None
+        _ukt = _ct_key(up)
+        _uinp = _inp(up)
+        if ("mathexpression" in _ukt or "resolutionselector" in _ukt
+                or ("expression" in _uinp and "values.a" in _uinp)):
+            # 数值不是字面量，而是运行时算出来的（Krea 的尺寸链、拆步数窗口）。
+            # 只对这两类语义明确的节点求值；求不出来就当没读到，不再往下兜底 ——
+            # 兜底会跟到源节点把「步数」读成别的数字。
+            _c = _const_of(obj, v, depth + 1)
+            if isinstance(_c, (int, float)) and not isinstance(_c, bool):
+                return int(_c) if float(_c).is_integer() else _c
+            return None
         _sk = _switch_selected_key(up, obj)
         if _sk:
             # 直通开关对数值也只是一次搬运（steps ← 开关 ← 快速/质量两档 PrimitiveInt）。
@@ -5142,7 +5249,15 @@ def parse_comfy_prompt(obj: dict) -> dict:
             _w0, _h0 = sizes[0]
             s["size"] = f"{_w0} x {_h0}"
             last_sampler = (ordered_ids[-1] if ordered_ids else _node_id_of(obj, ks)) if unique_order else None
-            _out = _latent_scale_size(obj, last_sampler, latent_source_size, resize_number)
+            _out, _exact = _latent_scale_size(obj, last_sampler, latent_source_size,
+                                             resize_number)
+            # 跨过算不出的解码节点时，结果可能只是「把 scale_by 连乘了一遍」
+            # （实测 1888×1056 的链算成 623×348，而成品是 2488×1392）。
+            # 只有这种**估算**才需要量级把关；精确算出来的不卡 —— 固定宽高的
+            # 放大（768 → 1920，2.5×）和多段累乘（1.5×2 = 3×）都是正常用法，
+            # 一刀切会把它们全误杀（output_size_check B5 / B6）。
+            if _out and _w0 and not _exact and not (0.5 <= _out[0] / max(1, _w0) <= 2.0):
+                _out = None
             if _out and _out != (_w0, _h0):
                 s["size_out"] = f"{_out[0]} x {_out[1]}"
     if not s.get("size"):                        # 兜底：节点直接给了宽高（可能是连线引用）
@@ -5153,11 +5268,11 @@ def parse_comfy_prompt(obj: dict) -> dict:
     if s.get("models"):
         stage_ids = [_node_id_of(obj, node) for _, node in _seq]
         try:
-            _st_sz = _pixel_path_sizes(obj, stage_ids, latent_source_size, resize_number)
+            _st_sz, _st_bad = _pixel_path_sizes(obj, stage_ids, latent_source_size, resize_number)
         except Exception:
-            _st_sz = {}                          # 尺寸是附加信息，读不到不能拖垮整条解析
+            _st_sz, _st_bad = {}, set()          # 尺寸是附加信息，读不到不能拖垮整条解析
         for _e, stage_id in zip(s["models"], stage_ids):
-            _wh = _st_sz.get(stage_id)
+            _wh = None if stage_id in _st_bad else _st_sz.get(stage_id)
             if _wh:
                 _e["w"], _e["h"] = int(_wh[0]), int(_wh[1])
     # ---- G2（2026-12-01）：Flux guidance / CLIP 跳层 ----
