@@ -7996,7 +7996,18 @@ def thumb_for(p: Path, size: int = 320):
 
 IDX_FILE = DATA_DIR / "prompt_index.json"
 IDX_IMG_EXTS = (".png", ".jpg", ".jpeg", ".webp")   # 参与提示词索引的格式
-PARSER_VER = 30         # 采样依赖顺序、静音节点和高级采样区间变更后重建旧索引。
+PARSER_VER = 31         # 采样依赖顺序、静音节点和高级采样区间变更后重建旧索引。
+# 31（2026-12-11）：开关分支 + 出图尺寸两批口径变更。**必须升版** —— 影响的是
+#   「已经解析过、已经进索引」的图，而 277 张真图 A/B 实测有 35 张结果变化
+#   （34 张纯 size 新增，另 2 张正文从 8168/9417 字缩到 3818/4085 字、
+#   sampler/scheduler/steps/cfg 从死分支改回选中分支）。不重建的话，
+#   用户打开那些图看到的仍是旧值，会认为「改了完全没有效果」：
+#   ① 开关节点（Impact select / rgthree any / ComfySwitchNode）按**选中分支**解析，
+#      不再从并行死分支取采样器 —— 样图此前读成 er_sde / simple、缺 steps/cfg；
+#   ② 活跃子图过滤：没有执行到子图里的并行采样器不再进结果，models 从 10 段降到 4 段；
+#   ③ MOSS 布局节点塞进 positive 的 JSON 原件不再当正文；
+#   ④ 出图尺寸：分辨率选择器按「宽高比 + 百万像素 + 对齐倍数」现算（1888×1056），
+#      ComfyMathExpression 的表达式按 AST 白名单现算（steps 30 / end_at_step 15）。
 # 30（2026-12-04）：`parsed.models[i]` 多了一个 `loras`（该段 model 链上读到的 LoRA），
 #   界面据此把 LoRA 按段分组。**必须升版**：老索引里没有这个字段，不重建的话
 #   已入库的图仍按平表显示 —— 用户会以为「改了一点效果都没有」。
