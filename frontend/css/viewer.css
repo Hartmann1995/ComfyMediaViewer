@@ -174,6 +174,15 @@
 #meta .cpv{cursor:copy;border-bottom:1px dashed var(--border2)}
 #meta .cpv:hover{color:var(--ac-tx);border-bottom-color:var(--ac)}
 #meta .vidinfo{color:var(--tx3)}
+/* 出图尺寸第三态（2026-12-11）：基础尺寸 → 成品尺寸，但成品那一端**不是**从工作流
+   推出来的，而是文件的实际像素。箭头置灰 + 尾巴标「文件」，免得被当成解析结果。
+   两端都为真（解析出放大链）时走 .sz-arw 的普通色，不受这条影响。
+   色彩一律走令牌 —— 明暗主题与两套皮肤各自跟随，不写死色值。 */
+#meta .sz-arw{font-style:normal;color:var(--tx2);padding:0 .22em}
+#meta .sz-arw.sz-est{color:var(--tx3)}
+#meta .sz-src{color:var(--tx3);font-size:var(--fs-micro);margin-left:.35em;cursor:help}
+/* 芯片行里它是 flex 项，间距由 .st-tags 的 gap 给，别再叠一层外边距 */
+#meta .st-tags .sz-src{margin-left:0}
 #meta pre{background:var(--code-bg);border:1px solid var(--border);border-radius:var(--r-md);
   padding:var(--sp-2) var(--sp-3);overflow:auto;max-height:calc(300px*var(--fsx));white-space:pre-wrap;
   word-break:break-all;color:var(--code-tx);margin:0;font-family:var(--mono);

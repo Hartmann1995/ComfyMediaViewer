@@ -950,6 +950,66 @@ function normDim(s){
   return String(s||"").replace(/\s+/g,"").replace(/[×X]/g,"x").toLowerCase();
 }
 
+/* ---------------- 出图尺寸的三种状态（2026-12-11） ----------------
+   起因：主人问「读不出工作流的尺寸时，为什么不能直接用图片本身的物理分辨率」。
+   物理分辨率其实一直都在 —— 后端对**任何**图片都会塞 IHDR（`server.py` 的 png_meta
+   与 parse_jpeg_meta 都写），索引里另有独立的 `dim` 字段，总览那格「尺寸」显示的就是它。
+   但它不能拿去填 `P.size`：`size` 是**生成参数**（下次该用多少出图），放大过的图
+   物理尺寸更大，写回 EmptyLatentImage 会让下次再放大一遍。
+   也不该填 `P.size_out`：那个字段说的是「这条链把尺寸改成了多少」，拿文件尺寸顶上去
+   等于把**结论**当成**推导** —— 解析器算错了也永远显示「正确」，是最难查的一类 bug。
+
+   折中：真解析出放大链，就画实心箭头；只有文件尺寸、没有推导过程时，照样把差异标出来，
+   但箭头置灰、右端加虚线（可悬停），明确它是「文件事实」而不是「我们算出来的」。
+   两者都没有／相等时保持原样只显示一个数（总览已显示物理尺寸，这里不重复）。
+   态：① out=算出来的成品 ② out=文件尺寸且 est ③ 无箭头 */
+function metaSizeState(P, dim){
+  if(!P || !P.size) return null;
+  const base=P.size;
+  if(P.size_out && normDim(P.size_out)!==normDim(base)){
+    return {base:base, out:P.size_out, est:false};
+  }
+  if(dim && normDim(dim)!==normDim(base)){
+    return {base:base, out:dim, est:true};
+  }
+  return {base:base, out:"", est:false};
+}
+
+const SZ_EST_TIP="右端取自文件的实际像素；放大倍率取决于 VAE 本体，元数据里推不出来";
+
+/* 纯文本（复制用 / 表格行用）。**不含**装饰字符 —— 复制出去要能直接用。 */
+function metaSizeText(st){
+  if(!st) return "";
+  return st.out ? (st.base+" → "+st.out) : st.base;
+}
+
+/* 富文本（界面用）。est 态只加两个视觉信号：灰箭头 + 外围「文件」标注。
+   ⚠️ 标注**不能**塞进芯片内部：--fsx 拉到 150% 时芯片 263px、标签行只有 252px，
+   实测溢出 11px（纯显示层改动也得过字号档位这一关）。做成同级元素后由 flex-wrap
+   兜住 —— 放不下时它自己换行，芯片保持完整。 */
+function metaSizeHtml(st){
+  if(!st) return "";
+  if(!st.out) return esc(st.base);
+  if(!st.est) return esc(st.base)+'<span class="sz-arw">→</span>'+esc(st.out);
+  return esc(st.base)
+    +'<span class="sz-arw sz-est" data-tip="'+esc(SZ_EST_TIP)+'">→</span>'
+    +esc(st.out);
+}
+
+/* 第三态的外围标注（空串 = 不是第三态）。调用方负责决定放哪儿：
+   芯片行里作为**同级**元素，字段表里直接拼在值后面。 */
+function metaSizeMark(st){
+  return (st && st.est)
+    ? '<span class="sz-src" data-tip="'+esc(SZ_EST_TIP)+'">文件</span>' : "";
+}
+
+/* 整块可复制单元：data-cp 存纯文本，内容可带标记。 */
+function metaSizeCp(st){
+  const txt=metaSizeText(st);
+  return '<span class="cpv" data-tip="点击复制" data-cp="'+esc(txt)+'">'
+    +metaSizeHtml(st)+metaSizeMark(st)+'</span>';
+}
+
 /* 单段 / 共享采样参数卡（与多段采样流水卡同构：顶行模型名、中行采样器+步数/CFG、底行 Seed + 可选差异微标） */
 /* 2026-12-04（用户反馈）：原先只有 CFG / Seed 带标题，模型、采样器、步数是裸值，
    而且 .st-mid 用 space-between 把「采样器」和「步数 / CFG」撑到两端、Seed 单占一行，
@@ -962,9 +1022,12 @@ function metaSamplingBody(P, opts){
   const cell=v=>(v==null||v==="")?"—":String(v);
   const sp=(P.sampler||"")+(P.scheduler?" / "+P.scheduler:"");
   const tags=[];
-  if(opts.showSize){
-    const szTxt=opts.hasUp?(P.size+" → "+P.size_out):P.size;
-    tags.push('<span class="st-tag cpv" data-tip="点击复制" data-cp="'+esc(szTxt)+'">'+esc(szTxt)+'</span>');
+  if(opts.showSize && opts.sz){
+    tags.push('<span class="st-tag cpv" data-tip="点击复制" data-cp="'
+      +esc(metaSizeText(opts.sz))+'">'+metaSizeHtml(opts.sz)+'</span>');
+    /* 标注与芯片同级（不是子元素）：150% 字号下芯片本身已经贴到行宽，
+       塞进去会把它撑出 11px，见 metaSizeHtml 的头注。 */
+    if(metaSizeMark(opts.sz)) tags.push(metaSizeMark(opts.sz));
   }
   if(P.denoise!=null && Number(P.denoise)!==1) tags.push('<span class="st-tag st-dn">重绘 '+esc(String(P.denoise))+'</span>');
   if(P.guidance!=null) tags.push('<span class="st-tag">Guidance '+esc(String(P.guidance))+'</span>');
@@ -1278,9 +1341,11 @@ function renderMetaDarkroom(j,it){
         && (withP.length<STAGES.length || new Set(STAGES.map(metaStageSig)).size>1);
     }
     const ovDim=(it.type==="image"&&m.IHDR)?m.IHDR:"";
-    const hasUp=!!(P.size&&P.size_out&&normDim(P.size_out)!==normDim(P.size));
+    /* 三态判据收在 metaSizeState 里（含「只有文件尺寸」那种），这里只管排版 */
+    const SZ=metaSizeState(P, ovDim);
+    const hasUp=!!(SZ&&SZ.out);
     /* 总览已展示与 IHDR 相同的尺寸时不再重复，仅在有放大过程或与文件尺寸不一致（如视频/裁切）时补充显示 */
-    const showSize=!!(P.size && (hasUp || !ovDim || normDim(P.size)!==normDim(ovDim)));
+    const showSize=!!(SZ && (SZ.out || !ovDim));
     const wfMap={t2i:["文生图","t2i"],i2i:["图生图","i2i"],cn:["ControlNet","cn"]};
     const wfMeta=P.wfk?(wfMap[P.wfk]||[P.wfk,"other"]):null;
     const loraBox = (P.loras&&P.loras.length) ? metaLoras(P.loras, STAGES) : "";
@@ -1288,22 +1353,22 @@ function renderMetaDarkroom(j,it){
     if(STAGES && needTable){
       /* 多段异参数：仅有非重复的全局补充（放大尺寸 / Guidance / CLIP 跳层）时才在链路之上出铭牌条 */
       const specs=[];
-      if(showSize) specs.push({k:"出图尺寸", v:P.size+(hasUp?" → "+P.size_out:""), cls:"mono", w:hasUp?12:5});
+      if(showSize) specs.push({k:"出图尺寸", v:metaSizeText(SZ), vh:metaSizeHtml(SZ)+metaSizeMark(SZ), cls:"mono", w:hasUp?12:5});
       if(P.guidance!=null) specs.push({k:"Guidance", v:P.guidance, cls:"mono", w:4});
       if(P.clip_skip!=null) specs.push({k:"CLIP 跳层", v:P.clip_skip, cls:"mono", w:4});
       const packed=packSpecRows(specs);
       if(packed.length){
         body+='<dl class="mdl mdl-grid">'+packed.map(r=>'<div class="mrow has-cp" style="--sp:'+r.span+'"><dt>'+esc(r.k)+'</dt><dd'
-          +(r.cls?' class="'+r.cls+'"':"")+'><span class="cpv" data-tip="点击复制" data-cp="'+esc(r.v)+'">'+esc(r.v)+'</span></dd></div>').join("")+'</dl>';
+          +(r.cls?' class="'+r.cls+'"':"")+'><span class="cpv" data-tip="点击复制" data-cp="'+esc(r.v)+'">'+(r.vh||esc(r.v))+'</span></dd></div>').join("")+'</dl>';
       }
       body+=metaStageFlow(STAGES, P.model_hash, P._sampler_order_ambiguous);
     }else if(STAGES){
       /* 多模型共享同一套采样参数：模型行 + 共享采样参数收进同一张发丝线卡片 */
-      const sharedItem=metaSamplingBody(P, {showModel:false, showSize, hasUp});
+      const sharedItem=metaSamplingBody(P, {showModel:false, showSize, sz:SZ});
       body+=metaModelBox(STAGES, P.model_hash, sharedItem);
     }else{
       /* 单段采样：与多段采样卡完全同构，紧凑清晰、不重复显示出图尺寸 */
-      const singleItem=metaSamplingBody(P, {showModel:true, showSize, hasUp});
+      const singleItem=metaSamplingBody(P, {showModel:true, showSize, sz:SZ});
       if(singleItem) body+='<div class="st-list st-solo">'+singleItem+'</div>';
     }
     const _pTitle = P.positive_partial ? "正向提示词（不完整）" : "正向提示词";
@@ -1516,8 +1581,16 @@ function renderMetaClassic(j,it){
     }
     /* 出图尺寸：`size` 是潜变量源头的基础尺寸（= 写回 EmptyLatentImage 的值），
        `size_out` 只在链路上真的挂了放大节点时才有。两者不同就把成品标出来 ——
-       只显示基础尺寸会让「1536×864 的图」看着像 1536×864，实际 PNG 是 2304×1296。 */
-    if(P.size) rows.push(["出图尺寸",P.size+(P.size_out&&P.size_out!==P.size?" → "+P.size_out:"")]);
+       只显示基础尺寸会让「1536×864 的图」看着像 1536×864，实际 PNG 是 2304×1296。
+       2026-12-11：没有 `size_out`、但文件确实更大的图也把差异标出来（第三态，
+       箭头置灰 + 右端虚线，见 metaSizeState）—— 否则参数区 1536×864 与总览
+       2304×1296 并排、互不解释。没有箭头时仍走默认分支，与旧版逐字一致。 */
+    const _sz=metaSizeState(P, (it.type==="image"&&m.IHDR)||"");
+    if(_sz){
+      rows.push(_sz.out
+        ? ["出图尺寸", metaSizeText(_sz), metaSizeCp(_sz)]
+        : ["出图尺寸", _sz.base]);
+    }
     /* 出表时这四项由表格按段承载 —— 留着会出现「两套互相矛盾的值」。 */
     if(!needTable){
       if(P.sampler) rows.push(["采样器",P.sampler+(P.scheduler?` / ${P.scheduler}`:"")]);
