@@ -3138,6 +3138,14 @@ def _pixel_path_sizes(nodes, targets, source_size, num):
             scaled = _scaled_dimensions(node, size, num) if size is not None else None
             if scaled is not None:
                 size = scaled
+                if _ct_key(node) in _SCALE_ABS:
+                    # 绝对宽高节点把「上游倍率不明」这件事**抹平**了：它自己写着要
+                    # 多少像素，VAE 解码那个未知倍率已经影响不到它下游 ⇒ 清掉脏标记。
+                    # 反例（2026-12-12，tests/test_cmv_templates 的保存分支）：
+                    # 512 →(LatentUpscale 1024)→ VAE →(ImageScale 1536)→ SaveImage，
+                    # 成品就是 1536；早先因为链上跨了 VAEDecode 被标成「估算」，
+                    # 再被 0.5~2× 量级闸门整条丢掉，size_out 直接消失。
+                    dirty = False
             elif size is not None and _is_resample_node(node):
                 # 认识这个节点，但不知道它把尺寸改成多少（VAE 解码倍率取决于 VAE 本体）。
                 # 值按「原样透传」估一份给需要 best-effort 的调用方，同时标记不可信 ——
@@ -8127,7 +8135,14 @@ def thumb_for(p: Path, size: int = 320):
 
 IDX_FILE = DATA_DIR / "prompt_index.json"
 IDX_IMG_EXTS = (".png", ".jpg", ".jpeg", ".webp")   # 参与提示词索引的格式
-PARSER_VER = 32         # 保存出口链路 + 开关分支 + 出图尺寸：重建旧索引。
+PARSER_VER = 33         # 同名 LoRA 取生效强度 + 绝对宽高重置「未知倍率」：重建旧索引。
+# 33（2026-12-12）：合并后两处解析语义修正，都必须重建索引。
+#   ① LoRA 按文件名去重时，冲击碰撞留下**在生效**的强度 —— 同一个文件挂在两个
+#      加载器上（0.6 与 0）时，早先留下先撞到的 0，界面把生效的 LoRA 显示成已关掉。
+#      索引里存的 `loras` 是旧值 ⇒ 不升版的话搜索/筛选仍按「没启用」判。
+#   ② 出图尺寸：绝对宽高节点（ImageScale/LatentUpscale 写死 width/height）之后，
+#      「上游跨过 VAE 解码、倍率不明」这件事已被抹平，不再把成品尺寸标成估算；
+#      否则 512→1024→VAE→1536 这种链会被 0.5~2× 量级闸门整条丢掉（size_out 消失）。
 # 32（2026-12-11）：合并 PR #9（按保存出口回溯采样链路），**必须升版**。
 #   ⚠️ 合并前两条线各自把 31 定义成了**不同**的解析语义（我方 31：开关分支选中路径
 #   + 出图尺寸现算；PR 线 31：Anima 采样段拆分 + LoraManager 启用位）。同号不同义
