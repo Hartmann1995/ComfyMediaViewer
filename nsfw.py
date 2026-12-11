@@ -80,7 +80,7 @@ def _ensure_deps() -> bool:
             ort = onnxruntime
         except ImportError:
             HAS_ORT = False
-    if (HAS_PIL and Image is None) or ImageOps is None:
+    if HAS_PIL and (Image is None or ImageOps is None):
         try:
             from PIL import Image as _Image, ImageOps as _ImageOps
             Image, ImageOps = _Image, _ImageOps
@@ -199,7 +199,7 @@ def available_models():
         out.append({
             "id": mid, "label": cfg["label"], "desc": cfg["desc"],
             "file": cfg["file"],
-            "ready": bool(p) and HAS_ORT and HAS_PIL,
+            "ready": bool(p) and HAS_ORT and HAS_PIL and HAS_NP,
             "found": bool(p),
             "path": str(p) if p else "",
         })
@@ -240,8 +240,11 @@ _LOAD_ERR = {}                   # {model_id: "TypeName: msg"}
 def _session(model_id: str):
     """懒加载 + 单例。第一次真正要用才加载，进程启动不变慢。"""
     _ensure_deps()
-    if not HAS_ORT or not HAS_PIL:
-        _LOAD_ERR[model_id] = ("缺少依赖：" + ("onnxruntime" if not HAS_ORT else "Pillow"))
+    if not HAS_ORT or not HAS_PIL or not HAS_NP:
+        missing = [name for name, available in (
+            ("onnxruntime", HAS_ORT), ("Pillow", HAS_PIL), ("numpy", HAS_NP)
+        ) if not available]
+        _LOAD_ERR[model_id] = "缺少依赖：" + "、".join(missing)
         return None, None
     with _SESS_LOCK:
         if model_id in _SESS:

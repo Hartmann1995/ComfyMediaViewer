@@ -219,7 +219,6 @@ $("#bDel").onclick=()=>{
        清 S.items：标签筛选生效时 applyFilter 的源是 S.tagView，于是提示「已删除 N 个」，
        卡片却仍留在网格里（可点开一张已不在磁盘的图、可再勾选、再删必然全失败）。 */
     purgePaths([...dead]);
-    if(window.mvUpdateTrashBadge) window.mvUpdateTrashBadge();   // V2：删完同步顶栏角标
     const donePaths=[...dead];
     const left = paths.length - ok;                    // 没删掉的（含失败 + 被截断）
     const msg = left ? `已删除 ${ok} 个，未删除 ${left} 个`
@@ -311,6 +310,28 @@ const vObs=new IntersectionObserver(ens=>{
 /* 从内存列表移除已删除文件并重渲染（查重/批量删除共用） */
 let PURGE_T=null;
 let PURGE_PEND=null;   // 已经加了 .removing、但淡出动画还没落地的那一批（E6-5）
+function deletedPathKey(path){
+  const key=String(path).replace(/\\/g,"/");
+  return /^[a-z]:\/|^\/\//i.test(key) ? key.toLowerCase() : key;
+}
+function removeDeletedPaths(paths){
+  const dead=new Set(Array.from(paths, deletedPathKey));
+  const keep=it=>!dead.has(deletedPathKey(it.path));
+  S.items=S.items.filter(keep);
+  S.view=S.view.filter(keep);
+  if(S.tagView) S.tagView=S.tagView.filter(keep);
+  if(S.metaMap){
+    for(const path of Object.keys(S.metaMap)){
+      if(dead.has(deletedPathKey(path))) delete S.metaMap[path];
+    }
+  }
+  for(const path of batchSel){
+    if(dead.has(deletedPathKey(path))) batchSel.delete(path);
+  }
+  if(batchOn) updateBatchBar();
+  viewGen++;
+  window.mvUpdateTrashBadge?.();
+}
 function purgePaths(paths, onCommit){
   /* E6-5：`commit` 原先闭包捕获**当次**的 `dead`，而「上一次还没落地就再来一次」
      的分支写的是 `clearTimeout(...); commit();` —— 它取消的是**上一次**的定时器，
@@ -321,17 +342,7 @@ function purgePaths(paths, onCommit){
      现在 `commit(deadSet)` 收一个集合，补提交时把上一批并入 —— 两批都不丢。 */
   const dead=new Set(paths);
   const commit=(deadSet)=>{
-    S.items=S.items.filter(it=>!deadSet.has(it.path));
-    if(S.tagView) S.tagView=S.tagView.filter(it=>!deadSet.has(it.path));  // 标签筛选基准列表同步清理
-    if(S.metaMap) for(const p of deadSet) delete S.metaMap[p];
-    for(const p of deadSet) batchSel.delete(p);
-    if(batchOn) updateBatchBar();
-    /* A9（10-15 全代码审计）：purgePaths 只改内存 + 重算视图，却**不 ++viewGen** ——
-       删除期间若有在途的异步加载回来（自动刷新的 silentReload、或提示词搜索），
-       它会拿「删除前」的目录快照整片覆盖 S.items ⇒ 刚删掉的卡片复活、计数回跳，
-       点开还是空的。本函数改变了**权威视图**，按 state.js「权威视图世代」的约定
-       必须 ++viewGen 作废在途加载（与 load / loadFavView / setTagFilter 同款）。 */
-    viewGen++;
+    removeDeletedPaths(deadSet);
     applyFilter();
     refreshStatsSoon();                            // 删除会改变目录数量口径
     /* 2026-10-16：唯一的「视图已重建」挂点 —— 大图删除接替必须在这里兑现，

@@ -82,7 +82,7 @@ function thumbURL(it, dpr){
    另外 `load()` 的渲染失败回滚要还原 `snap.items` —— 不预置时回滚会把状态还原成
    **undefined**，「已恢复上一个目录」实际上恢复成"什么都没有"。
    门禁：tests/preload_interaction_check.py（把 /api/list 延迟 5s 制造真实未就绪窗口）。 */
-let S = { root: "", path: "", view: [], items: [], dirs: [], shown: 0, idx: -1, hasThumb: false, curMeta: null, favCats: [], extraCats: [], expandDirs: false, cardStar: new WeakMap(), cardEl: new WeakMap(), stats: null, solo: null,
+let S = { root: "", path: "", view: [], items: [], dirs: [], shown: 0, idx: -1, hasThumb: false, curMeta: null, favCats: [], extraCats: [], expandDirs: false, cardStar: new WeakMap(), cardEl: new WeakMap(), stats: null, solo: null, readonly: null,
   /* ---------- H2（2026-10-07）筛选状态对象：幽灵控件清零 ----------
      原先有 4 个 `<select>` 把**筛选状态直接存在 DOM 里**（读 `.value` 判断当前条件）：
        `#filter`（类型）· `#favcat`（收藏分类）· `#wfClass`（工作流分类）· `#markState`（标记状态）

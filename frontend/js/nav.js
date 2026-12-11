@@ -317,14 +317,14 @@ function step(d){ const v=curList(); const at=curIdx();
   if(at<0){                                          // 无定位：← 与 → 一样，从第一个可开项开始
     for(let i=0;i<v.length;i++){
       const t=v[i];
-      if(t && (t.type==="image"||t.type==="video")){ openLb(i); return; }
+      if(t && (t.type==="image"||t.type==="video")){ openLb(i, !!S.solo); return; }
     }
     _stepTip("这个列表里没有可看的图片或视频"); return;
   }
   let n=at+d;                                        // 单图列表只有 1 张 → 自然不动
   while(n>=0 && n<v.length){
     const it=v[n];
-    if(it && (it.type==="image"||it.type==="video")){ openLb(n); return; }
+    if(it && (it.type==="image"||it.type==="video")){ openLb(n, !!S.solo); return; }
     n+=d;
   }
   _stepTip(d>0 ? "已经是最后一张" : "已经是第一张");
@@ -389,9 +389,7 @@ $("#btnDel").onclick=()=>{ const it=curItem();
         body:JSON.stringify({path:it.path})});
       if(j.error || j.ok===false){ toast(j.error||"删除失败","err"); return; }
       noteDeleteMeta(j);                     // §6.1：文件删了、元数据没写回要说出来
-      // 从列表与视图中移除
-      const i1=S.items.indexOf(it); if(i1>=0) S.items.splice(i1,1);
-      const i2=S.view.indexOf(it);  if(i2>=0) S.view.splice(i2,1);
+      removeDeletedPaths([it.path]);
       S.idx=-1;                                // 先复位：视图变短后旧下标可能越界
       applyFilter();                           // 重建视图
       if(wasOn){

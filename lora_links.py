@@ -5,6 +5,7 @@ LoRA Manager SQLite cache; does not import or modify the plugin.
 """
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -127,7 +128,9 @@ class Resolver:
                 settings = read_json(directory / 'settings.json')
                 active = settings.get('active_library', 'default')
                 libraries = settings.get('libraries', {})
-                library = libraries.get(active, {}) if isinstance(libraries, dict) else {}
+                library = libraries.get(active, {}) if isinstance(libraries, dict) and isinstance(active, str) else {}
+                if not isinstance(library, dict):
+                    library = {}
                 for config in (settings, library):
                     folders = config.get('folder_paths', {})
                     values = folders.get('loras', []) if isinstance(folders, dict) else []
@@ -149,7 +152,15 @@ class Resolver:
                             connection.execute('PRAGMA query_only=ON')
                             rows = connection.execute("SELECT file_path, modified, size, sha256, civitai_model_id, civitai_id FROM models WHERE model_type IN ('lora','loras')").fetchall()
                             for path, modified, size, digest, mid, vid in rows:
-                                records[os.path.normcase(os.path.abspath(path))] = {'modified': modified, 'size': size, 'sha256': digest, 'civitai': {'modelId': mid, 'id': vid}}
+                                if isinstance(path, str) and path:
+                                    try:
+                                        resolved = str(Path(path).resolve())
+                                    except OSError:
+                                        resolved = os.path.abspath(path)
+                                    records.setdefault(os.path.normcase(resolved), {
+                                        'modified': modified, 'size': size, 'sha256': digest,
+                                        'civitai': {'modelId': mid, 'id': vid},
+                                    })
                         finally:
                             connection.close()
                     except (sqlite3.Error, OSError, ValueError):
@@ -200,9 +211,15 @@ class Resolver:
         path = entry['path']
         before = path.stat()
         metadata = read_json(path.with_suffix('.metadata.json')) or entry['metadata']
-        current = (not metadata.get('modified') or abs(float(metadata['modified']) - before.st_mtime) < 2)
-        current = current and (not metadata.get('size') or int(metadata['size']) == before.st_size)
-        url = page_url(metadata.get('civitai') or {}) if current else None
+        try:
+            modified = float(metadata.get('modified') or 0)
+            size = int(metadata.get('size') or 0)
+            current = bool(modified or size) and (not modified or abs(modified - before.st_mtime) < 2)
+            current = current and (not size or size == before.st_size)
+        except (ValueError, TypeError, OverflowError):
+            current = False
+        civitai = metadata.get('civitai')
+        url = page_url(civitai) if current and isinstance(civitai, dict) else None
         if not url:
             legacy = read_json(path.with_suffix('.civitai.info'))
             # Legacy sidecars have no timestamp; verify their SHA256 before trusting IDs.
@@ -222,28 +239,38 @@ class Resolver:
             self._cache_set(data_dir, 'file:' + signature, digest)
         # Moving/restoring models can change timestamps without changing contents.
         if str(metadata.get('sha256', '')).lower() == digest:
-            url = page_url(metadata.get('civitai') or {})
+            url = page_url(civitai) if isinstance(civitai, dict) else None
             if url:
                 return {'status': 'matched', 'url': url, 'source': 'LoRA Manager'}
         for file in legacy.get('files', []) if isinstance(legacy.get('files'), list) else []:
-            if isinstance(file, dict) and str((file.get('hashes') or {}).get('SHA256', '')).lower() == digest:
+            hashes = file.get('hashes') if isinstance(file, dict) else None
+            if isinstance(hashes, dict) and str(hashes.get('SHA256', '')).lower() == digest:
                 url = page_url(legacy)
                 if url:
                     return {'status': 'matched', 'url': url, 'source': 'LoRA Manager'}
         return self._lookup(digest, data_dir, fallback)
 
+    @staticmethod
+    def _cache_time(item):
+        stamp = item.get('time') if isinstance(item, dict) else None
+        if type(stamp) in (int, float) and 0 < stamp <= time.time() + 300 and math.isfinite(stamp):
+            return stamp
+        return None
+
     def _cache_get(self, directory, key):
         with self.cache_lock:
             item = read_json(directory / 'lora-links-cache.json').get(key)
-            if isinstance(item, dict) and time.time() - item.get('time', 0) < 7 * 86400:
+            stamp = self._cache_time(item)
+            if stamp is not None and time.time() - stamp < 7 * 86400:
                 return item.get('value')
 
     def _cache_set(self, directory, key, value):
         with self.cache_lock:
             path = directory / 'lora-links-cache.json'
-            cache = read_json(path)
+            cache = {k: item for k, item in read_json(path).items()
+                     if self._cache_time(item) is not None}
             cache[key] = {'time': time.time(), 'value': value}
-            cache = dict(sorted(cache.items(), key=lambda kv: kv[1].get('time', 0))[-2000:])
+            cache = dict(sorted(cache.items(), key=lambda kv: kv[1]['time'])[-2000:])
             try:
                 directory.mkdir(parents=True, exist_ok=True)
                 tmp = path.with_suffix('.tmp')

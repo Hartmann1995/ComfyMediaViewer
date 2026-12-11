@@ -1,0 +1,835 @@
+import concurrent.futures
+import hashlib
+import hmac
+import http.client
+import io
+import json
+import os
+from pathlib import Path
+import sqlite3
+import struct
+import tempfile
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+from urllib.parse import urlencode
+
+import lora_links
+import nsfw
+import server
+import ws_client
+
+
+class MemoryConnection:
+    """Run the real HTTP handler with an in-memory connection."""
+    def __init__(self, request):
+        self.request = io.BytesIO(request)
+        self.response = io.BytesIO()
+
+    def makefile(self, mode, *args):
+        assert mode == "rb"
+        return self.request
+
+    def sendall(self, data):
+        self.response.write(data)
+
+    def gettimeout(self):
+        return 1
+
+    def settimeout(self, timeout):
+        pass
+
+
+class RequestBoundaries(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.gallery = self.root / "gallery"
+        self.data = self.gallery / "app-data"
+        self.trash = self.data / "trash"
+        self.solo = self.data / "solo"
+        self.trash.mkdir(parents=True)
+        self.solo.mkdir()
+        self.settings = self.data / "settings.json"
+        self.original_settings = b'{"delete_mode":"app","trash_keep_days":30}'
+        self.settings.write_bytes(self.original_settings)
+        self.trash_index = self.trash / "index.json"
+        self.trash_index.write_text("{}", encoding="utf-8")
+        self.photo = self.gallery / "example.png"
+        self.photo.write_bytes(b"\x89PNG\r\n\x1a\nfixture")
+        patcher = patch.multiple(
+            server, DATA_DIR=self.data, TRASH_DIR=self.trash, SOLO_DIR=self.solo,
+            SETTINGS_FILE=self.settings, DATA_LOCK_FILE=self.data / ".data.lock",
+            FAV_FILE=self.data / "favorites.json", TAGS_FILE=self.data / "tags.json",
+            MARKS_FILE=self.data / "marks.json", RECENT_FILE=self.data / "recent.json",
+            NSFW_MANUAL_FILE=self.data / "nsfw_manual.json",
+            STATE=dict(server.STATE, root=str(self.gallery), lan=True, token="paired"),
+            SHELL_TOKEN="test-shell-key", log=lambda *args: None,
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def request(self, path, payload=None, *, remote=False, paired=True, headers=None, method=None):
+        request_headers = {"Host": "192.168.1.2:8765" if remote else "127.0.0.1:8765",
+                           "Connection": "close"}
+        if remote and paired:
+            request_headers["Cookie"] = "cmv_token=paired"
+        if isinstance(payload, dict):
+            request_headers["Content-Type"] = "application/json"
+            payload = json.dumps(payload).encode("utf-8")
+        if payload is not None:
+            request_headers["Content-Length"] = str(len(payload))
+        request_headers.update(headers or {})
+        method = method or ("POST" if payload is not None else "GET")
+        request = f"{method} {path} HTTP/1.0\r\n"
+        request += "".join(f"{key}: {value}\r\n" for key, value in request_headers.items())
+        conn = MemoryConnection(request.encode("ascii") + b"\r\n" + (payload or b""))
+        ip = "192.168.1.3" if remote else "127.0.0.1"
+        server.Handler(conn, (ip, 12345), None)
+        response = http.client.HTTPResponse(
+            SimpleNamespace(makefile=lambda *_: io.BytesIO(conn.response.getvalue())),
+            method=method,
+        )
+        response.begin()
+        return response.status, response.headers, response.read()
+
+    def test_paired_lan_client_cannot_change_global_preferences(self):
+        for prefs in ({"delete_mode": "system"}, {"trash_keep_days": 1},
+                      {"download_dir": str(self.root)}, {"nsfw_threshold": 0.75}):
+            with self.subTest(prefs=prefs):
+                code, _, body = self.request("/api/prefs", prefs, remote=True)
+                self.assertEqual(code, 403)
+                self.assertTrue(json.loads(body)["readonly"])
+                self.assertEqual(self.settings.read_bytes(), self.original_settings)
+        code, _, _ = self.request("/api/prefs", {"trash_keep_days": 29}, headers={
+            "Origin": "HTTP://127.0.0.1:8765", "Sec-Fetch-Site": "same-origin",
+        })
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(self.settings.read_bytes())["trash_keep_days"], 29)
+
+    def write_prompt_png(self, graph):
+        from PIL.PngImagePlugin import PngInfo
+
+        meta = PngInfo()
+        meta.add_text("prompt", json.dumps(graph))
+        meta.add_text("workflow", json.dumps({"seed": 2**64 - 1}))
+        server.Image.new("RGB", (8, 8)).save(self.photo, pnginfo=meta)
+
+    @unittest.skipUnless(server.HAS_PIL, "Pillow required")
+    def test_metadata_response_preserves_top_level_and_stage_seeds(self):
+        seed = 2**64 - 1
+        graph = {
+            "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "base.safetensors"}},
+            "2": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "refiner.safetensors"}},
+            "3": {"class_type": "KSampler", "inputs": {"model": ["1", 0], "steps": 20, "seed": seed}},
+            "4": {"class_type": "KSampler", "inputs": {"model": ["2", 0], "steps": 20, "seed": 0,
+                                                        "latent_image": ["3", 0]}},
+        }
+        self.write_prompt_png(graph)
+        code, _, body = self.request("/api/meta?" + urlencode({"p": str(self.photo)}))
+        self.assertEqual(code, 200)
+        response = json.loads(body)
+        self.assertEqual(response["parsed"]["seed"], str(seed))
+        self.assertEqual([m["seed"] for m in response["parsed"]["models"]], [str(seed), "0"])
+        self.assertEqual(json.loads(response["meta"]["prompt"]), graph)
+        self.assertEqual(json.loads(response["meta"]["workflow"])["seed"], seed)
+
+    @unittest.skipUnless(server.HAS_PIL, "Pillow required")
+    def test_search_reparses_unchanged_images_when_parser_cache_upgrades(self):
+        graph = {
+            "1": {"class_type": "Lora Loader (LoraManager)", "inputs": {
+                "loras": {"__value__": [{"name": "disabled.safetensors", "strength": 0.75, "active": False}]},
+                "lora_syntax": "<lora:disabled:0.75>",
+            }},
+            "2": {"class_type": "KSampler", "inputs": {"model": ["1", 0], "steps": 20}},
+        }
+        self.write_prompt_png(graph)
+        gallery = str(self.gallery)
+        cache = self.data / "prompt_index.json"
+        initial = dict(server.IDX, root=None, map={})
+        with patch.multiple(server, IDX_FILE=cache, IDX_GEN=[1], IDX=dict(initial)):
+            with patch.object(server, "PARSER_VER", server.PARSER_VER - 1), patch.object(
+                    server, "parse_meta", return_value={"loras": ["disabled (0.75)"]}):
+                server._index_builder(gallery, 1)
+            self.assertIn("disabled (0.75)", json.loads(cache.read_text("utf-8"))["map"][str(self.photo)]["loras"])
+        with patch.multiple(server, IDX_FILE=cache, IDX_GEN=[1], IDX=dict(initial)):
+            server._index_builder(gallery, 1)
+            self.assertEqual(server.IDX["map"][str(self.photo)]["loras"], "")
+            self.assertEqual(server.search_index("disabled")["results"], [])
+            self.assertEqual(json.loads(cache.read_text("utf-8"))["pver"], server.PARSER_VER)
+
+    def test_data_directory_migration_preserves_manual_labels(self):
+        with patch.object(server, "_NSFW_MANUAL", {"at": -1.0, "map": {}}):
+            server.set_nsfw_manual(str(self.photo), "nsfw")
+            expected = server.load_nsfw_manual()
+            self.assertEqual(expected, {str(self.photo.resolve()): "nsfw"})
+        target = self.root / "new-data"
+        result = server._migrate_data(self.data, target)
+        self.assertEqual(result["failed"], 0)
+        with patch.multiple(server, DATA_DIR=target, NSFW_MANUAL_FILE=target / "nsfw_manual.json",
+                            _NSFW_MANUAL={"at": -1.0, "map": {}}):
+            self.assertEqual(server.load_nsfw_manual(), expected)
+
+    def test_export_guards_application_data_and_cleans_failed_writes(self):
+        for dest in (self.settings, self.trash_index):
+            self.assertFalse(server._export_dest_allowed(str(dest))[0])
+            code, _, _ = self.request("/api/export_save", {"path": str(self.photo), "dest": str(dest)})
+            self.assertEqual(code, 400)
+        self.assertEqual(self.settings.read_bytes(), self.original_settings)
+        self.assertEqual(self.trash_index.read_bytes(), b"{}")
+        self.assertTrue(server._export_dest_allowed(str(self.gallery / "allowed.json"))[0])
+        self.assertTrue(server._export_dest_allowed(str(self.root / "scratch.json"))[0])
+        self.assertFalse(server._export_dest_allowed(str(self.gallery / "no.txt"))[0])
+        dest = self.gallery / "workflow.json"
+        dest.write_bytes(b"old")
+        with patch.object(server, "export_workflow", return_value={"ok": True, "json": "{}", "source": "png"}):
+            with patch.object(server.os, "replace", side_effect=OSError("test write failure")):
+                code, _, _ = self.request("/api/export_save", {"path": str(self.photo), "dest": str(dest)})
+                self.assertEqual(code, 500)
+        self.assertEqual(dest.read_bytes(), b"old")
+        self.assertEqual(list(self.gallery.glob("*.part")), [])
+
+    def test_only_local_info_returns_a_proof_for_a_valid_nonce(self):
+        nonce = "0123456789abcdef" * 2
+        for remote, paired, path, options in (
+            (False, True, "/api/info", {}),
+            (True, True, "/api/info", {}),
+            (True, False, "/api/info", {}),
+            (True, True, "/api/info", {"X-CMV-Probe-Nonce": nonce}),
+            (False, True, "/api/info", {"X-CMV-Probe-Nonce": "invalid"}),
+            (False, True, "/missing", {"X-CMV-Probe-Nonce": nonce}),
+        ):
+            code, headers, _ = self.request(path, remote=remote, paired=paired, headers=options)
+            self.assertNotIn("X-CMV-Shell-Token", headers, code)
+            self.assertNotIn("X-CMV-Shell-Proof", headers, code)
+        code, headers, _ = self.request("/api/info", headers={"X-CMV-Probe-Nonce": nonce})
+        self.assertEqual(code, 200)
+        self.assertNotIn("X-CMV-Shell-Token", headers)
+        expected = hmac.new(b"test-shell-key", nonce.encode("ascii"), hashlib.sha256).hexdigest()
+        self.assertEqual(headers["X-CMV-Shell-Proof"], expected)
+
+    def test_browser_origin_checks_also_apply_to_empty_body_posts(self):
+        for headers in ({"Sec-Fetch-Site": "cross-site"},
+                        {"Referer": "https://example.test/"},
+                        {"User-Agent": "Mozilla/5.0"}):
+            with patch.object(server, "restart_self") as restart:
+                code, _, _ = self.request("/api/restart", b"", headers=headers)
+                self.assertEqual(code, 403)
+                restart.assert_not_called()
+
+    def test_solo_is_readable_but_cannot_modify_gallery_state(self):
+        raw = self.photo.read_bytes()
+        code, _, body = self.request("/api/solo", raw, headers={"Content-Type": "image/png"})
+        self.assertEqual(code, 200)
+        path = Path(json.loads(body)["path"])
+        for endpoint, extras in (
+            ("/api/fav", {}), ("/api/tags", {"op": "add", "tag": "fixture"}),
+            ("/api/tags", {"op": "add_many", "paths": [str(path)], "tags": ["fixture"]}),
+            ("/api/delete", {}), ("/api/mark", {"state": "review"}),
+            ("/api/recent", {}), ("/api/nsfw/label", {"label": "sfw"}),
+        ):
+            with self.subTest(endpoint=endpoint, extras=extras):
+                self.assertEqual(self.request(endpoint, {"path": str(path), **extras})[0], 400)
+        for endpoint in ("/api/file", "/api/meta"):
+            self.assertEqual(self.request(endpoint + "?" + urlencode({"p": str(path)}))[0], 200)
+        os.utime(path, (1, 1))
+        old = self.solo / "old.png"
+        old.write_bytes(raw)
+        os.utime(old, (2, 2))
+        with patch.object(server, "SOLO_KEEP_MAX", 1):
+            self.assertEqual(self.request("/api/solo", raw, headers={"Content-Type": "image/png"})[0], 200)
+        self.assertGreater(path.stat().st_mtime, 2)
+        self.assertFalse(old.exists())
+
+    def test_hash_cache_concurrent_write_and_strict_prune_prefix(self):
+        folder = self.gallery / "img"
+        sibling = self.gallery / "img_temp" / "absent.png"
+        folder.mkdir()
+        files = [folder / f"{i}.png" for i in range(30)]
+        for path in files:
+            path.touch()
+        stat = self.photo.stat()
+        first = threading.Event()
+        with patch.multiple(server, _DH={"map": {}, "dirty": False, "ver": 0},
+                            DUP_HASH_FILE=self.data / "dupes.json"):
+            server._dh_store(str(sibling), stat, 88)
+            server._dh_store(str(folder / "gone.png"), stat, 1)
+
+            def store():
+                first.set()
+                for i, path in enumerate(files):
+                    server._dh_store(str(path), stat, i)
+
+            def save():
+                self.assertTrue(first.wait(2))
+                for _ in range(15):
+                    server._dh_save(str(folder), prune=True)
+
+            with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                writer, saver = pool.submit(store), pool.submit(save)
+                writer.result(5)
+                saver.result(5)
+            server._dh_save(str(folder), prune=True)
+            hashes = json.loads(server.DUP_HASH_FILE.read_bytes())["map"]
+            self.assertEqual(set(hashes), {str(p) for p in [sibling, *files]})
+
+
+    def test_superseded_index_and_nsfw_generations_leave_cache_intact(self):
+        index = self.data / "index.json"
+        index.write_bytes(b"old index")
+        with patch.multiple(server, IDX_FILE=index, IDX_GEN=[2]):
+            server._save_idx_cache({"sample": {}}, str(self.gallery), generation=1)
+        self.assertEqual(index.read_bytes(), b"old index")
+        with patch.multiple(server, NSFW_DIR=self.data, NSFW_GEN=[2]):
+            cache = server._nsfw_cache_path(str(self.gallery))
+            cache.write_bytes(b"old scores")
+            self.assertFalse(server._save_nsfw_cache({}, str(self.gallery), "lite", generation=1))
+        self.assertEqual(cache.read_bytes(), b"old scores")
+        self.assertEqual(list(self.data.glob("*.tmp")), [])
+
+    def test_nsfw_prime_does_not_overwrite_a_scan(self):
+        with patch.multiple(server, NSFW=dict(server.NSFW, building=True, map={"new": {}}),
+                            _nsfw_migrate_legacy=lambda: None):
+            with patch.object(server, "_load_nsfw_cache") as load:
+                server.nsfw_prime(str(self.gallery))
+                load.assert_not_called()
+            self.assertEqual(server.NSFW["map"], {"new": {}})
+
+    def test_thumbnail_gc_only_removes_expired_temporary_files(self):
+        thumbs = self.data / "thumbs"
+        thumbs.mkdir()
+        recent, expired = thumbs / "recent.tmp", thumbs / "expired.tmp"
+        recent.touch()
+        expired.touch()
+        old_time = recent.stat().st_mtime - 301
+        os.utime(expired, (old_time, old_time))
+        with patch.object(server, "THUMB_DIR", thumbs):
+            server.gc_thumbs()
+        self.assertTrue(recent.exists())
+        self.assertFalse(expired.exists())
+
+    def test_recycle_volume_sample_expires(self):
+        missing = self.gallery / "missing.png"
+        with patch.multiple(server, _RB_SAMPLED={}, _RB_SAMPLED_TTL=300):
+            with patch.object(server, "_rb_records", side_effect=[{}, None]) as records:
+                for stamp, expected in ((1, False), (100, False), (302, True)):
+                    with patch.object(server.time, "monotonic", return_value=stamp):
+                        self.assertEqual(server._rb_verify_first_success(missing, 0), expected)
+                self.assertEqual(records.call_count, 2)
+
+    def test_restart_coalesces_requests_and_passes_the_actual_port(self):
+        callbacks = []
+        def fake_thread(*, target, daemon):
+            return SimpleNamespace(start=lambda: callbacks.append(target))
+
+        with patch.multiple(server, _SRV={"port": 8877}, _RESTART_LOCK=threading.Lock(),
+                            _RestartState={"ok": None, "err": ""}):
+            with patch.object(server.threading, "Thread", side_effect=fake_thread):
+                server.restart_self(delay=0, in_shell=True)
+                server.restart_self(delay=0, in_shell=True)
+            self.assertEqual(len(callbacks), 1)
+            argv = ["server.py", "--port", "8765", "--root", str(self.gallery),
+                    "--port=8766", "--lan", "--port", "8767"]
+            with (patch.object(server.sys, "argv", argv),
+                  patch.object(server.subprocess, "Popen", side_effect=OSError("fixture")) as popen):
+                callbacks[0]()
+            args = popen.call_args.args[0]
+            self.assertEqual([arg for arg in args if arg == "--port" or arg.startswith("--port=")],
+                             ["--port"])
+            self.assertEqual(args[args.index("--port") + 1], "8877")
+            self.assertEqual(args[args.index("--root") + 1], str(self.gallery))
+            self.assertIn("--lan", args)
+            self.assertFalse(server._RestartState["ok"])
+            self.assertFalse(server._RESTART_LOCK.locked())
+
+    def test_data_lock_uses_the_current_default_timeout(self):
+        import contextlib
+        @contextlib.contextmanager
+        def lock(path, timeout):
+            self.assertEqual(timeout, 0.1)
+            yield True
+        with patch.multiple(server, DATA_LOCK_TIMEOUT=0.1, _file_lock=lock):
+            with server._data_lock() as acquired:
+                self.assertTrue(acquired)
+
+    def test_batch_export_strips_mov_and_reports_preserved_webm_metadata(self):
+        mov, m4v, webm = (self.gallery / ("sample." + ext) for ext in ("mov", "m4v", "webm"))
+        def box(kind, body):
+            return struct.pack(">I4s", 8 + len(body), kind) + body
+        raw = box(b"ftyp", b"isom") + box(b"moov", box(b"udta", b"private"))
+        mov.write_bytes(raw)
+        m4v.write_bytes(raw)
+        webm.write_bytes(b"webm fixture")
+        dest = self.root / "export"
+        with patch.object(server, "video_meta", return_value={"prompt": "{}"}):
+            result = server.batch_export([str(mov), str(m4v), str(webm)], str(dest))
+        self.assertEqual(result["done"], 3)
+        self.assertEqual([row["name"] for row in result["unclean"]], [webm.name])
+        for item in (mov, m4v):
+            self.assertEqual(item.read_bytes(), raw)
+            self.assertNotIn(b"private", (dest / item.name).read_bytes())
+        self.assertEqual((dest / webm.name).read_bytes(), webm.read_bytes())
+
+
+    def test_single_video_downloads_stream_clean_mov_and_m4v(self):
+        def box(kind, body):
+            return struct.pack(">I4s", 8 + len(body), kind) + body
+
+        raw = box(b"ftyp", b"isom") + box(b"moov", box(b"udta", b"private"))
+        destination = self.root / "downloads"
+        self.settings.write_text(json.dumps({"download_dir": str(destination)}), encoding="utf-8")
+        for ext in (".mov", ".m4v"):
+            with self.subTest(ext=ext):
+                source = self.gallery / ("sample" + ext)
+                source.write_bytes(raw)
+                query = urlencode({"p": str(source), "dl": "1", "clean": "1"})
+                # The in-memory stripper must never be invoked for either download path.
+                with patch.object(server, "strip_meta_checked", side_effect=AssertionError("expected streaming")):
+                    status, headers, body = self.request("/api/file?" + query)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(headers["X-Clean-Applied"], "1")
+                    self.assertIn("sample_clean" + ext, headers["Content-Disposition"])
+                    self.assertEqual(len(body), len(raw))
+                    self.assertNotIn(b"private", body)
+                    status, _, response = self.request("/api/save_download",
+                                                       {"path": str(source), "clean": True})
+                self.assertEqual(status, 200)
+                saved = json.loads(response)
+                self.assertTrue(saved["cleaned"])
+                self.assertEqual(saved["name"], "sample_clean" + ext)
+                self.assertEqual((destination / saved["name"]).read_bytes(), body)
+                self.assertEqual(source.read_bytes(), raw)
+
+    def test_sysinfo_reports_local_permissions(self):
+        with patch.object(server, "sysinfo", return_value={"ok": True}):
+            status, _, response = self.request("/api/sysinfo")
+        self.assertEqual(status, 200)
+        self.assertIs(json.loads(response)["readonly"], False)
+        self.assertEqual(self.request("/api/sysinfo", remote=True)[0], 403)
+
+
+class Parsers(unittest.TestCase):
+    def test_dual_output_negative_prompt(self):
+        def node(kind, **inputs):
+            return {"class_type": kind, "inputs": inputs}
+        for negative in ("unwanted", "unwanted <lora:reject:0.5>"):
+            graph = {
+                "1": node("CheckpointLoaderSimple", ckpt_name="model.safetensors"),
+                "2": node("TextEncodeQwenImage21", prompt="wanted", negative_prompt=negative),
+                "3": node("KSampler", positive=["2", 0], negative=["2", 1], model=["1", 0],
+                          steps=12, cfg=2.5, sampler_name="euler", seed=42),
+            }
+            parsed = server.parse_meta({"prompt": json.dumps(graph)})
+            self.assertEqual((parsed["positive"], parsed["negative"]), ("wanted", "unwanted"))
+            self.assertEqual((parsed["model"], parsed["steps"], parsed["cfg"], parsed["sampler"], parsed["seed"]),
+                             ("model.safetensors", 12, 2.5, "euler", 42))
+
+    @unittest.skipUnless(server.HAS_PIL, "Pillow required for EXIF fixtures")
+    def test_jpeg_and_webp_nested_exif_user_comment(self):
+        from PIL import Image, features
+        text = "正向 sunrise\nNegative prompt: 负向 noise\nSteps: 20, Sampler: Euler, CFG scale: 6, Seed: 1234, Model: demo"
+        ascii_text = text.replace("正向 ", "").replace("负向 ", "")
+        values = [(b"UNICODE\x00" + text.encode(codec), text) for codec in ("utf-16-be", "utf-16-le", "utf-16")]
+        values.append((b"ASCII\x00\x00\x00" + ascii_text.encode(), ascii_text))
+        formats = ["jpg", "webp"] if features.check("webp") else ["jpg"]
+        with tempfile.TemporaryDirectory() as folder:
+            for ext in formats:
+                for raw, expected in values:
+                    with self.subTest(ext=ext, prefix=raw[:10]):
+                        photo = Path(folder) / ("sample." + ext)
+                        exif = Image.Exif()
+                        exif[0x8769] = {0x9286: raw}
+                        Image.new("RGB", (8, 8)).save(photo, exif=exif)
+                        meta = server.parse_jpeg_meta(photo)
+                        self.assertEqual(meta["parameters"], expected)
+                        parsed = server.parse_meta(meta)
+                        self.assertEqual(parsed["positive"], expected.splitlines()[0])
+                        self.assertEqual(parsed["negative"], expected.splitlines()[1].split(": ", 1)[1])
+                        self.assertEqual((parsed["steps"], parsed["sampler"], parsed["cfg"],
+                                          parsed["seed"], parsed["model"]), ("20", "Euler", "6", "1234", "demo"))
+
+    def test_direct_mp4_meta_freeform_keys_and_export(self):
+        def box(kind, body):
+            return struct.pack(">I4s", 8 + len(body), kind) + body
+
+        def item(key, data):
+            return box(b"----", box(b"name", bytes(4) + key) + box(b"data", bytes(8) + data))
+
+        workflow = b'{"nodes":[],"links":[]}'
+        metadata = box(b"meta", bytes(4) + box(b"ilst", item(b"prompt", b'{"1":{}}')
+                                               + item(b"workflow", workflow)))
+        movie = box(b"moov", metadata)
+        self.assertEqual(server._moov_candidates(b"moovjunk" + movie), [8])
+        self.assertEqual(server._mp4_video_meta(movie)["prompt"], '{"1":{}}')
+        self.assertEqual(server._mp4_video_meta(box(b"moov", box(b"udta", metadata)))["workflow"],
+                         workflow.decode())
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "sample.mov"
+            path.write_bytes(movie)
+            self.assertEqual(server.export_workflow(path)["json"], workflow.decode())
+
+    def test_multislot_lora_widgets_are_preserved(self):
+        multi = {"id": 1, "type": "Power Lora Loader", "widgets_values": [{"lora": "keep"}, {}]}
+        single = {"id": 2, "type": "LoraLoader", "widgets_values": ["old", 0.2, 0.3]}
+        server._apply_parsed({"nodes": [multi, single]}, {"loras": ["new.safetensors (0.8)"]})
+        self.assertEqual(multi["widgets_values"], [{"lora": "keep"}, {}])
+        self.assertEqual(single["widgets_values"], ["new.safetensors", 0.8, 0.3])
+
+    def test_loramanager_shared_stacker_only_counts_enabled_loras_in_both_stages(self):
+        def node(kind, **inputs):
+            return {"class_type": kind, "inputs": inputs}
+
+        slots = [{"name": f"lora-{i}.safetensors", "strength": 0.75, "active": i < 5}
+                 for i in range(9)]
+        stack_text = " ".join(f"<lora:lora-{i}:0.75>" for i in range(9))
+        graph = {
+            "1": node("UNETLoader", unet_name="base.safetensors"),
+            "2": node("UNETLoader", unet_name="refiner.safetensors"),
+            "3": node("Lora Stacker (LoraManager)", loras={"__value__": slots}, text=stack_text),
+            "4": node("Lora Loader (LoraManager)", model=["1", 0],
+                      loras={"__value__": []}, lora_stack=["3", 0]),
+            "5": node("Lora Loader (LoraManager)", model=["2", 0],
+                      loras={"__value__": []}, lora_stack=["3", 0]),
+            "6": node("KSampler", model=["4", 0], steps=40),
+            "7": node("KSampler", model=["5", 0], steps=40, latent_image=["6", 0]),
+        }
+        expected = [f"lora-{i}.safetensors (0.75)" for i in range(5)]
+        parsed = server.parse_comfy_prompt(graph)
+        self.assertEqual(parsed["loras"], expected)
+        self.assertEqual([stage["loras"] for stage in parsed["models"]], [expected, expected])
+
+        # 非堆叠输入名也不能读取上游槽位节点的 text 快照。
+        graph["4"]["inputs"]["lora_syntax"] = ["3", 0]
+        parsed = server.parse_comfy_prompt(graph)
+        self.assertEqual(parsed["loras"], expected)
+        self.assertEqual([stage["loras"] for stage in parsed["models"]], [expected, expected])
+
+        # 主模型链同时从加载器和堆叠节点收到同一文件时，只计一条。
+        graph["4"]["inputs"]["loras"]["__value__"] = [slots[0]]
+        parsed = server.parse_comfy_prompt(graph)
+        self.assertEqual(parsed["loras"], expected)
+        self.assertEqual([stage["loras"] for stage in parsed["models"]], [expected, expected])
+
+    def test_disabled_structured_lora_slots_block_text_fallback(self):
+        slot = {"name": "disabled.safetensors", "strength": 0.75, "active": False}
+        encodings = (
+            {"loras": {"__value__": [slot]}},
+            {"lora_1": {"lora": slot["name"], "strength": 0.75, "on": "off"}},
+            {"lora_name": slot["name"], "strength_model": 0.75, "lora_switch": False},
+            {"lora_data": json.dumps([slot])},
+        )
+        for encoded in encodings:
+            with self.subTest(fields=list(encoded)):
+                graph = {
+                    "1": {"class_type": "Lora Loader (LoraManager)", "inputs": {
+                        **encoded, "lora_syntax": "<lora:disabled:0.75>",
+                        "text": "<lora:disabled:0.75>",
+                    }},
+                    "2": {"class_type": "KSampler", "inputs": {"model": ["1", 0], "steps": 20}},
+                }
+                self.assertFalse(server.parse_comfy_prompt(graph).get("loras"))
+
+    def test_lora_syntax_link_reads_text_nodes_but_not_structured_stack_inputs(self):
+        graph = {
+            "1": {"class_type": "PrimitiveStringMultiline", "inputs": {"value": "<lora:demo:0.7>"}},
+            "2": {"class_type": "LoRA Text Loader", "inputs": {
+                "loras": {"__value__": []}, "lora_syntax": ["1", 0],
+            }},
+            "3": {"class_type": "KSampler", "inputs": {"model": ["2", 0], "steps": 20}},
+        }
+        self.assertEqual(server.parse_comfy_prompt(graph)["loras"], ["demo (0.7)"])
+        for key in ("lora_stack", "loras"):
+            with self.subTest(key=key):
+                graph["2"]["inputs"] = {key: ["1", 0]}
+                self.assertFalse(server.parse_comfy_prompt(graph).get("loras"))
+
+    def test_lora_slot_switch_accepts_boolean_numeric_and_string_values(self):
+        for value in (False, 0, 0.0, " false ", "0", "OFF", "no"):
+            with self.subTest(disabled=value):
+                self.assertFalse(server._entry_active({"enabled": value}))
+                self.assertFalse(server._lora_slot_on({"enabled_1": value}, "_1"))
+        for value in (True, 1, -1, 0.5, " TRUE ", "1", "on", "yes"):
+            with self.subTest(enabled=value):
+                self.assertTrue(server._entry_active({"enabled": value}))
+                self.assertTrue(server._lora_slot_on({"enabled_1": value}, "_1"))
+        self.assertTrue(server._entry_active({}))
+        self.assertFalse(server._entry_active({"active": "unknown", "on": "no"}))
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(nonfinite=value):
+                self.assertIsNone(server._lora_switch_value(value))
+                self.assertFalse(server._entry_active({"active": value, "on": "no"}))
+
+    def test_sampling_chain_follows_saved_output_and_static_switches(self):
+        def node(kind, **inputs):
+            return {"class_type": kind, "inputs": inputs}
+
+        def sample(source, seed, **inputs):
+            return node("KSamplerAdvanced", model=["model", 0], latent_image=[source, 0],
+                        noise_seed=seed, steps=["steps", 0], **inputs)
+
+        graph = {
+            "unused": sample("first", 901),
+            "preview": node("PreviewImage", images=["unused", 0]),
+            "muted": {**node("SaveImage", images=["unused", 0]), "mode": 2},
+            "model": node("UNETLoader", unet_name="model.safetensors"),
+            "latent": node("EmptyLatentImage", width=512, height=512),
+            "quality": node("PrimitiveBoolean", value=True),
+            "steps": node("ComfySwitchNode", switch=["quality", 0], on_false=8, on_true=30),
+            "ratio": node("PrimitiveFloat", value=0.5),
+            "split": node("ComfyMathExpression", expression="max(1, round(a * (1 - b)))",
+                          **{"values.a": ["steps", 0], "values.b": ["ratio", 0]}),
+            "use_mix": node("ComfyMathExpression", expression="a > 0", **{"values.a": ["ratio", 0]}),
+            "first": sample("latent", 101, start_at_step=0, end_at_step=["split", 1]),
+            "second": sample("first", 102, start_at_step=["split", 1], end_at_step=16),
+            "switch": node("ComfySwitchNode", switch=["use_mix", 2],
+                           on_false=["unused", 0], on_true=["second", 0]),
+            "save": node("SaveImage", images=["switch", 0]),
+        }
+        for nodes in (graph, dict(reversed(list(graph.items())))):
+            parsed = server.parse_comfy_prompt(nodes)
+            self.assertFalse(parsed.get("_sampler_order_ambiguous"))
+            self.assertEqual([(s["seed"], s["steps"], s["start_at_step"], s["end_at_step"])
+                              for s in parsed["models"]], [(101, 30, 0, 15), (102, 30, 15, 16)])
+
+        graph["use_mix"]["inputs"]["expression"] = "a.real > 0"
+        parsed = server.parse_comfy_prompt(graph)
+        self.assertTrue(parsed["_sampler_order_ambiguous"])
+        self.assertEqual({s["seed"] for s in parsed["models"]}, {101, 102, 901})
+
+    def test_sampling_chain_marks_distinct_saves_as_candidates(self):
+        def node(kind, **inputs):
+            return {"class_type": kind, "inputs": inputs}
+
+        graph = {
+            "model": node("UNETLoader", unet_name="model.safetensors"),
+            "latent": node("EmptyLatentImage", width=512, height=512),
+            "first": node("KSampler", model=["model", 0], steps=20, latent_image=["latent", 0]),
+            "second": node("KSampler", model=["model", 0], steps=20, latent_image=["first", 0]),
+            "save1": node("SaveImage", images=["first", 0]),
+            "save2": node("SaveImage", images=["second", 0]),
+        }
+        parsed = server.parse_comfy_prompt(graph)
+        self.assertTrue(parsed["_sampler_order_ambiguous"])
+        self.assertEqual(len(parsed["models"]), 2)
+
+        graph["save1"]["inputs"]["images"] = ["second", 0]
+        self.assertFalse(server.parse_comfy_prompt(graph).get("_sampler_order_ambiguous"))
+
+        for kind, media_input in (("VHS_VideoCombine", "images"), ("SaveVideo", "video")):
+            with self.subTest(video_output=kind):
+                graph["save1"]["inputs"]["images"] = ["first", 0]
+                graph["save2"] = node(kind, **{media_input: ["second", 0]})
+                parsed = server.parse_comfy_prompt(graph)
+                self.assertTrue(parsed["_sampler_order_ambiguous"])
+                self.assertEqual(len(parsed["models"]), 2)
+
+                graph["save1"]["inputs"]["images"] = ["missing", 0]
+                parsed = server.parse_comfy_prompt(graph)
+                self.assertFalse(parsed.get("_sampler_order_ambiguous"))
+                self.assertEqual(len(parsed["models"]), 2)
+
+        del graph["save1"], graph["save2"]
+        graph["dynamic"] = node("RuntimeBoolean")
+        graph["switch"] = node("ComfySwitchNode", switch=["dynamic", 0],
+                               on_true=["first", 0], on_false=["latent", 0])
+        graph["save"] = node("SaveImage", images=["switch", 0])
+        parsed = server.parse_comfy_prompt(graph)
+        self.assertTrue(parsed["_sampler_order_ambiguous"])
+        self.assertEqual(len(parsed["models"]), 1)
+
+    def test_advanced_sampler_windows_follow_rgthree_output_slots(self):
+        def node(kind, **inputs):
+            return {"class_type": kind, "inputs": inputs}
+
+        graph = {
+            "1": node("UNETLoader", unet_name="anima_baseV10.safetensors"),
+            "2": node("UNETLoader", unet_name="anima-aesthetic-v1.1.safetensors"),
+            "3": node("KSampler Config (rgthree)", steps_total=40, refiner_step=20, cfg=4,
+                      sampler_name="er_sde", scheduler="normal"),
+            "4": node("PrimitiveInt", **{"Number": 0}),
+            "5": node("KSamplerAdvanced", model=["1", 0], noise_seed=2**64 - 1,
+                      steps=["3", 0], cfg=["3", 2], sampler_name=["3", 3], scheduler=["3", 4],
+                      start_at_step=["4", 0], end_at_step=["3", 1]),
+            "6": node("KSamplerAdvanced", model=["2", 0], noise_seed=2**64 - 1,
+                      steps=["3", 0], cfg=["3", 2], sampler_name=["3", 3], scheduler=["3", 4],
+                      start_at_step=["3", 1], end_at_step=["3", 0], latent_image=["5", 0]),
+        }
+        parsed = server.parse_comfy_prompt(graph)
+        stages = parsed["models"]
+        self.assertEqual([stage["name"] for stage in stages],
+                         ["anima_baseV10.safetensors", "anima-aesthetic-v1.1.safetensors"])
+        keys = ("sampler", "scheduler", "steps", "cfg", "seed", "start_at_step", "end_at_step")
+        common = ("er_sde", "normal", 40, 4, 2**64 - 1)
+        self.assertEqual([tuple(stage[k] for k in keys) for stage in stages],
+                         [common + (0, 20), common + (20, 40)])
+        self.assertEqual(tuple(parsed[k] for k in keys), common + (0, 20))
+
+    def test_custom_sampler_windows_follow_guiders_and_split_sigmas(self):
+        def node(kind, **inputs):
+            return {"class_type": kind, "inputs": inputs}
+
+        graph = {
+            "1": node("UNETLoader", unet_name="base.safetensors"),
+            "2": node("UNETLoader", unet_name="refiner.safetensors"),
+            "3": node("CFGGuider", model=["1", 0], cfg=4),
+            "4": node("DualCFGGuider", model=["2", 0], cfg_conds=4.5, cfg_cond2_negative=2),
+            "5": node("BasicScheduler", model=["1", 0], scheduler="normal", steps=40, denoise=1),
+            "6": node("SplitSigmas", sigmas=["5", 0], step=20),
+            "7": node("KSamplerSelect", sampler_name="er_sde"),
+            "8": node("RandomNoise", noise_seed=123),
+            "9": node("DisableNoise"),
+            "10": node("SamplerCustomAdvanced", guider=["3", 0], sampler=["7", 0],
+                       sigmas=["6", 0], noise=["8", 0]),
+            "11": node("SamplerCustomAdvanced", guider=["4", 0], sampler=["7", 0],
+                       sigmas=["6", 1], noise=["9", 0], latent_image=["10", 0]),
+        }
+        keys = ("sampler", "scheduler", "steps", "cfg", "denoise", "start_at_step", "end_at_step")
+        parsed = server.parse_comfy_prompt(graph)
+        first = ("er_sde", "normal", 40, 4, 1, 0, 20)
+        self.assertEqual(tuple(parsed[k] for k in keys), first)
+        self.assertEqual([tuple(stage[k] for k in keys) for stage in parsed["models"]],
+                         [first, ("er_sde", "normal", 40, 4.5, 1, 20, 40)])
+        self.assertEqual(parsed["models"][0]["seed"], 123)
+        self.assertNotIn("seed", parsed["models"][1])
+
+        # 容许 SamplerCustom 直连 model/cfg，并按上一个切分之后的步段推算。
+        graph["12"] = node("SplitSigmasDenoise", sigmas=["6", 1], denoise=0.5)
+        graph["13"] = node("CustomSamplerObject")
+        graph["11"] = node("SamplerCustom", model=["2", 0], cfg=6, sampler=["13", 0],
+                           sigmas=["12", 1], latent_image=["10", 0])
+        parsed = server.parse_comfy_prompt(graph)
+        self.assertEqual(tuple(parsed["models"][1][k] for k in keys),
+                         ("CustomSamplerObject", "normal", 40, 6, 0.5, 30, 40))
+        graph["12"]["inputs"]["sigmas"] = ["12", 0]
+        stage = server.parse_comfy_prompt(graph)["models"][1]
+        self.assertNotIn("start_at_step", stage)
+        self.assertNotIn("end_at_step", stage)
+
+    def test_two_stage_custom_guider_loras_are_in_stage_and_flat_lists(self):
+        def node(kind, **inputs):
+            return {"class_type": kind, "inputs": inputs}
+        graph = {
+            "1": node("CheckpointLoaderSimple", ckpt_name="base.safetensors"),
+            "2": node("LoraLoader", model=["1", 0], lora_name="first.safetensors", strength_model=0.5),
+            "3": node("KSampler", model=["2", 0], steps=10, sampler_name="euler"),
+            "4": node("LoraLoader", model=["1", 0], lora_name="second.safetensors", strength_model=0.8),
+            "5": node("BasicGuider", model=["4", 0]),
+            "6": node("SamplerCustomAdvanced", guider=["5", 0], latent_image=["3", 0]),
+        }
+        parsed = server.parse_comfy_prompt(graph)
+        stages = [model["loras"] for model in parsed["models"]]
+        self.assertEqual(stages, [["first.safetensors (0.5)"], ["second.safetensors (0.8)"]])
+        self.assertEqual(parsed["loras"], stages[0] + stages[1])
+
+    def test_windows_root_migration_preserves_relative_name(self):
+        import ntpath
+        for old, new in (("D:\\", "E:\\gallery"), ("D:\\gallery", "E:\\"),
+                         ("D:\\", "E:\\"), ("D:\\a\\b", "E:\\x\\y")):
+            with self.subTest(old=old, new=new), patch.object(server, "os", SimpleNamespace(
+                    path=SimpleNamespace(normpath=ntpath.normpath, normcase=ntpath.normcase,
+                                         join=ntpath.join, isabs=ntpath.isabs,
+                                         splitdrive=ntpath.splitdrive, isfile=lambda path: True), sep="\\")):
+                source, dest = ntpath.join(old, "sub", "first.png"), ntpath.join(new, "sub", "first.png")
+                self.assertEqual(server._migrate_key_prefix({source: "v"}, old, new), ({dest: "v"}, 1, 0))
+                self.assertEqual(server._migrate_recent_prefix([{"path": source}], old, new),
+                                 ([{"path": dest}], 1, 0))
+
+    def test_jpeg_header_accepts_repeated_marker_prefix(self):
+        jpeg = b"\xff\xd8\xff\xff\xff\xc0\x00\x11\x08\x00\x10\x00\x20" + bytes(12)
+        self.assertEqual(server._parse_head(jpeg), (32, 16))
+
+
+class OptionalDependencies(unittest.TestCase):
+    def test_lora_database_keeps_active_library_priority(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            models = root / "models" / "loras"
+            models.mkdir(parents=True)
+            model = models / "sample.safetensors"
+            model.write_bytes(b"fixture")
+            manager = root / "manager"
+            (manager / "cache" / "model").mkdir(parents=True)
+            (manager / "settings.json").write_text(
+                json.dumps({"active_library": "active", "libraries": {"active": []}}), encoding="utf-8")
+            alias_path = os.path.join(str(models), "..", "loras", model.name)
+            for db, mid in ((manager / "cache" / "model" / "active.sqlite", 10),
+                            (manager / "cache" / "model_cache.sqlite", 20)):
+                with sqlite3.connect(db) as connection:
+                    connection.execute("CREATE TABLE models (model_type, file_path, modified, size, sha256, civitai_model_id, civitai_id)")
+                    connection.executemany("INSERT INTO models VALUES (?, ?, ?, ?, ?, ?, ?)", [
+                        ("lora", None, 0, 0, None, 999, None),
+                        ("lora", alias_path, model.stat().st_mtime, model.stat().st_size, None, mid, None),
+                    ])
+                connection.close()
+            with patch.dict(os.environ, {"LORA_MANAGER_SETTINGS_DIR": str(manager), "LOCALAPPDATA": directory}):
+                result = lora_links.Resolver()._resolve(model.name, None, root, root)
+            self.assertEqual(result.get("source"), "LoRA Manager")
+            self.assertIn("/models/10", result["url"])
+
+    def test_lora_cache_discards_corrupt_entries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "lora-links-cache.json"
+            path.write_text('{"bad":42,"also-bad":{"time":"today","value":"wrong"}}', encoding="utf-8")
+            resolver = lora_links.Resolver()
+            self.assertIsNone(resolver._cache_get(root, "also-bad"))
+            resolver._cache_set(root, "valid", "value")
+            self.assertEqual(set(json.loads(path.read_bytes())), {"valid"})
+
+    def test_lora_cache_tolerates_a_small_clock_rollback(self):
+        resolver = lora_links.Resolver()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(lora_links.time, "time", return_value=1000):
+                resolver._cache_set(root, "valid", "value")
+            with patch.object(lora_links.time, "time", return_value=750):
+                self.assertEqual(resolver._cache_get(root, "valid"), "value")
+            with patch.object(lora_links.time, "time", return_value=600):
+                self.assertIsNone(resolver._cache_get(root, "valid"))
+
+    def test_nsfw_requires_numpy(self):
+        with patch.multiple(nsfw, HAS_NP=False, HAS_ORT=True, HAS_PIL=True,
+                            _LOAD_ERR={}, _ensure_deps=lambda: False):
+            self.assertTrue(all(not card["ready"] for card in nsfw.available_models()))
+            self.assertEqual(nsfw._session("lite"), (None, None))
+            self.assertIn("numpy", nsfw._LOAD_ERR["lite"])
+
+
+class WebSocketTests(unittest.TestCase):
+    def test_first_frame_can_share_handshake_read(self):
+        import socket
+
+        class Socket:
+            def __init__(self, data):
+                self.data = data
+                self.closed = False
+
+            def recv(self, size):
+                chunk, self.data = self.data[:size], self.data[size:]
+                return chunk
+
+            def sendall(self, data):
+                pass
+
+            def settimeout(self, timeout):
+                pass
+
+            def close(self):
+                self.closed = True
+
+        socket_ = Socket(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n\x81\x02ok")
+        with patch.object(socket, "create_connection", return_value=socket_):
+            connection = ws_client.ws_connect("ws://127.0.0.1:9999/test")
+            self.assertEqual(ws_client.ws_recv(connection), b"ok")
+        for invalid in (b"", b"HTTP/1.1 101 Switching Protocols\r\nX-Large: " + b"a" * 65536):
+            socket_ = Socket(invalid)
+            with patch.object(socket, "create_connection", return_value=socket_):
+                with self.assertRaises(RuntimeError):
+                    ws_client.ws_connect("ws://127.0.0.1:9999/test")
+            self.assertTrue(socket_.closed)
+
+
+if __name__ == "__main__":
+    unittest.main()

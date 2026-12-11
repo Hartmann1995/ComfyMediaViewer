@@ -45,8 +45,16 @@ window.mvThrottleRaf = function(fn, useArgs){
      大图/对比模式才拖得动窗口）：网格 #top / 大图 #lb-top / 并排对比 #cmpBar */
   const bars = ["top", "lb-top", "cmpBar"]
     .map(id => document.getElementById(id)).filter(Boolean);
+  const shellOrigins=["http://tauri.localhost","https://tauri.localhost","tauri://localhost"];
+  let shellOrigin="";
+  try{
+    const ref=new URL(document.referrer || window.location.ancestorOrigins?.[0]);
+    const origin=ref.protocol==="tauri:" ? "tauri://"+ref.host : ref.origin;
+    if(shellOrigins.includes(origin)) shellOrigin=origin;
+  }catch(_){}
   const toShell = (t, extra) => {
-    try { parent.postMessage(Object.assign({ mv: t }, extra || {}), "*"); } catch (_) {}
+    if(!shellOrigin) return;
+    try { parent.postMessage(Object.assign({ mv: t }, extra || {}), shellOrigin); } catch (_) {}
   };
 
   const throttleRaf = (fn, useArgs) => (window.mvThrottleRaf || (f => f))(fn, useArgs);
@@ -1264,16 +1272,12 @@ window.mvTopOverlay = function mvTopOverlay(){
     const e = document.getElementById(id);
     if(e && e.classList.contains("on")) found.push(e);
   }
-  for(const sel of [".bigMask","#catInputMask"]){
-    const e = document.querySelector(sel);
-    if(e) found.push(e);
-  }
+  found.push(...document.querySelectorAll(".bigMask,#catInputMask"));
   if(!found.length) return null;
   if(found.length === 1) return found[0];
-  /* 谁在文档里靠后谁更上层（这些浮层同一层叠上下文、都不用 z-index 直接盖 z-* 令牌）。
-     ⚠️ 排序方向：「b 在 a 之后」⇒ a 排前面（-1），成升序；**取最后一个**才是最顶层。
-     写成 +1 就反了 —— 会拿到最底层那个，恰好是要修的那个错。 */
-  found.sort((a,b)=>(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1);
+  const z=el=>parseInt(getComputedStyle(el).zIndex,10)||0;
+  found.sort((a,b)=>z(a)-z(b)
+    || ((a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1));
   return found[found.length-1];
 };
 

@@ -1,5 +1,7 @@
+(function () {
   // ============ 窗口控制逻辑 ============
   // 本页是 Tauri 顶层页，__TAURI__ 一定可用、IPC 可靠；
+  let cmvOrigin = "";
   // 应用在跨源 iframe 里拿不到窗口 API，所以拖拽/最大化由它 postMessage 过来、这里执行。
   (function () {
     var T = window.__TAURI__;
@@ -51,22 +53,8 @@
       })(btns[i]);
     }
 
-    // 来自应用 iframe 的消息：拖拽 / 双击最大化 / 顶栏实高
-    // ⚠️ E8-1（2026-09-23，审计 §6.7-7-8）：两道闸 —— ① 来源窗口必须是本 iframe；
-    //    ② 来源 origin 必须与 iframe **当前** src 同源。
-    //    只用 ① 是**挡不住**的：WindowProxy 跨导航存活 ⇒ iframe 一旦被导航到别的源，
-    //    `ev.source !== frame.contentWindow` **依然为假**，那个外部页面就能直接调
-    //    drag() / toggleMax()（两者都**无参数**、不需要任何内部约定）。
-    //
-    // 第 22 级 P2-3：可信 origin 的**来源**改了 —— 不再从 `frame.src` 反推。
-    //    反推等于自证：`frame.src` 本身就由 main.rs 按「探测通过的那个端口」写入，
-    //    端口一旦被抢注，期望值与实际值一起变成攻击者的 origin，闸门恒真。
-    //    现在以壳侧写下的常量 `window.__cmvOrigin` 为准（main.rs 在后端就绪后、
-    //    导航 iframe 之前用同一句 eval 设定），`frame.src` 只用来做**一致性**复核。
-    var trustedOrigin = function () {
-      var o = window.__cmvOrigin;
-      return (typeof o === 'string') ? o : '';
-    };
+    // 窗口控制消息必须来自应用 iframe，且源与 Rust 就绪状态给出的地址一致。
+    // iframe 的当前地址只用于复核，可信地址由本闭包在导航前记录。
     var frameOrigin = function () {
       try {
         var s = frame && frame.src;
@@ -76,7 +64,7 @@
     };
     window.addEventListener('message', function (ev) {
       if (!frame || ev.source !== frame.contentWindow) return;   // ① 只认自己的 iframe
-      var exp = trustedOrigin();                                 // ② 壳侧常量说了算
+      var exp = cmvOrigin;                                       // ② 以已验证的后端地址为准
       if (!exp || ev.origin !== exp || frameOrigin() !== exp) {
         console.warn('[winctrls] 忽略非可信来源的消息：' + ev.origin);
         return;
@@ -185,7 +173,7 @@
   var fr = document.getElementById('app-frame');
   if (fr) fr.addEventListener('load', function () {
     // about:blank 的初始 load 不代表应用已加载。
-    if (!window.__cmvOrigin || fr.src !== window.__cmvOrigin + '/') return;
+    if (!cmvOrigin || fr.src !== cmvOrigin + '/') return;
     var b = document.getElementById('boot'); if (!b) return;
     fr.classList.add('ready');
     b.classList.add('hide');
@@ -200,7 +188,7 @@
     core.invoke('desktop_startup_state').then(function (state) {
       if (state.error) { window.__bootError(state.error); return; }
       if (state.url && fr) {
-        window.__cmvOrigin = state.url;
+        cmvOrigin = state.url;
         fr.src = state.url + '/';
         return;
       }
@@ -209,3 +197,4 @@
       window.__bootError('无法读取启动状态：' + String(error));
     });
   })();
+})();

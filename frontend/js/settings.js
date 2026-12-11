@@ -640,6 +640,21 @@ if(fsRange){
 /* 2d. 删除去向：应用内回收站 / Windows 回收站
    权威值在服务端 settings.json（删除是后端执行的）；这里只负责 UI 读写与
    全局 DEL_MODE 缓存 —— 各删除入口的确认文案、按钮提示都跟着它走。 */
+function updateHostControls(){
+  const selectors=["#delModeSel","#dlDirInp","#dlDirSave","#trashKeepDays","#nsfwThr","#nsfwModelSel"];
+  for(const id of selectors){
+    const control=$(id);
+    const nsfwControl=id==="#nsfwThr" || id==="#nsfwModelSel";
+    if(control) control.disabled=S.readonly !== false || (nsfwControl && !nsfwOn());
+  }
+}
+
+function applyReadonly(value){
+  if(typeof value!=="boolean" || value===S.readonly) return;
+  S.readonly=value;
+  updateHostControls();
+}
+
 (function setupDelMode(){
   const sel=$("#delModeSel"); if(!sel) return;
   /* 只改本地：DEL_MODE 缓存 + 下拉值 + 两处删除按钮 tip。**不碰服务端**。 */
@@ -669,7 +684,7 @@ if(fsRange){
      现在：失败 → 回滚到切换前的值 + 底栏 warn + toastErr，且**不**置 READY。 */
   let _delSaving=false;
   const saveDelMode=(want)=>{
-    if(_delSaving) return;            // 无防重入时连点两次会并发两个 POST，后到者定 toast
+    if(S.readonly !== false || _delSaving) return;            // 无防重入时连点两次会并发两个 POST，后到者定 toast
     const prev=DEL_MODE;
     _delSaving=true;
     sel.disabled=true;
@@ -688,7 +703,7 @@ if(fsRange){
         setBotState("warn","删除去向未能保存，仍按上一次的去向执行",null,false);
         toastErr("设置保存失败", String((e&&e.message)||e));
       })
-      .finally(()=>{ _delSaving=false; sel.disabled=false; });
+      .finally(()=>{ _delSaving=false; sel.disabled=S.readonly !== false; });
   };
   /* F2-P2-5（2026-10-19）：用户在「首读失败 → 900ms 后重试」的窗口里手动改了下拉，
      重试回来的**服务端旧值**会无条件 applyLocal() 把它盖回去 —— 下拉跳回旧值、
@@ -703,6 +718,7 @@ if(fsRange){
      下拉提示），并保持 DEL_MODE_READY=false 供删除入口判断。 */
   const pullDelMode=(retry)=>{
     api("/api/info").then(j=>{
+      applyReadonly(j.readonly);
       DEL_MODE_READY=true;
       sel.removeAttribute("data-tip");
       /* F2-P2-5：用户在这 900ms 里已经手动选过 ⇒ 只收 READY 与 tip，
@@ -728,7 +744,7 @@ if(fsRange){
   const inp=$("#dlDirInp");
   let _dlSaving=false;
   const save=async()=>{
-    if(!inp || _dlSaving) return;      // F2-P2-4：连点「保存」/连按 Enter 会并发多个 POST
+    if(S.readonly !== false || !inp || _dlSaving) return;      // F2-P2-4：连点「保存」/连按 Enter 会并发多个 POST
     _dlSaving=true;
     const dlBtn=$("#dlDirSave"); if(dlBtn) dlBtn.disabled=true;
     const v=(inp.value||"").trim();
@@ -756,20 +772,26 @@ if(fsRange){
       if(window.refreshLbTips) refreshLbTips();
       toast(S.downloadDir ? "下载将保存到："+S.downloadDir : "已恢复浏览器默认下载", "ok", 5000);
     }catch(e){ toast("保存失败："+e.message,"err"); }
-    finally{ _dlSaving=false; if(dlBtn) dlBtn.disabled=false; }
+    finally{ _dlSaving=false; if(dlBtn) dlBtn.disabled=S.readonly !== false; }
   };
   if(inp){
     if($("#dlDirSave")) $("#dlDirSave").onclick=save;
     inp.addEventListener("keydown",e=>{ if(e.key==="Enter") save(); });
   }
   // S.downloadDir 的初始化与 DOM 无关，必须无条件跑（下载入口依赖它）
-  api("/api/info").then(j=>{
-    S.downloadDir=j.download_dir||"";
-    if(inp) inp.value=S.downloadDir;
-    /* 首屏兜底文案是「系统「下载」文件夹」；真值回来得比大图打开晚时，
-       这里补刷一次，别让说明书停在猜测上。 */
-    if(window.refreshLbTips) refreshLbTips();
-  }).catch(()=>{});
+  updateHostControls();
+  const pullHostPrefs=(retry)=>{
+    api("/api/info").then(j=>{
+      if(typeof j.readonly!=="boolean") throw new Error("无法确认连接权限");
+      applyReadonly(j.readonly);
+      S.downloadDir=j.download_dir||"";
+      if(inp) inp.value=S.downloadDir;
+      if(window.refreshLbTips) refreshLbTips();
+    }).catch(()=>{
+      if(retry) setTimeout(()=>pullHostPrefs(false),900);
+    });
+  };
+  pullHostPrefs(true);
 })();
 
 /* 3b. 重启程序（后端 execv 原地重启；页面轮询等它回来再刷新） */
@@ -1605,7 +1627,7 @@ async function loadLibView(kind, keepPath){
 
 /* 记录一次「最近使用」（失败不打扰用户，数量随后自动刷新） */
 function recordRecent(path, action){
-  if(!path) return;
+  if(!path || S.solo) return;
   api("/api/recent",{method:"POST",headers:{"Content-Type":"application/json"},
     body:JSON.stringify({path, action})}).catch(()=>{});
   refreshStatsSoon();
@@ -1735,8 +1757,8 @@ async function setMark(it, state){
 function buildFilm(){
   const film=$("#lbFilm"); if(!film) return;
   if(!lb.classList.contains("on")) return;
-  if(S.solo){ film.innerHTML=""; return; }   // 单图模式：没有「前后邻居」可翻
-  const idx=S.idx, v=S.view; if(idx<0||!v) return;
+  const idx=curIdx(), v=curList();
+  if(S.solo && v.length<2){ film.innerHTML=""; return; } if(idx<0||!v) return;
   const start=Math.max(0,idx-8), end=Math.min(v.length,idx+12);
   let h='<div class="fsp"></div>';
   for(let i=start;i<end;i++){
@@ -1765,7 +1787,7 @@ function buildFilm(){
   }
   h+='<div class="fsp"></div>';
   film.innerHTML=h;
-  film.querySelectorAll(".f").forEach(el=>el.onclick=()=>{ const n=+el.dataset.i; if(!isNaN(n)) openLb(n); });
+  film.querySelectorAll(".f").forEach(el=>el.onclick=()=>{ const n=+el.dataset.i; if(!isNaN(n)) openLb(n, !!S.solo); });
   centerFilmOn();
 }
 
@@ -2154,6 +2176,7 @@ window.closeLb=function(){
     }
     if(_tok!==sysTok) return;            // 过期响应：不写状态、不续链
     sysFails=0;
+    applyReadonly(j.readonly);
     setTxt("setDataDir", j.data_dir||"—");
     /* P1-3：真值只来自后端（settings.json 是权威，环境变量还能再覆盖一层），
        前端不自造。拿到后就地回填并刷新那句说明。 */
@@ -2337,6 +2360,7 @@ window.closeLb=function(){
   if(tkInp){
     tkInp.addEventListener("input", renderTrashKeep);
     tkInp.addEventListener("change", async()=>{
+      if(S.readonly !== false) return;
       const v=tkDays(tkInp.value);
       if(!isFinite(v) || v<0 || v>3650){
         toast("保留天数需要是 0-3650 的整数","err"); syncSysinfo(); return;
@@ -2937,12 +2961,12 @@ window.closeLb=function(){
           + (t.ready ? "" : " disabled") + '>'
           + esc(t.label + " · " + t.desc) + (t.ready ? "" : "（未安装）") + "</option>").join("");
       }
-      sel.disabled = !on;
+      sel.disabled = S.readonly !== false || !on;
     }
     const thr = $("#nsfwThr"), tv = $("#nsfwThrVal");
     const t = (I.threshold != null ? I.threshold : 0.60);
     const _nsfwEditing = (document.activeElement === thr) || (document.activeElement === sel);
-    if(thr){ if(!_nsfwEditing) thr.value = String(Math.round(t * 100)); thr.disabled = !on; }
+    if(thr){ if(!_nsfwEditing) thr.value = String(Math.round(t * 100)); thr.disabled = S.readonly !== false || !on; }
     if(tv && !_nsfwEditing) tv.textContent = t.toFixed(2);
     const cm = $("#nsfwClearManual");
     if(cm) cm.disabled = !on || !(I.manual || 0);
@@ -3057,6 +3081,7 @@ window.closeLb=function(){
       const tv = $("#nsfwThrVal"); if(tv) tv.textContent = v.toFixed(2);
     });
     thr.addEventListener("change", async ()=>{
+      if(S.readonly !== false) return;
       const v = +thr.value / 100;
       try{
         const r = await api("/api/prefs", {method:"POST",
@@ -3075,6 +3100,7 @@ window.closeLb=function(){
   /* ---- 档位切换：换了模型，旧分数全部作废，必须重扫 ---- */
   const sel = $("#nsfwModelSel");
   if(sel) sel.addEventListener("change", async ()=>{
+    if(S.readonly !== false) return;
     const id = sel.value;
     try{
       const r = await api("/api/prefs", {method:"POST",
@@ -3089,8 +3115,7 @@ window.closeLb=function(){
 
   /* ---- 清空人工纠正 ---- */
   const cm = $("#nsfwClearManual");
-  if(cm) cm.onclick = async ()=>{
-    if(!confirm("清空全部人工纠正？\n\n这些图会回到模型判定，下次检测后可能被重新标成 NSFW。")) return;
+  if(cm) cm.onclick = ()=>confirmDialog("清空全部人工纠正", "这些图会回到模型判定，下次检测后可能被重新标成 NSFW。", async()=>{
     try{
       const r = await api("/api/nsfw/label", {method:"POST",
         headers:{"Content-Type":"application/json"}, body:JSON.stringify({clear:true})});
@@ -3099,7 +3124,7 @@ window.closeLb=function(){
         nsfwLoadStatus(true); nsfwRefreshList();
       }else toast((r && r.error) || "清空失败", "err");
     }catch(e){ toast("清空失败：" + (e.message || e), "err"); }
-  };
+  }, {okText:"清空"});
 
   /* ---- 找回旧目录数据（换根迁移手动兜底）----
      自动迁移靠指纹命中率判断「是不是搬家」，目录结构变过的场景它不敢动；
@@ -3109,20 +3134,22 @@ window.closeLb=function(){
     const inp = $("#migOldRoot");
     const old = (inp && inp.value || "").trim();
     if(!old){ toast("请先填旧的根目录完整路径", "err"); return; }
-    if(!confirm("把旧目录「" + old + "」的检测结果、人工纠正、收藏、标签、标记迁移到当前根目录？\n\n迁移只改路径不动内容，原数据不会被删除。")) return;
-    mb.disabled = true;
-    try{
-      const r = await api("/api/root/migrate", {method:"POST",
-        headers:{"Content-Type":"application/json"}, body:JSON.stringify({old_root:old})});
-      if(r && r.ok && r.migrated){
-        mvToastMigrate(r);
-        if(inp) inp.value = "";
-        nsfwLoadStatus(true); nsfwRefreshList();
-      }else if(r && r.ok){
-        toast((r.reason || "没有可迁移的条目"), "err");
-      }else toast((r && r.error) || "恢复失败", "err");
-    }catch(e){ toast("恢复失败：" + (e.message || e), "err"); }
-    mb.disabled = false;
+    confirmDialog("迁移旧目录数据",
+      "把旧目录「" + old + "」的检测结果、人工纠正、收藏、标签、标记迁移到当前根目录？\n\n迁移只改路径，原数据会保留。", async()=>{
+      mb.disabled = true;
+      try{
+        const r = await api("/api/root/migrate", {method:"POST",
+          headers:{"Content-Type":"application/json"}, body:JSON.stringify({old_root:old})});
+        if(r && r.ok && r.migrated){
+          mvToastMigrate(r);
+          if(inp) inp.value = "";
+          nsfwLoadStatus(true); nsfwRefreshList();
+        }else if(r && r.ok){
+          toast((r.reason || "没有可迁移的条目"), "err");
+        }else toast((r && r.error) || "恢复失败", "err");
+      }catch(e){ toast("恢复失败：" + (e.message || e), "err"); }
+      mb.disabled = false;
+    }, {okText:"迁移", okClass:""});
   };
 
   /* ---- 快捷键 N：循环三态（与 T 切时间轴同款）----
@@ -3132,7 +3159,8 @@ window.closeLb=function(){
     const el = e.target, tg = (el.tagName || "").toUpperCase();
     if(tg === "INPUT" || tg === "TEXTAREA" || tg === "SELECT" || el.isContentEditable) return;
     if(e.key !== "n" && e.key !== "N") return;
-    if(document.body.classList.contains("modal-on")) return;
+    const top=window.mvTopOverlay?.();
+    if(top && top.id!=="lb") return;
     /* 未就绪时**也要拦下这次按键**（preventDefault）再给提示：
        不拦的话 N 会一路落到别处（比如被其他模块吃掉当别的快捷键），
        而用户看到的只是「按了 N 什么都没发生」—— 和这次要修的毛病一模一样。
@@ -3190,6 +3218,7 @@ window.closeLb=function(){
   }
 
   function render(j){
+    applyReadonly(j.readonly);
     const on=!!j.on;
     if($("lanState")) $("lanState").textContent = on ? "已开启" : "未开启";
     btn.textContent = on ? "关闭" : "开启";
