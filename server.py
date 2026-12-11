@@ -3141,7 +3141,7 @@ def _pixel_path_sizes(nodes, targets, source_size, num):
                 if _ct_key(node) in _SCALE_ABS:
                     # 绝对宽高节点把「上游倍率不明」这件事**抹平**了：它自己写着要
                     # 多少像素，VAE 解码那个未知倍率已经影响不到它下游 ⇒ 清掉脏标记。
-                    # 反例（2026-12-12，tests/test_cmv_templates 的保存分支）：
+                    # 反例（2026-12-11，tests/test_cmv_templates 的保存分支）：
                     # 512 →(LatentUpscale 1024)→ VAE →(ImageScale 1536)→ SaveImage，
                     # 成品就是 1536；早先因为链上跨了 VAEDecode 被标成「估算」，
                     # 再被 0.5~2× 量级闸门整条丢掉，size_out 直接消失。
@@ -3432,7 +3432,7 @@ def _lora_same(k1: str, k2: str) -> bool:
 def _lora_add(names: list, v: str) -> bool:
     """按上面两条口径去重后追加；真的追加了返回 True。
 
-    ⚠️ 同名碰撞时**挑在生效的那个强度当代表**（2026-12-12）：0 是 ComfyUI 里
+    ⚠️ 同名碰撞时**挑在生效的那个强度当代表**（2026-12-11）：0 是 ComfyUI 里
     「挂着但关掉」的写法，而同一个文件可能同时挂在两个加载器上。实测
     `AnimaArtistMixer_01146_`（16 个 LoraLoader 串成一条链）：941 是
     `lighting_base10` @0、931 是同一个文件 @0.6 —— 只留先撞到的 941，界面就会把
@@ -8136,7 +8136,7 @@ def thumb_for(p: Path, size: int = 320):
 IDX_FILE = DATA_DIR / "prompt_index.json"
 IDX_IMG_EXTS = (".png", ".jpg", ".jpeg", ".webp")   # 参与提示词索引的格式
 PARSER_VER = 33         # 同名 LoRA 取生效强度 + 绝对宽高重置「未知倍率」：重建旧索引。
-# 33（2026-12-12）：合并后两处解析语义修正，都必须重建索引。
+# 33（2026-12-11）：合并后两处解析语义修正，都必须重建索引。
 #   ① LoRA 按文件名去重时，冲击碰撞留下**在生效**的强度 —— 同一个文件挂在两个
 #      加载器上（0.6 与 0）时，早先留下先撞到的 0，界面把生效的 LoRA 显示成已关掉。
 #      索引里存的 `loras` 是旧值 ⇒ 不升版的话搜索/筛选仍按「没启用」判。
