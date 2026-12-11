@@ -9453,8 +9453,26 @@ def _nsfw_builder(root: str, model: str, mygen: int = None):
             return
         newmap, changed = {}, False
         skipped = 0                              # predict 返回 None 的条数（坏图 / 会话半死）
+
+        def _abort_save():
+            """中止时把已扫到的那部分落进**它自己这个根**的缓存文件，下次接着用。
+
+            V2.11.3 的「中止不白扫」：PR #9 重写代际闸时，中止路径只剩 `return`，
+            几十分钟的推理结果整份丢掉 —— 切回来还得重扫全库（一万张是分钟级）。
+            这里故意传 generation=None：本代已被取代，带代际的落盘会被
+            `_save_nsfw_cache` 自己拒掉；而目标文件按 root+model 命名，只写自己
+            那份，不会污染新根目录。旗标与内存表一概不动（它们已归新代所有）。
+            """
+            if not newmap:
+                return
+            try:
+                _save_nsfw_cache(newmap, myroot, model)
+            except Exception as ex:              # 派生数据，落不下也不该拖垮线程
+                log(f"[warn] 中止时落盘失败: {type(ex).__name__}: {ex}")
+
         for i, p in enumerate(imgs):
             if _superseded():
+                _abort_save()
                 return
             try:
                 st = os.stat(p)
@@ -9483,11 +9501,12 @@ def _nsfw_builder(root: str, model: str, mygen: int = None):
                 continue
             with NSFW_LOCK:
                 if _superseded():
+                    _abort_save()
                     return
                 NSFW["done"] = i + 1
-            # 每 500 张把表露出去一次：进度条、以及「边扫边出结果」都靠它。
-            # 公布的是**部分表**（还没轮到的读成 unknown）而不是旧表 —— 诚实一点，
-            # 反正单张 2 ms，全库也就十几秒，没必要为这点时间差维护两套表。
+                # 每 500 张把表露出去一次：进度条、以及「边扫边出结果」都靠它。
+                # 公布的是**部分表**（还没轮到的读成 unknown）而不是旧表 —— 诚实一点，
+                # 反正单张 2 ms，全库也就十几秒，没必要为这点时间差维护两套表。
                 if changed and (i + 1) % 500 == 0:
                     NSFW["map"] = dict(newmap)
         # 「跑完但零结果」是这条链路最坏的形态：进度照走满、状态报「完成」，
@@ -9500,11 +9519,13 @@ def _nsfw_builder(root: str, model: str, mygen: int = None):
         elif skipped:
             _lerr = f"{skipped} 张推理失败已跳过（共成功 {len(newmap)} 张）"
             log(f"[warn] NSFW 扫描完成：{len(newmap)} 张成功，{_lerr}")
-        # 2026-11-05 P2：收尾前的最终闸 —— 本代已被换根 / 重新发起取代就整份丢掉。
-        # 落盘也不能做：`_save_nsfw_cache` 是按 myroot 分文件的，写的是旧根自己的
-        # 缓存（其实无害），但下面「宣告完成」会把新根的 building 改成 False。
+        # 2026-11-05 P2：收尾前的最终闸 —— 本代已被换根 / 重新发起取代就不再
+        # 宣告完成（那会把新根的 building 改成 False）。
+        # 但**已扫到的部分照样落盘**（`_abort_save`）：换根只代表这一代作废，
+        # 不代表这几十分钟的推理结果没有价值 —— 切回原根时能接着用。
         if _superseded():
             log(f"[nsfw] 扫描结果作废：期间已换根或重新发起（myroot={myroot}）")
+            _abort_save()
             return
         # ⚠️ X2（2026-10-28）：**零结果一律不许覆盖非空旧表**（与 _index_builder 同款闸）。
         # 三个触发面，症状不同、结果一样 —— 旧评分被空表顶掉，全库读成 unknown：
