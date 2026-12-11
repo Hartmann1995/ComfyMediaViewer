@@ -972,16 +972,26 @@ function navFold(closing){
     window.jfRelayoutNow(true);
   }
   const dx=Math.round(lOld-l.getBoundingClientRect().left);
-  const tx=Math.round(tOld-t.getBoundingClientRect().left);
+  /* 2026-12-11（主人报障：经典皮肤下收放侧栏时，收放按钮会跳）：
+     `#leftTgl` 与 `#left` 不一样 —— 它的**常态 CSS 自带 translateX 基线**
+     （展开态贴在侧栏右端 `--left-w - 按钮宽 - 8`，收起态落到 `8px`）。
+     而 WAAPI 关键帧里的 `transform` 是**替换**基线、不是叠加，所以终点写 `"none"`
+     等于「终点 0」：收起时滑到 0 再弹回 8（末帧 +8px），展开时更狠 ——
+     从 -216 位置进屏、滑到 0、再一跳 224px。逐帧采样实测就是这个形状。
+     ⇒ 两端都写成**显式像素**：起点 = 点击前的视觉位置（tOld），终点 = 提交后的
+       新基线（tNew）。这样动画首帧接着原处、末帧正好落在基线上，两头都不跳。
+     （`#left` 不用改：它稳态没有 transform，`"none"` 就等于新的基线。） */
+  const tNew=t.getBoundingClientRect().left;
   l.classList.add("side-anim"); t.classList.add("side-anim");
   _navFlip(olds,dur);
   if(dur && dx){
     _navAnims.push(l.animate([{transform:"translateX("+dx+"px)"},{transform:"none"}],
       {duration:dur,easing:_NAV_EASE}));
   }
-  if(dur && tx){
-    /* 把手的平移量按 CSS 基线换算：终点仍是 0，视觉先钉回原处。 */
-    _navAnims.push(t.animate([{transform:"translateX("+tx+"px)"},{transform:"none"}],
+  if(dur && Math.abs(tNew-tOld) > 0.5){
+    _navAnims.push(t.animate([
+      {transform:"translateX("+tOld.toFixed(1)+"px)"},
+      {transform:"translateX("+tNew.toFixed(1)+"px)"}],
       {duration:dur,easing:_NAV_EASE}));
   }
   _navTimer=setTimeout(()=>{
