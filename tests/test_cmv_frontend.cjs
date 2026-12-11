@@ -526,3 +526,24 @@ test("tag renames keep included and excluded filters mutually exclusive", () => 
   assert.deepEqual([...context.TAG_FILTER],["new"]);
   assert.deepEqual([...context.TAG_EXCLUDE],["other"]);
 });
+
+/* 2026-12-11 主人报障：升级到 test04 后搜 tifa 显示 0 个，过一会儿又出来了。
+   真因是解析器版本变更触发重扫，重建期 /api/search 只能回空集 —— 但界面当时
+   只把 #count 写成「索引中 N/M · 命中 0」，网格空白，读起来就是搜索坏了。
+   这条钉住：建索引期间必须给「索引正在重建」空状态，且不许说「命中 0」。 */
+test("prompt search explains an ongoing index rebuild instead of reporting zero hits", () => {
+  const text = source("frontend/js/filters.js");
+  // ① 空状态必须排在 renderMore() 之后：它在没结果时会 grid.innerHTML="" 并画
+  //    「当前筛选条件下没有内容」，放前面会被抹掉。
+  assert.match(text, /renderMore\(\);\s*\/\* 2026-12-11（主人报障/);
+  // ② 建索引分支：先清空（盖掉 renderMore 那句误导文案），再放自己的空状态。
+  assert.match(text, /if\(j\.building\)\{\s*grid\.innerHTML="";\s*grid\.appendChild\(emptyState\(\s*"索引正在重建"/);
+  // ③ #count 在建索引期间改口径，不能再出现「命中」。
+  //    只看三元表达式的 **true 分支**（到 `: (_tlOn` 为止）—— 后面的正常分支
+  //    本来就该写「命中 N 项」。
+  const at = text.indexOf('$("#count").textContent=j.building');
+  assert.ok(at > 0, "#count 的 building 分支不见了");
+  const seg = text.slice(at, text.indexOf('_tlOn', at));
+  assert.match(seg, /索引重建中/, "#count 应直说「索引重建中」");
+  assert.ok(!/命中/.test(seg), "建索引期间 #count 不得出现「命中」（那是空集，不是没匹配）");
+});

@@ -1106,10 +1106,32 @@ async function promptSearch(q, opts){
   if(_posChanged && !_anchor){ const gw=document.getElementById("gridwrap");
     if(gw){ if(typeof mvScrollProg==="function") mvScrollProg(); gw.scrollTop=0; } }  // F4-P1-2：同 applyFilter
   renderMore();
+  /* 2026-12-11（主人报障：升级后搜 tifa 一个都没有，过一会儿又出来了）：
+     解析器版本一变，后端**不会**把旧版本的索引当结果用（`pver` 不符时整份索引
+     不加载），于是重建的那十几二十秒里 /api/search 只能回空集。
+     此前这里只有 `#count` 那行小字写着「索引中 N/M · 命中 0」，网格一片空白 ——
+     读起来就是「搜索坏了 / 这个词没有图」。现在给一块空状态把话说明白：
+     是**正在建索引**，不是没有匹配，而且建好会自动刷新、不用重搜。
+     ⚠️ 必须排在 `renderMore()` **之后**：它在没结果时会 `grid.innerHTML=""` 并画
+        「当前筛选条件下没有内容」——放在前面会被整段抹掉，放在后面顺手盖掉那句
+        最容易误导人的文案。 */
+  if(j.building){
+    grid.innerHTML="";
+    grid.appendChild(emptyState(
+      "索引正在重建",
+      (Number(j.total) > 0 ? `已完成 ${j.done} / 共 ${j.total} 张 · ` : "")
+        + "建好后这里会自动刷新，不用重新搜索"
+        + "（升级后首次启动会重建一次，一万多张约 20 秒）",
+      ico("clock")));
+  }
   if(_anchor) _gridRestoreAnchor(_anchor);          // 同 applyFilter：回到原来那张
   renderPager(totalV, pages);
+  /* 2026-12-11：建索引期间**不要**写「命中 0」—— 那是空集，不是「没有匹配」。
+     改成直说在建索引 + 会自动刷新（与上面那块空状态同一口径）。 */
   $("#count").textContent=j.building
-    ? `索引中 ${j.done}/${j.total} · 命中 ${_hitN}`
+    ? (Number(j.total) > 0
+        ? `索引重建中 ${j.done}/${j.total} · 完成后自动刷新`
+        : "索引重建中 · 完成后自动刷新")
     : (_tlOn ? `${_tlB.meta.length} ${TL_UNIT[TL_GRAIN]} · 命中 ${_hitN} 项${_cutNote}`
              : `命中 ${_hitN} 项${_cutNote}`);
   renderChips();
