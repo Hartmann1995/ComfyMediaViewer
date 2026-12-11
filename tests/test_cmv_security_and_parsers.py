@@ -160,6 +160,21 @@ class RequestBoundaries(unittest.TestCase):
             self.assertEqual(server.search_index("disabled")["results"], [])
             self.assertEqual(json.loads(cache.read_text("utf-8"))["pver"], server.PARSER_VER)
 
+    def test_prompt_search_matches_word_start_not_inside_words(self):
+        """搜 tifa 不能把负提示词里的 `jpeg artifacts` 算成命中（2026-12-11 真实报障）。"""
+        hit = server._find_word_start
+        # 该命中的：词首（下划线 / 括号 / 逗号 / 中文 / 行首都算词首）
+        for hay in ("tifa_lockhart, 1girl", "(Tifa:1.2)", "masterpiece,Tifa",
+                    "一位（Tifa Lockhart）", "Tifa", "1tifa"):
+            self.assertGreaterEqual(hit(hay.lower(), "tifa"), 0, hay)
+        # 不该命中的：拉丁词内部（artifacts / artifact / exotifa）
+        for hay in ("worst quality, jpeg artifacts, blurry", "artifact", "exotifa"):
+            self.assertEqual(hit(hay.lower(), "tifa"), -1, hay)
+        # 前缀搜索不退化：lock 仍能命中 lockhart
+        self.assertGreaterEqual(hit("tifa_lockhart", "lock"), 0)
+        # 中文没有词边界，不做词首限制
+        self.assertGreaterEqual(hit("一位蒂法·洛克哈特", "蒂法"), 0)
+
     def test_data_directory_migration_preserves_manual_labels(self):
         with patch.object(server, "_NSFW_MANUAL", {"at": -1.0, "map": {}}):
             server.set_nsfw_manual(str(self.photo), "nsfw")

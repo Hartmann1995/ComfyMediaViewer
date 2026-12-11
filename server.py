@@ -8278,6 +8278,36 @@ def _hay_of(pos: str, neg: str, model: str, loras: str) -> str:
     return "\n".join((pos, neg, model, loras))
 
 
+def _find_word_start(low: str, term: str) -> int:
+    """在 haystack 里找一个「词首合法」的出现位置；找不到返回 -1。
+
+    2026-12-11（主人真实图库报障）：纯子串匹配会把英文词的**内部**当成命中。
+    本机 12367 张语料实测搜 `tifa`：710 条命中里有 470 条来自负提示词的
+    `jpeg artifacts` / `artifact`（ar-**tifa**-cts）—— 界面上就是「搜 Tifa，
+    却冒出一大堆不相关的图」，而且这些图排在最前面（按 mtime 排序），
+    不主动滚下去根本看不出是个误配。
+
+    规则：关键词以 ASCII 字母开头时，其**前一个字符**不能也是 ASCII 字母。
+      · 命中：`Tifa` / `tifa_lockhart` / `（Tifa` / `1tifa` / `masterpiece,Tifa`
+      · 不命中：`artifacts` / `artifact` / `exotifa`
+    只判词首、不判词尾 —— `lock` 仍要能命中 `lockhart`，前缀搜索是常用手势。
+    中文 / 数字 / 符号开头（`蒂法` / `1girl`）不做词首限制：中文没有词边界，
+    这条规则只是用来收拾拉丁字母词内部的误配。
+    """
+    i = low.find(term)
+    first = term[:1]
+    if not (first.isascii() and first.isalpha()):
+        return i
+    while i > 0:
+        prev = low[i - 1]
+        # 只看「前一个字符是字母」这一种情况：下划线 / 数字 / 空格 / 逗号 /
+        # 中文 / 括号都算词首（`tifa_lockhart`、`（Tifa`、`masterpiece,Tifa`）。
+        if not (prev.isascii() and prev.isalpha()):
+            return i
+        i = low.find(term, i + 1)
+    return i                       # -1（没有）或 0（位置 0 天然是词首）
+
+
 def _index_entry(p: Path, st: os.stat_result) -> dict:
     """解析单个图片的提示词摘要，用于搜索。"""
     if p.suffix.lower() == ".png":
@@ -8853,7 +8883,9 @@ def search_index(q: str, base_dir: str = "", limit=None) -> dict:
             low = hay.lower()
         pos0, ok = None, True
         for t in terms:
-            i = low.find(t)
+            # 2026-12-11：按**词首**判命中，不做裸子串（`tifa` 撞 `artifacts`，
+            #   实测 710 条命中里 470 条是误配）。见 `_find_word_start`。
+            i = _find_word_start(low, t)
             if i < 0:
                 ok = False
                 break
