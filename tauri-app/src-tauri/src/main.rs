@@ -1409,7 +1409,7 @@ mod tests {
         let nonce = new_token().unwrap();
         assert_eq!(nonce.len(), 32);
         let expected = shell_proof("token", &nonce).unwrap();
-        let head = "HTTP/1.0 200 OK\r\nServer: MediaViewer/2.13.9\r\n";
+        let head = "HTTP/1.0 200 OK\r\nServer: MediaViewer/2.13.10\r\n";
         let proof = format!("{SHELL_PROOF_HEADER}: {expected}");
         let valid = format!("{head}{proof}\r\n\r\n");
         assert!(check_response(&valid, "token", &nonce, false).is_some());
@@ -1429,7 +1429,7 @@ mod tests {
         let proof = shell_proof("token", &nonce).unwrap();
         let body = r#"{"nested":{"pid":17},"pid":4321}"#;
         let head = format!(
-            "HTTP/1.0 200 OK\r\nServer: MediaViewer/2.13.9\r\n{SHELL_PROOF_HEADER}: {proof}\r\nContent-Length: {}\r\n\r\n",
+            "HTTP/1.0 200 OK\r\nServer: MediaViewer/2.13.10\r\n{SHELL_PROOF_HEADER}: {proof}\r\nContent-Length: {}\r\n\r\n",
             body.len()
         );
         let valid = check_response(&format!("{head}{body}"), "token", &nonce, true).unwrap();
