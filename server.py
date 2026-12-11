@@ -18,6 +18,7 @@ ComfyUI 媒体浏览器 V2.13.5
 """
 
 import argparse
+import ast
 import concurrent.futures
 import contextlib
 import ctypes
@@ -2633,6 +2634,252 @@ def _walk_nodes(start, nodes, visit, stop_keys=None, prune=None, skip_key=None,
             stack.extend(reversed(refs))
 
 
+# ---------------------------------------------------------------------------
+# 开关分支的静态判定（2026-12-11）
+#
+# 起因（主人 QQ 图 KreaMossMix/mix_a_moss_then_krea，98 节点 MOSS→Krea 二采）：
+# 界面把采样器读成 er_sde / 重绘 0.35，而这两个值来自一条**根本没执行**的分支；
+# `models` 列出 10 段，真实只有 4 个采样器节点。根因是「另一侧分支被当成上游」：
+# `_switch_selected_input` 只认 Impact Pack 的 `select` + `input<k>`，不认
+# ComfySwitchNode 的 `switch` + `on_true` / `on_false`。排序因此判不出唯一解，
+# 顶层参数回退到「节点字典里第一个 KSampler」—— 恰好是并行分支里那个死节点。
+#
+# 三个家族的键名各不相同（Impact `input3` / rgthree `any_03` / ComfySwitch `on_true`），
+# 下面统一成「允许的键集合」。判不出来时一律返回 None ⇒ 不替它做选择（旧行为）。
+_BRANCH_KEY_RE = re.compile(r"^(?:input|any)_?\d{1,2}$")
+_BRANCH_NAMES = ("on_true", "on_false")
+
+
+def _is_branch_key(k) -> bool:
+    """该输入名是否「开关的某一分支口」，而不是普通数据输入。"""
+    return isinstance(k, str) and (k in _BRANCH_NAMES or _BRANCH_KEY_RE.match(k) is not None)
+
+
+_MATH_MAX_LEN = 4096
+_MATH_FUNCS = {"max": max, "min": min, "round": round, "abs": abs, "int": int,
+               "float": float, "sqrt": math.sqrt, "floor": math.floor, "ceil": math.ceil}
+
+
+def _math_eval(expr, env):
+    """只算纯算术 / 比较表达式（ComfyMathExpression），不认识的一律 None。
+
+    绝不用 `eval`：PNG 里的表达式属于**不可信输入**，`__import__` 之类能直接执行。
+    这里走 `ast.parse(mode="eval")` + 节点白名单，只放行数字、四则、比较、逻辑
+    和 9 个纯数学函数。取不到的值（链路断、含未知变量）返回 None —— 调用方据此
+    放弃判定，退回「两条分支都算」。
+    """
+    if not (isinstance(expr, str) and 0 < len(expr) <= _MATH_MAX_LEN):
+        return None
+    try:
+        tree = ast.parse(expr, mode="eval")
+    except (SyntaxError, ValueError, MemoryError):
+        return None
+
+    def ev(node):
+        if isinstance(node, ast.Expression):
+            return ev(node.body)
+        if isinstance(node, ast.Constant):
+            allowed = isinstance(node.value, (int, float, bool))
+            return node.value if allowed else None
+        if isinstance(node, ast.Name):
+            return env.get(node.id)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+            v = ev(node.operand)
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                return None
+            return -v if isinstance(node.op, ast.USub) else v
+        if isinstance(node, ast.BinOp):
+            a, b = ev(node.left), ev(node.right)
+            if any(isinstance(x, bool) or not isinstance(x, (int, float)) for x in (a, b)):
+                return None
+            try:
+                if isinstance(node.op, ast.Add):
+                    return a + b
+                if isinstance(node.op, ast.Sub):
+                    return a - b
+                if isinstance(node.op, ast.Mult):
+                    return a * b
+                if isinstance(node.op, ast.Div):
+                    return a / b
+                if isinstance(node.op, ast.FloorDiv):
+                    return a // b
+                if isinstance(node.op, ast.Mod):
+                    return a % b
+                if isinstance(node.op, ast.Pow):
+                    return a ** b
+            except (ZeroDivisionError, OverflowError, ValueError):
+                return None
+            return None
+        if isinstance(node, ast.Compare):
+            left = ev(node.left)
+            for op, right_node in zip(node.ops, node.comparators):
+                right = ev(right_node)
+                if left is None or right is None:
+                    return None
+                try:
+                    if isinstance(op, ast.Gt):
+                        ok = left > right
+                    elif isinstance(op, ast.GtE):
+                        ok = left >= right
+                    elif isinstance(op, ast.Lt):
+                        ok = left < right
+                    elif isinstance(op, ast.LtE):
+                        ok = left <= right
+                    elif isinstance(op, ast.Eq):
+                        ok = left == right
+                    elif isinstance(op, ast.NotEq):
+                        ok = left != right
+                    else:
+                        return None
+                except TypeError:
+                    return None
+                if not ok:
+                    return False
+                left = right
+            return True
+        if isinstance(node, ast.BoolOp):
+            vals = [ev(v) for v in node.values]
+            if any(v is None for v in vals):
+                return None
+            return all(vals) if isinstance(node.op, ast.And) else any(vals)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords:
+            fn = _MATH_FUNCS.get(node.func.id)
+            if fn is None:
+                return None
+            args = [ev(a) for a in node.args]
+            if any(isinstance(x, bool) or not isinstance(x, (int, float)) for x in args):
+                return None
+            try:
+                return fn(*args)
+            except (TypeError, ValueError, OverflowError):
+                return None
+        return None
+
+    try:
+        return ev(tree)
+    except RecursionError:
+        return None
+
+
+def _truthy(v):
+    """开关条件的真值。认不出（None / 未知字符串）返回 None，不猜。"""
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return v != 0
+    if isinstance(v, str):
+        t = v.strip().lower()
+        if t in ("true", "1", "yes", "on"):
+            return True
+        if t in ("false", "0", "no", "off", ""):
+            return False
+    return None
+
+
+def _const_of(obj: dict, v, depth=0):
+    """把一个「可能是连线」的输入解析成常量（bool / 数值 / 字符串）；做不到返回 None。
+
+    只认**常量类**节点（Primitive*）、数学表达式和开关本身；其余一律不跟 ——
+    跟着数据流走会把采样器名、提示词正文一类的东西解析成条件，历史上踩过。
+    """
+    if depth > _RESOLVE_MAX_DEPTH:
+        return None
+    if not (isinstance(v, list) and len(v) == 2 and isinstance(v[0], str)):
+        return v
+    node = obj.get(v[0])
+    if not isinstance(node, dict):
+        return None
+    ct = _ct_key(node)
+    i2 = _inp(node)
+    if "switch" in ct:
+        key = _switch_selected_key(node, obj, depth + 1)
+        return _const_of(obj, i2.get(key), depth + 1) if key else None
+    if "mathexpression" in ct or ("expression" in i2 and "values.a" in i2):
+        env = {}
+        for k, val in i2.items():
+            if isinstance(k, str) and k.startswith("values."):
+                env[k[7:]] = _const_of(obj, val, depth + 1)
+        return _math_eval(i2.get("expression"), env)
+    for k in ("value", "seed", "noise_seed", "boolean", "int", "float", "string", "text"):
+        if k in i2:
+            return _const_of(obj, i2[k], depth + 1)
+    return None
+
+
+def _switch_selected_key(node: dict, obj: dict, depth=0):
+    """开关当前选中的那一路 → 输入键名；不是开关 / 判不出来 → None。
+
+    与 `_switch_selected_input` 的分工：后者是给「把返回值当键名用」的老调用点
+    准备的（且只认 Impact 的 `select`），这里额外认 ComfySwitchNode 的布尔语义，
+    并允许条件本身是一串连线（PrimitiveBoolean / ComfyMathExpression）。
+    """
+    ct = _ct_key(node)
+    if "switch" not in ct:
+        return None
+    i2 = _inp(node)
+    if "on_true" in i2 or "on_false" in i2:          # ComfySwitchNode 语义
+        tv = _truthy(_const_of(obj, i2.get("switch"), depth + 1))
+        if tv is None:
+            return None
+        key = "on_true" if tv else "on_false"
+        return key if key in i2 else None
+    if i2.get("sel_mode"):                            # Impact：运行时才知道选哪路
+        return None
+    sel = i2.get("select")
+    if isinstance(sel, bool) or not isinstance(sel, int):
+        return None
+    key = "input%d" % sel
+    return key if key in i2 else None
+
+
+def _branch_selected_keys(node, obj):
+    """该节点「允许参与上游/下游」的分支键集合；None 表示不替它做选择。"""
+    key = _switch_selected_key(node, obj)
+    return {key} if key else None
+
+
+# 「产物」节点：只有从它们反向可达的采样器才算这张图的采样段。
+# 故意放宽到 save/preview/combine/export —— VHS_VideoCombine 这类视频输出
+# 一个都不含 save，收窄会让整张视频图的参数被剪成 0 段（2026-12-11 抽样实测
+# 4/276 张 MiniMaxH3 视频流就是这个形状）。宽了的代价只是多算一段，可接受。
+_OUTPUT_HINTS = ("save", "preview", "combine", "export")
+
+
+def _is_output_node(n) -> bool:
+    ct = _ct_key(n)
+    return any(h in ct for h in _OUTPUT_HINTS)
+
+
+def _live_sampler_ids(obj: dict) -> set:
+    """从产物节点反向可达的采样器 id 集合（只走开关选中的那一支）。
+
+    返回**空集**表示「判定不出输出边界」——调用方必须据此**放弃过滤**、退回旧行为。
+    宁可多列一段，也不能因为输出节点没认出来就把参数全剪没。
+    """
+    outs = [nid for nid, n in obj.items() if isinstance(n, dict) and _is_output_node(n)]
+    if not outs:
+        return set()
+    live, stack, seen = set(), list(outs), set()
+    while stack:
+        nid = stack.pop()
+        if nid in seen or nid not in obj:
+            continue
+        seen.add(nid)
+        node = obj.get(nid)
+        if not isinstance(node, dict):
+            continue
+        if _prompt_sampler(node):
+            live.add(nid)
+        allow = _branch_selected_keys(node, obj)
+        for k, v in _inp(node).items():
+            if not (isinstance(v, list) and len(v) == 2 and isinstance(v[0], str)):
+                continue
+            if allow is not None and _is_branch_key(k) and k not in allow:
+                continue
+            stack.append(v[0])
+    return live
+
+
 def _switch_selected_input(n):
     """直通开关（ImpactSwitch / LatentSwitch…）当前选中的那一路 → "input<k>"。
 
@@ -3872,14 +4119,22 @@ def parse_comfy_prompt(obj: dict) -> dict:
         return s
     active = [n for n in obj.values() if isinstance(n, dict) and _node_executes(n)]
     sampler_ids = [nid for nid, n in obj.items() if _prompt_sampler(n)]
+    # 并行开关的另一侧、以及没接线的残留采样器都留在 API prompt 里，但它们没参与
+    # 出图。只保留「从产物节点反向可达」的那批；可达集为空 ⇒ 判定不出输出边界，
+    # 放弃过滤（旧行为），绝不让一张图因为认不出 SaveImage 就变成「没有生成参数」。
+    _live = _live_sampler_ids(obj)
+    if _live:
+        _kept = [nid for nid in sampler_ids if nid in _live]
+        if _kept:
+            sampler_ids = _kept
     ordered_ids, unique_order = sampler_ids, True
     if len(sampler_ids) > 1:
         upstream = {}
         for nid, node in obj.items():
-            selected = _switch_selected_input(node) if isinstance(node, dict) else None
+            _allow = _branch_selected_keys(node, obj) if isinstance(node, dict) else None
             upstream[nid] = [
                 value[0] for name, value in _inp(node).items()
-                if (not selected or name == selected or not name.startswith("input"))
+                if (_allow is None or not _is_branch_key(name) or name in _allow)
                 and isinstance(value, list) and len(value) == 2
                 and isinstance(value[0], str) and isinstance(value[1], int)
             ]
@@ -3888,8 +4143,15 @@ def parse_comfy_prompt(obj: dict) -> dict:
             s["_sampler_order_ambiguous"] = True
     ks = obj[ordered_ids[0]] if ordered_ids and unique_order else None
     if ks is None:
+        # ⚠️ 先看活跃集（从产物节点反向可达），再退回原来的 active 兜底。
+        #    只改成 sampler_ids 会把兜底面收窄：`_prompt_sampler` 还要求节点带
+        #    latent 一类输入，纯合成链（steps ← 11 层 PrimitiveInt，没有 latent_image）
+        #    会被判成「不是采样器」⇒ 整条链的 steps 消失（p1fix_parsetpl B05 回归）。
+        _live_pool = [obj[nid] for nid in _live if isinstance(obj.get(nid), dict)] if _live else []
         for types in (("KSampler", "KSamplerAdvanced"), ("SamplerCustom", "SamplerCustomAdvanced")):
-            ks = next((n for n in active if n.get("class_type") in types), None)
+            ks = next((n for n in _live_pool if n.get("class_type") in types), None)
+            if ks is None:
+                ks = next((n for n in active if n.get("class_type") in types), None)
             if ks is not None:
                 break
     if ks is None:  # 兜底①：找任何带 sampler_name 的节点
@@ -3944,6 +4206,11 @@ def parse_comfy_prompt(obj: dict) -> dict:
         if not isinstance(up, dict):
             return None
         uinp = _inp(up)
+        _sk = _switch_selected_key(up, obj)
+        if _sk:
+            # 开关是语义直通（不是数据流兜底），沿选中那一路继续取名字 ——
+            # sampler_name / scheduler 挂在两档开关后面的工作流不少。
+            return resolve_str(uinp.get(_sk), key, depth + 1)
         # ⚠️ 只按「名字类候选键」递归，**不许兜底跟随任意连线**（2026-11-27 修）。
         # 反例（MiniMax H3 视频工作流）：SamplerCustomAdvanced.sampler → 331
         # MiniMaxH3MultiRateSamplerEXPT8（这类自定义采样器**没有** sampler_name），
@@ -3988,6 +4255,11 @@ def parse_comfy_prompt(obj: dict) -> dict:
         up = obj.get(v[0])
         if not isinstance(up, dict):
             return None
+        _sk = _switch_selected_key(up, obj)
+        if _sk:
+            # 直通开关对数值也只是一次搬运（steps ← 开关 ← 快速/质量两档 PrimitiveInt）。
+            # 旧逻辑只看 keys，遇到开关就断链 ⇒ steps / cfg 静默丢失（2026-12-11 样图）。
+            return resolve_num(_inp(up).get(_sk), keys, depth + 1)
         uinp = _inp(up)
         for k in keys:
             if k in uinp and uinp[k] is not None:
@@ -4444,8 +4716,14 @@ def parse_comfy_prompt(obj: dict) -> dict:
             if "positive" in _empty_sides:
                 _empty_sides.remove("positive")
         elif _ml not in _cur:
+            # ⚠️ 2026-12-11（主人 QQ 图 KreaMossMix）：布局 JSON 如果是**直接挂在
+            #    文本节点上**（PrimitiveStringMultiline.value），它本身也会被连线回溯
+            #    收进 `_walked`。旧写法只判断「这段文字不在正文里」，于是原件被当成
+            #    「下游触发词」保留 ⇒ 正文 = 4349 字节原始 JSON + 换行 + 可读正文，
+            #    面板第一屏全是 `{"summary":{…`。触发词要留，原件必须去：
+            #    凡是「能解析成布局正文」的串，都是 `_ml` 的来源本身，不是补充。
             _keep = [t for t in (_walked.get("positive") or [])
-                     if t.strip() and t.strip() not in _ml]
+                     if t.strip() and t.strip() not in _ml and not _moss_layout_text(t)]
             s["positive"] = "\n".join(_keep + [_ml]) if _keep else _ml
     # —— 正文由「打标 / 反推」节点在生成时实时产出：PNG 里根本没有它 ——
     # 2026-11-07 实测（12CADAF8….png）：CLIPTextEncode.text 直连 WD14Tagger 的 tags，
