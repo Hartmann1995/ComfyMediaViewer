@@ -3422,11 +3422,28 @@ def _lora_same(k1: str, k2: str) -> bool:
 
 
 def _lora_add(names: list, v: str) -> bool:
-    """按上面两条口径去重后追加；真的追加了返回 True。"""
+    """按上面两条口径去重后追加；真的追加了返回 True。
+
+    ⚠️ 同名碰撞时**挑在生效的那个强度当代表**（2026-12-12）：0 是 ComfyUI 里
+    「挂着但关掉」的写法，而同一个文件可能同时挂在两个加载器上。实测
+    `AnimaArtistMixer_01146_`（16 个 LoraLoader 串成一条链）：941 是
+    `lighting_base10` @0、931 是同一个文件 @0.6 —— 只留先撞到的 941，界面就会把
+    **一条实际生效的 LoRA 显示成「已关掉」**。这是给错信息，比少一行严重。
+    反向（先 0.6 后 0）不替换，因为 0 那条对结果没有贡献。
+
+    两段各自用不同非零强度时保留先出现的（段序），界面按段分组的 `models[i].loras`
+    仍然逐段列出真实值 —— 平表是「哪些文件参与了」，不是逐段明细。
+    """
     k = _lora_dup_key(v)
-    for x in names:
-        if _lora_same(k, _lora_dup_key(x)):
-            return False
+    _, w = _split_lora_weight(v)
+    _eff = w is not None and abs(w) > 1e-9
+    for i, x in enumerate(names):
+        if not _lora_same(k, _lora_dup_key(x)):
+            continue
+        _, wx = _split_lora_weight(x)
+        if _eff and (wx is None or abs(wx) <= 1e-9):
+            names[i] = v          # 用生效强度替换掉「挂着但关掉」的那条
+        return False
     names.append(v)
     return True
 
