@@ -20,6 +20,20 @@
 > | 上一版（2026-12-04 首发） | V2.13.9 | `backup\ComfyMediaViewer Desktop V2.13.9 (2026-12-04 首发).exe` | 51,773,440 B | `0c264bb81586e1c327f86a64689e25f7` |
 > | **现行** | **V2.13.10** | `dist-desktop\ComfyMediaViewer Desktop V2.13.10.exe` | 51,812,864 B | `c5cbcd84d5fad23b42e8c2a49c4e0999` |
 >
+> | 项 | 值 |
+> |---|---|
+> | GitHub Release | [`v2.13.10`](https://github.com/Hartmann1995/ComfyMediaViewer/releases/tag/v2.13.10) · 2026-12-11 16:24 UTC+8 · 附件 `ComfyMediaViewer-Desktop-V2.13.10.exe` + `ComfyMediaViewer-V2.13.10-Manual.docx`（`Latest`） |
+> | 内嵌 sidecar | 43,763,131 B · md5 `8d47cea02288f6eebf924f55e9eb66ed` |
+> | 说明书 | `dist\ComfyMediaViewer V2.13.10使用说明.docx` · 115,017 B |
+> | 发版脚本 | `_artifacts\make_release_v21310.py`（幂等：已建则复用、附件体积一致则跳过）· `_artifacts\release_body_v21310.md` |
+>
+> **Release 附件校验**：两个 download URL 走 Range 请求回读（HTTP 206），`Content-Range` 总字节与本地一致
+> （`0-1023/51812864` / `0-1023/115017`），文件头 `4d5a9000`（MZ）与 `504b0304`（zip）正确；
+> Release 的 `Latest` 标记与正文 md5 均命中。
+>
+> **本轮踩的坑（修在脚本里，别回退）**：`make_release_v2138.py` 用 `'/assets' in path` 判 host，
+> 把「列附件 / 删附件」这两个走 `api.github.com` 的请求也送去了 `uploads.github.com` —— 列表永远空、
+> 删不掉旧附件、重传撞 `422 already_exists`。现在只让 `POST + /assets` 走 uploads。
 > 解析器版本：2.13.9 首发与 2.13.10 都是 **33** ⇒ 这两份互换**不重扫**；从 12-04 之前的包（31 及以下）上来会重扫一次。
 >
 > 验收口径：`tests/navtgl_jump_check.py`（8 条，逐帧采样）· `tests/search_hay_20261115_check.py` 的 B20/B21 ·
