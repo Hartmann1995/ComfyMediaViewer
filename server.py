@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ComfyUI 媒体浏览器 V2.13.10
+ComfyUI 媒体浏览器 V2.13.11
 ========================
 本地媒体浏览器：扫描目录、网格缩略图、图片/视频预览、读取 ComfyUI PNG 元数据、
 一键回传工作流到 ComfyUI (127.0.0.1:8188)。
@@ -76,7 +76,7 @@ PLAYABLE_VIDEO = {".mp4", ".webm", ".m4v", ".mov"}
 CHUNK = 1 << 16
 
 APP_TITLE = "ComfyUI Media Viewer"
-APP_VERSION = "2.13.10"          # 版本号唯一来源（/api/info 与 Server 头都取它）
+APP_VERSION = "2.13.11"          # 版本号唯一来源（/api/info 与 Server 头都取它）
 # 关于页「项目」链接：**只认枚举 key，接口不接收任意 URL** —— 否则这个端点就成了
 # 「本机任意网址打开器」，能被拿来钓鱼或触发本机协议。新增入口只改这一处，
 # 前端从 /api/sysinfo 的 links 字段取用（不在前端硬编码，避免两处漂移）。
