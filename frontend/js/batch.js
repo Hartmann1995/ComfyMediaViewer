@@ -75,6 +75,7 @@ function updateBatchBar(){
      别的路径调到，手写一次 disabled 会被下一次 updateBatchBar 直接解掉。 */
   const n=batchSel.size, busy=BATCH_DEL_BUSY || !batchPage.size;
   $("#bAll").disabled=busy;
+  $("#bAll").dataset.tip=FLOW ? "全选当前视图展开的图片和视频" : "全选当前页展开的图片和视频";
   $("#bDel").disabled=busy||!n;
   $("#bExp").disabled=busy||!n;
   $("#bTag").disabled=busy;

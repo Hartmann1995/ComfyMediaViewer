@@ -686,6 +686,28 @@ test("search follows the displayed full path at response time and ignores solo s
   assert.equal(S.solo.idx,0);
 });
 
+test("prompt scope follows the library and stale metadata cannot change the new view",async()=>{
+  const {context,$,photos,requests,search,S}=searchGrid();
+  context.favMode=true; S.filters.favcat="picked";
+  await search([photos[0]]);
+  assert.deepEqual(Object.fromEntries(new URL(requests[0].url,"http://localhost").searchParams),
+    {q:"nature",scope:"fav",cat:"picked"});
+  context.favMode=false; context.libMode="marked"; S.filters.markState="review";
+  $("#fModel").value="sample";
+  const pending=context.promptSearch("nature");
+  requests[1].resolve({results:[photos[2]]});
+  await flush();
+  assert.deepEqual(Object.fromEntries(new URL(requests[1].url,"http://localhost").searchParams),
+    {q:"nature",scope:"marked",state:"review"});
+  assert.equal(requests[2].url,"/api/meta_batch");
+  $("#q").value=""; $("#q").oninput();
+  assert.equal(requests[2].signal.aborted,true);
+  requests[2].resolve({[photos[2].path]:{model:"sample"}});
+  await pending;
+  assert.deepEqual(S.metaMap,{});
+  assert.equal(S.view[0],photos[0]);
+});
+
 test("reopening the same path invalidates delete confirmation and delayed tag events",async()=>{
   const {context,run,open,$,requests,photos}=searchGrid();
   let confirm;
@@ -699,6 +721,7 @@ test("reopening the same path invalidates delete confirmation and delayed tag ev
   const old=run("lbSession");
   $("#btnDel").onclick();
   const pending=context.tagAdd(old,"old");
+  context.S.items=photos.map(it=>({...it}));
   open(1); open(0);
   await confirm();
   await context.tagAdd(old,"late");
@@ -707,4 +730,6 @@ test("reopening the same path invalidates delete confirmation and delayed tag ev
   await pending;
   assert.deepEqual(redraws,[photos[0].path]);
   assert.deepEqual(photos[0].tags,["old"]);
+  assert.deepEqual(context.S.items[0].tags,["old"]);
+  assert.equal(context.S.items[1].tags,undefined);
 });
