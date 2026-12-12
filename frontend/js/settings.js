@@ -671,7 +671,7 @@ function applyReadonly(value){
     if(bdel) bdel.dataset.tip=tip;
     const tb=$("#btnTrash");
     if(tb) tb.dataset.tip = sys
-      ? "应用内回收站（当前删除去向是 Windows 回收站，这里不会有新条目）"
+      ? "应用内回收站（查重清理的文件可在这里还原，普通删除使用 Windows 回收站）"
       : "应用内回收站：还原或彻底删除";
   };
   /* P1（2026-10-09）：「先落盘、成功后再改本地」。
@@ -1442,7 +1442,7 @@ async function loadStats(){
   }
   if(tok!==statsTok) return;                       // 已有更新的请求，丢弃
   loadStats._fails=0;                              // 成功即清零连续失败计数
-  if(j.mig) mvMigrateReport();                     // 迁移完成待领取：随 stats 捎信，取走即清（P4，V2.12.1）
+
   S.stats=j.nav||null;
   /* B7-P1-1（2026-10-17）：根目录读不到时左栏显示「—」，但只有一个破折号容易被当成
      界面坏了 —— 首次出现时把原因说清楚（同一条错误只提示一次；盘/权限恢复后复位，
@@ -1570,10 +1570,10 @@ async function setLibFilter(kind){
   // 收藏夹视图（favMode）同样要先退回目录列表：否则「全部 / 图片 / 视频 / 工作流」
   // 点下去只是改了筛选条件，网格还是收藏夹那批数据，看起来像按钮失灵
   const leaving = favMode || libMode==="recent" || libMode==="marked";
-  if(leaving) await load(S.path||S.root,{silent:true});   // 先回到目录列表（load 会复位 favMode/libMode）
+  if(leaving && !await load(S.path||S.root,{silent:true})) return;
   if(kind==="workflow"){
     if(!S.metaMap){                                // 首次点「工作流」：拉元数据（顺带触发索引构建）
-      await loadMetaMap();
+      if(await loadMetaMap()==="stale") return;
       if(!S.metaMap){ toast("当前目录没有可解析生成参数的图片"); return; }
     }
     libMode="workflow";                            // 「库」各行是互斥主视图
@@ -1590,14 +1590,14 @@ async function setLibFilter(kind){
 }
 
 /* 6c. 跨目录视图：最近使用 / 已标记（服务端过滤，前端只叠加类型与搜索） */
-async function loadLibView(kind, keepPath){
+async function loadLibView(kind){
   /* F2-P2-1（2026-10-19）：这是**权威视图加载**（整片重写 S.items / S.dirs /
      favMode / libMode / 面包屑），必须与 load() / loadFavView() 同款：
      开头 ++viewGen，await 回来先判令牌。
      旧实现没有令牌 ⇒ 在「最近使用 / 已标记」请求在途时点左栏某个目录，
      慢的旧响应后到会无条件 applyFilter()，把刚切到的目录盖成列表视图，
-     而面包屑与路径框仍是目录态 ⇒ 界面自相矛盾（看着像「点目录没反应」）。
-     `keepPath` 为真时表示「刷新当前列表视图」，同样由令牌裁决胜负。 */
+     而面包屑与路径框仍是目录态 ⇒ 界面自相矛盾（看着像「点目录没反应」）。 */
+  cancelPromptSearch();
   const tok=++viewGen;
   const url = kind==="recent"
     ? "/api/recent_view"
@@ -1628,7 +1628,6 @@ async function loadLibView(kind, keepPath){
   $("#wfClass").style.display="none";
   $("#markState").style.display = kind==="marked" ? "" : "none";
   applyFilter();
-  if(keepPath) keepIdxByPath(keepPath);   // 取消标记后当前图会被移出「已标记」→ S.idx 复位/关大图
   mkCrumbs($("#crumbs"),                                 // 跨目录视图：自定义面包屑（V37 统一构造）
     [{label: kind==="recent" ? "最近使用" : "已标记"}],
     {back:{label:"返回目录",onclick:()=>load(S.path||"")}});
@@ -1652,8 +1651,10 @@ async function removeRecent(it){
     body:JSON.stringify({op:"remove", path:it.path})}).catch(e=>({error:e.message}));
   if(j.error || j.ok===false){ toastErr("移除失败", j.error||"写入未落盘"); return; }
   /* 幂等（removed:false）也按「不在列表里」处理：界面与现实对齐，不报错 */
-  S.items=(S.items||[]).filter(x=>x && x.path!==it.path);
-  if(libMode==="recent") applyFilter();
+  if(libMode==="recent"){
+    S.items=S.items.filter(x=>x && x.path!==it.path);
+    applyFilter();
+  }
   refreshStatsSoon();
   toast("已从最近使用中移除","ok");
 }
@@ -1746,6 +1747,7 @@ function syncCardMarkEl(el, state){
 /* 设置 / 取消标记：同步内存映射、角标、大图下拉与数量 */
 async function setMark(it, state){
   if(!it || !it.path) return;
+  const session=lbSession;
   const j=await api("/api/mark",{method:"POST",headers:{"Content-Type":"application/json"},
     body:JSON.stringify({path:it.path, state:state||"none"})}).catch(e=>({error:e.message}));
   /* P1-4：后端现在会因「没落盘」返回 ok:false —— 这里必须**先判失败再动本地状态**，
@@ -1755,11 +1757,11 @@ async function setMark(it, state){
   const st=j.state||"";
   if(st) MARK_MAP[it.path]=st; else delete MARK_MAP[it.path];
   MARK_LOCAL.set(it.path,{st, t:Date.now()});      // 记下本地写入时刻，供 loadStats 防覆盖（见那里注释）
-  it.mark=st; it.marklabel=MARK_LABELS[st]||"";
-  const sel=$("#lbMark"); if(sel) sel.value=st||"none";
+  patchMediaItem(it, {mark:st, marklabel:MARK_LABELS[st]||""});
+  const sel=$("#lbMark"); if(sel && lbItem(session)?.path===it.path) sel.value=st||"none";
   toast(st?`已标记为「${MARK_LABELS[st]}」`:"已取消标记","ok");
   refreshStatsSoon();
-  if(libMode==="marked") loadLibView("marked", it.path);    // 已标记视图：状态变化即时重排（大图保持指向同张）
+  if(libMode==="marked") loadLibView("marked");    // 状态变化即时重排，替换列表时按大图路径定位
   else syncCardMark(it.path, st);
 }
 
@@ -1866,23 +1868,26 @@ window.openLb=function(i, solo){     // ⚠️ 第二个参数必须透传：丢
   if(!lb.classList.contains("on")) toggleSide(false);
   const dim=$("#lbDim");
   if(dim) dim.textContent="";        // 先清掉上一张的尺寸：加载期间宁可空着，也别张冠李戴
-  const r=_openLbOrig(i, solo);
+  const r=_openLbOrig(i, solo), session=lbSession;
   /* 2026-11-15：#lbDim（文件名后面的分辨率位）此前**永远是空的** ——
      原代码在 `_openLbOrig()` 返回的那一刻同步去读 `S.curMeta`，而 openLb 在第一个
      `await` 之前就已把 `S.curMeta` 置成 null（viewer.js:750 的神骨架占位），
      真正赋值要等 /api/meta 回来（:754）⇒ 同步读到的必然是 null。
-     改成等 promise 落定后再填；落定后再核一次 curIdx，避免快速翻页时把 A 的尺寸贴到 B 上
+     改成等 promise 落定后再填，落定后再核一次会话，避免快速翻页时把 A 的尺寸贴到 B 上
      （与 openLb 内部丢弃迟到响应用的是同一个判据）。 */
   if(r && typeof r.then==="function"){
-    const _i=i;
     r.then(()=>{
       const d=$("#lbDim"); if(!d) return;
-      if(typeof curIdx==="function" && curIdx()!==_i) return;
+      if(!lbItem(session)) return;
       const ih=S.curMeta&&S.curMeta.meta&&S.curMeta.meta.IHDR;
       d.textContent=ih||"";
     }).catch(()=>{});
   }
-  setTimeout(()=>{ buildFilm(); if(window._renderTagPanelOnOpen) _renderTagPanelOnOpen(); },120);   // 等原逻辑填入 stage
+  setTimeout(()=>{
+    if(!lbItem(session)) return;
+    buildFilm();
+    if(!S.solo) prepCardTags();
+  },120);
   return r;
 };
 /* 关大图时清胶片 */
@@ -2989,7 +2994,7 @@ window.closeLb=function(){
     const tot = I.total || 0, done = I.done || 0;
     const pc = tot ? Math.round(done / tot * 100) : 0;
     if(fill) fill.style.width = (I.building ? Math.max(4, pc) : (tot ? 100 : 0)) + "%";
-    if(txt) txt.textContent = I.building ? "正在检测…" : (tot ? "检测完成" : "尚未检测");
+    if(txt) txt.textContent = I.building ? "正在检测…" : I.last_error || (tot ? "检测完成" : "尚未检测");
     if(num) num.textContent = done + " / " + tot;
     for(const b of [$("#nsfwScan"), $("#nsfwRescan")])
       if(b) b.disabled = !!(I.building) || !(I.available);
@@ -3136,30 +3141,80 @@ window.closeLb=function(){
     }catch(e){ toast("清空失败：" + (e.message || e), "err"); }
   }, {okText:"清空"});
 
-  /* ---- 找回旧目录数据（换根迁移手动兜底）----
-     自动迁移靠指纹命中率判断「是不是搬家」，目录结构变过的场景它不敢动；
-     这里用户显式指定旧根，后端跳过门槛但保留逐条验证。 */
-  const mb = $("#migRun");
-  if(mb) mb.onclick = async ()=>{
-    const inp = $("#migOldRoot");
-    const old = (inp && inp.value || "").trim();
-    if(!old){ toast("请先填旧的根目录完整路径", "err"); return; }
-    confirmDialog("迁移旧目录数据",
-      "把旧目录「" + old + "」的检测结果、人工纠正、收藏、标签、标记迁移到当前根目录？\n\n迁移只改路径，原数据会保留。", async()=>{
-      mb.disabled = true;
+  // 旧目录只能预览。未核实项必须逐一勾选，提交时再次显示实际源和目标。
+  const migOld=$("#migOldRoot"), migRun=$("#migRun"), migApply=$("#migApply");
+  const migPreview=$("#migPreview"), migRows=$("#migRows"), migSummary=$("#migSummary");
+  let migPlan=null, migSeq=0;
+  const migPost=(path,data)=>api("/api/root/migrate"+path, {method:"POST", timeoutMs:600000,
+    headers:{"Content-Type":"application/json"}, body:JSON.stringify(data)});
+  function resetMig(){
+    ++migSeq;
+    migPlan=null;
+    migRows.replaceChildren();
+    migPreview.hidden=true;
+    migApply.disabled=true;
+    migRun.disabled=false;
+  }
+  migOld.oninput=resetMig;
+  $("#migCancel").onclick=resetMig;
+  migRun.onclick=async()=>{
+    resetMig();
+    const seq=migSeq, old=migOld.value.trim();
+    if(!old){ toast("请填写旧图库路径","err"); return; }
+    migRun.disabled=true;
+    migPreview.hidden=false;
+    migSummary.textContent="正在核实文件内容…";
+    try{
+      const plan=await migPost("",{old_root:old});
+      if(seq!==migSeq) return;
+      if(!plan.preview_only || !plan.plan_id) throw new Error("请升级服务端后重试");
+      migPlan=plan;
+      const c=plan.counts;
+      migSummary.textContent=plan.old_root+" → "+plan.new_root+"。相同 "+c.same+"，不同 "+c.different+
+        "，无法核实 "+c.unverified+"，目标不可用 "+c.unavailable+"，已有记录 "+c.conflicts+
+        "。无法核实的文件请逐项确认。预览在 "+Math.floor(plan.expires_in/60)+" 分钟内有效。";
+      const labels={same:"内容相同",different:"内容不同",unverified:"无法核实，确认复制标注",unavailable:"目标不可用"};
+      const rows=document.createDocumentFragment();
+      for(const item of plan.items){
+        const line=document.createElement("label"), tick=document.createElement("input");
+        line.className="set-gh"; line.style.display="block";
+        tick.type="checkbox"; tick.value=item.item_id;
+        tick.disabled=!item.selectable; tick.checked=item.selectable && item.state==="same";
+        const conflict=item.conflicts.length ? "（保留已有 "+item.conflicts.join("、")+"）" : "";
+        line.append(tick, document.createTextNode(" "+item.target+" · "+labels[item.state]+conflict));
+        rows.append(line);
+      }
+      migRows.replaceChildren(rows);
+      migRows.onchange=()=>{ migApply.disabled=!migRows.querySelector("input:checked"); };
+      migRows.onchange();
+    }catch(e){ if(seq===migSeq) migSummary.textContent=e.message; }
+    finally{ if(seq===migSeq) migRun.disabled=false; }
+  };
+  migApply.onclick=()=>{
+    const plan=migPlan;
+    if(!plan) return;
+    const items=Array.from(migRows.querySelectorAll("input:checked"),e=>e.value);
+    const selected=new Set(items);
+    const confirmed=plan.items.filter(i=>selected.has(i.item_id)&&i.state==="unverified").map(i=>i.item_id);
+    if(!items.length) return;
+    confirmDialog("复制所选标注",plan.old_root+" → "+plan.new_root+"\n共 "+items.length+
+      " 个文件，其中 "+confirmed.length+" 个无法核实。将先备份五张表，保留原记录和已有标注。",async()=>{
+      if(plan!==migPlan) return;
+      resetMig();
+      migRun.disabled=migOld.disabled=true;
       try{
-        const r = await api("/api/root/migrate", {method:"POST",
-          headers:{"Content-Type":"application/json"}, body:JSON.stringify({old_root:old})});
-        if(r && r.ok && r.migrated){
-          mvToastMigrate(r);
-          if(inp) inp.value = "";
-          nsfwLoadStatus(true); nsfwRefreshList();
-        }else if(r && r.ok){
-          toast((r.reason || "没有可迁移的条目"), "err");
-        }else toast((r && r.error) || "恢复失败", "err");
-      }catch(e){ toast("恢复失败：" + (e.message || e), "err"); }
-      mb.disabled = false;
-    }, {okText:"迁移", okClass:""});
+        const r=await migPost("/apply",{plan_id:plan.plan_id,items,confirm_unverified:confirmed});
+        migOld.value="";
+        migPreview.hidden=false;
+        migSummary.textContent="已复制 "+r.copied+" 个文件的标注。备份保存在 "+r.backup;
+        toast("标注已恢复","ok");
+        refreshStatsSoon();
+        nsfwLoadStatus(true);
+        if(libMode==="recent"||libMode==="marked") loadLibView(libMode);
+        else load(S.path||"");
+      }catch(e){ toastErr("恢复未确认，请核对后重新预览",e.message); }
+      finally{ migRun.disabled=migOld.disabled=false; }
+    },{okText:"确认复制",okClass:""});
   };
 
   /* ---- 快捷键 N：循环三态（与 T 切时间轴同款）----

@@ -838,6 +838,7 @@ function _card(i){
   const im=d.querySelector("img[data-src]"); if(im) vObs.observe(im); // 图片同机制(嵌套滚动容器 lazy 失效)
   const bs=document.createElement("span"); bs.className="bsel"; d.appendChild(bs);
   d.onclick=e=>{
+    if(S.view[i]?.path!==it.path) return;  // 删除后等待搜索重绘时，旧卡片的下标可能已失效
     if(batchOn){                                       // 批量模式：单击=勾选/取消，Shift=范围连选
       const add=!batchSel.has(it.path);
       // 锚点按路径回找下标：applyFilter 重建视图后下标会指到别的文件，连选范围随之错位
@@ -1153,24 +1154,21 @@ async function downloadClean(it){
 /* 删除单个文件（卡片右键菜单用；带撤销） */
 function deleteOne(it){
   if(!it) return;
+  if(lb.classList.contains("on")){
+    if(lbItem()?.path===it.path) $("#btnDel").click();
+    return;
+  }
   confirmDialog("删除文件", `确定删除「${it.name}」吗？文件将移入${delTipWhere()}。`, async()=>{
-    /* 2026-10-16（自 v3.0.0 回植）：与 #btnDel（nav.js）同口径 —— 大图开着时删掉后接替打开邻居。
-       这里**不能**自己调 applyFilter()：purgePaths 会先把卡片淡出 200ms 再统一重建视图，
-       所以接替挂在它的 onCommit 里兑现（那时列表才真正变短）。 */
-    const wasOn=lb.classList.contains("on");
-    const succ=wasOn ? pickSuccessorPath(curList(), curIdx(), +1) : "";
+    if(lb.classList.contains("on") || !S.view.some(x=>x.path===it.path)){
+      toast("当前图片已切换，已取消删除","warn"); return;
+    }
     try{
       const j=await api("/api/delete",{method:"POST",headers:{"Content-Type":"application/json"},
         body:JSON.stringify({path:it.path})});
       if(j.error || j.ok===false){ toastErr("删除失败", String(j.error||"后端未返回原因")); return; }
       noteDeleteMeta(j);                     // §6.1：文件删了、元数据没写回要说出来
-      if(wasOn) S.idx=-1;                    // 先复位：视图变短后旧下标可能越界
-      purgePaths([it.path], ()=>{
-        if(!wasOn) return;
-        if(succ) focusAfterViewRebuild(succ);   // 有邻居 → 就地翻过去
-        else closeLb();                         // 无可开项 → 才退回网格
-      });
-      mvNoteLbDelete(wasOn ? it.path : "");     // 撤销时据此把这张重新打开
+      purgePaths([it.path]);
+      mvNoteLbDelete("");
       refreshStatsSoon();
       if(window.mvUpdateTrashBadge) window.mvUpdateTrashBadge();   // V2：单张删除后同步顶栏角标
       // 进了系统回收站的文件没法在应用内还原 → 不给「撤销」按钮，免得点了必然失败
@@ -1199,9 +1197,7 @@ async function setNsfwManual(it, label){
        大图里的「删除」走 S.view[S.idx]，是 keepIdxByPath 注释里那个 V2.9.0 P0 的同类
        （审查探针实测：顶栏归类按钮连点两下会把没打开过的另一张写进人工纠正表）。
        与 setNsfwMode 同款守卫，之前只在那里有。 */
-    const cur = (S.view && S.idx >= 0 && S.view[S.idx]) ? S.view[S.idx].path : "";
     applyFilter();                 // 隐藏模式下这张会立刻消失 / 出现
-    if(cur && !keepIdxByPath(cur) && lb && lb.classList.contains("on")) closeLb();
     /* 大图正开着且操作的就是当前这张 → 眼睛/提示条/顶栏归类按钮三个控件立刻跟上；
        胶片条里那张缩略图的模糊态也不能等下次翻页才变（V2.11.1）。 */
     if(typeof nsfwRefreshLb === "function") nsfwRefreshLb(it.path);
@@ -1411,9 +1407,8 @@ async function toggleFav(it, el, cat){
     /* F4 P2-9：await 期间列表可能被整体重建（5s 轮询 / 切目录 / 改筛选），
        `it` 可能已成孤儿对象 —— 写它界面不会体现。先按 path 找回**当前视图**里的
        同一项再写；找不到才退回 it。 */
-    const live=(S.view||[]).find(x=>x && x.path===path) || it;
-    live.fav=j.fav; if(j.favcat) live.favcat=j.favcat;
-    if(live!==it){ it.fav=j.fav; if(j.favcat) it.favcat=j.favcat; }
+    const live=patchMediaItem(it, {fav:j.fav, favcat:j.favcat||null});
+    if(live!==it && S.cardStar) el=S.cardStar.get(live)||el;
     if(el){
       el.classList.remove("pop"); void el.offsetWidth; el.classList.add("pop");   // V14：星标弹一下
       el.classList.toggle("on",j.fav);
@@ -1437,11 +1432,11 @@ async function toggleFav(it, el, cat){
         }else if(b) b.remove();
       }
     }
-    if(favMode || S.filters.type==="fav") refreshKeepCur(it.path);   // 收藏视图：取消收藏即时移出（S.idx 跟着走，防删错）
+    if(favMode || S.filters.type==="fav") applyFilter();
     /* 顶栏 #btnFav 只该反映**当前正在看的那张**（viewer.js 打开/翻页时也在写它）。
        不加 path 守卫的话，「连点别的卡片星标 / 右键菜单收藏」都会把大图按钮改成别人的状态 ——
        又一处「界面与数据不一致」。 */
-    { const ci=curItem();
+    { const ci=lbItem();
       if(ci && ci.path===path)
         setIcoLabel($("#btnFav"), live.fav?"starFill":"star", live.fav?"取消收藏":"收藏",
                       live.fav?"filled":""); }
@@ -1460,11 +1455,10 @@ async function setFavCat(it, cat){
     const j=await api("/api/fav",{method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify({path:path, op:"set_cat", cat})});
     if(FAV_TOK.get(path)!==tok) return;   // 同 toggleFav：按 path 判过期，不与其他文件的在途写操作互踩
-    const live=(S.view||[]).find(x=>x && x.path===path) || it;
-    live.favcat=j.favcat; if(live!==it) it.favcat=j.favcat;
+    patchMediaItem(it, {favcat:j.favcat});
     await refreshFavCats();
     refreshStatsSoon();
-    refreshKeepCur(it.path);              // 分类筛选下改分类可能把当前图筛出去 → 必须复位 S.idx
+    applyFilter();              // 分类筛选下改分类可能把当前图筛出去，替换列表时按大图路径定位
     toast(`分类已改为「${cat}」`,"ok");
   }catch(e){ toast("修改分类失败："+e.message,"err"); }
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ComfyUI 媒体浏览器 V2.13.10
+ComfyUI 媒体浏览器 V2.13.11
 ========================
 本地媒体浏览器：扫描目录、网格缩略图、图片/视频预览、读取 ComfyUI PNG 元数据、
 一键回传工作流到 ComfyUI (127.0.0.1:8188)。
@@ -64,6 +64,9 @@ except ImportError:
 # 打包成 exe 时 nsfw 必须进 hiddenimports（见 ComfyMediaViewer.spec）。
 import nsfw as NSFW_ENGINE
 import lora_links
+import root_migration
+import portable_data
+import dupe_files
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 VIDEO_EXTS = {".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi"}
@@ -73,7 +76,7 @@ PLAYABLE_VIDEO = {".mp4", ".webm", ".m4v", ".mov"}
 CHUNK = 1 << 16
 
 APP_TITLE = "ComfyUI Media Viewer"
-APP_VERSION = "2.13.10"          # 版本号唯一来源（/api/info 与 Server 头都取它）
+APP_VERSION = "2.13.11"          # 版本号唯一来源（/api/info 与 Server 头都取它）
 # 关于页「项目」链接：**只认枚举 key，接口不接收任意 URL** —— 否则这个端点就成了
 # 「本机任意网址打开器」，能被拿来钓鱼或触发本机协议。新增入口只改这一处，
 # 前端从 /api/sysinfo 的 links 字段取用（不在前端硬编码，避免两处漂移）。
@@ -171,10 +174,26 @@ def _portable_flag_dir() -> Path:
     return None
 
 
+def _startup_error(message):
+    if os.name == "nt":
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None, message, APP_TITLE, 0x10)
+    else:
+        print(message, file=sys.stderr)
+
+
 def _resolve_data_dir():
     """返回 (数据目录, 模式)。标记文件里可以写 {"dir": "..."} 覆盖落点（相对路径按程序目录算）。"""
     if PORTABLE_FLAG.is_file():
-        target = _portable_flag_dir() or (_exe_dir() / PORTABLE_DATA_NAME)
+        default = _exe_dir() / PORTABLE_DATA_NAME
+        target = _portable_flag_dir() or default
+        # 在日志、自检、数据锁创建任何目录前完成选择。导入模块本身不弹窗、不写盘。
+        if __name__ == "__main__":
+            try:
+                target = portable_data.select(PORTABLE_FLAG, target, default)
+            except (OSError, ValueError, RuntimeError) as ex:
+                _startup_error(f"无法选择便携目录，已停止启动。{ex}")
+                raise SystemExit(1) from ex
         return target, "portable"
     return _user_data_dir(), "user"
 
@@ -223,6 +242,12 @@ def _data_lock(timeout=None):
         if got:
             _DATA_DEPTH.n = 1
         try:
+            if got:
+                try:
+                    if root_migration.recover(DATA_DIR):
+                        _refresh_migrated_tables()
+                except (OSError, root_migration.Changed) as ex:
+                    raise DataLockTimeout(str(ex)) from ex
             yield got
         finally:
             if got:
@@ -373,8 +398,22 @@ except ValueError:
 # 那里是权威；这里只做一次「提前暴露」——启动早期就把非法值挡掉并记一条日志。
 TRASH_KEEP_DAYS_ENV = os.environ.get("CMV_TRASH_KEEP_DAYS")
 
-STATE = {"root": None}
+STATE = {"root": None, "root_generation": 0}
 STATE_LOCK = threading.Lock()
+# 根目录、数据目录与可恢复的文件操作先取此锁，再取数据锁与表锁。
+_MUTATION_LOCK = threading.RLock()
+
+
+def _root_snapshot():
+    with STATE_LOCK:
+        return STATE.get("root") or "", STATE.get("root_generation", 0)
+
+
+def _set_root_locked(root):
+    """由持有 STATE_LOCK 的调用方使用，A → B → A 也使旧凭据失效。"""
+    STATE.update(root=root, root_generation=STATE.get("root_generation", 0) + 1)
+
+
 FAV_LOCK = threading.Lock()
 TAGS_LOCK = threading.Lock()
 
@@ -2636,17 +2675,7 @@ def _walk_nodes(start, nodes, visit, stop_keys=None, prune=None, skip_key=None,
 
 
 # ---------------------------------------------------------------------------
-# 开关分支的静态判定（2026-12-11）
-#
-# 起因（主人 QQ 图 KreaMossMix/mix_a_moss_then_krea，98 节点 MOSS→Krea 二采）：
-# 界面把采样器读成 er_sde / 重绘 0.35，而这两个值来自一条**根本没执行**的分支；
-# `models` 列出 10 段，真实只有 4 个采样器节点。根因是「另一侧分支被当成上游」：
-# `_switch_selected_input` 只认 Impact Pack 的 `select` + `input<k>`，不认
-# ComfySwitchNode 的 `switch` + `on_true` / `on_false`。排序因此判不出唯一解，
-# 顶层参数回退到「节点字典里第一个 KSampler」—— 恰好是并行分支里那个死节点。
-#
-# 三个家族的键名各不相同（Impact `input3` / rgthree `any_03` / ComfySwitch `on_true`），
-# 下面统一成「允许的键集合」。判不出来时一律返回 None ⇒ 不替它做选择（旧行为）。
+# 开关的分支名只在开关上解释。选不出的分支可列为候选，不能当成已执行路径。
 _BRANCH_KEY_RE = re.compile(r"^(?:input|any)_?\d{1,2}$")
 _BRANCH_NAMES = ("on_true", "on_false")
 
@@ -2666,24 +2695,32 @@ def _math_eval(expr, env):
 
     绝不用 `eval`：PNG 里的表达式属于**不可信输入**，`__import__` 之类能直接执行。
     这里走 `ast.parse(mode="eval")` + 节点白名单，只放行数字、四则、比较、逻辑
-    和 9 个纯数学函数。取不到的值（链路断、含未知变量）返回 None —— 调用方据此
-    放弃判定，退回「两条分支都算」。
+    和 9 个纯数学函数。取不到的值（链路断、含未知变量）返回 None。
     """
     if not (isinstance(expr, str) and 0 < len(expr) <= _MATH_MAX_LEN):
         return None
     try:
         tree = ast.parse(expr, mode="eval")
-    except (SyntaxError, ValueError, MemoryError):
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
         return None
 
     def ev(node):
+        # 每步都限制非有限值与大整数，不能让溢出的中间值参与下一步比较或取整。
+        result = evaluate(node)
+        if isinstance(result, int) and result.bit_length() <= 256:
+            return result
+        if isinstance(result, float) and math.isfinite(result):
+            return result
+        return None
+
+    def evaluate(node):
         if isinstance(node, ast.Expression):
             return ev(node.body)
         if isinstance(node, ast.Constant):
             allowed = isinstance(node.value, (int, float, bool))
             return node.value if allowed else None
         if isinstance(node, ast.Name):
-            return env.get(node.id)
+            return env(node.id) if callable(env) else env.get(node.id)
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
             v = ev(node.operand)
             if isinstance(v, bool) or not isinstance(v, (int, float)):
@@ -2706,7 +2743,7 @@ def _math_eval(expr, env):
                     return a // b
                 if isinstance(node.op, ast.Mod):
                     return a % b
-                if isinstance(node.op, ast.Pow):
+                if isinstance(node.op, ast.Pow) and abs(b) <= 1024:
                     return a ** b
             except (ZeroDivisionError, OverflowError, ValueError):
                 return None
@@ -2762,60 +2799,15 @@ def _math_eval(expr, env):
         return None
 
 
-def _truthy(v):
-    """开关条件的真值。认不出（None / 未知字符串）返回 None，不猜。"""
-    if isinstance(v, bool):
-        return v
-    if isinstance(v, (int, float)):
-        return v != 0
-    if isinstance(v, str):
-        t = v.strip().lower()
-        if t in ("true", "1", "yes", "on"):
-            return True
-        if t in ("false", "0", "no", "off", ""):
-            return False
-    return None
-
-
 def _const_of(obj: dict, v, depth=0):
-    """把一个「可能是连线」的输入解析成常量（bool / 数值 / 字符串）；做不到返回 None。
-
-    只认**常量类**节点（Primitive*）、数学表达式、分辨率选择器和开关本身；其余一律
-    不跟 —— 跟着数据流走会把采样器名、提示词正文一类的东西解析成条件，历史上踩过。
-    """
-    if depth > _RESOLVE_MAX_DEPTH:
-        return None
-    if not (isinstance(v, list) and len(v) == 2 and isinstance(v[0], str)):
-        return v
-    node = obj.get(v[0])
-    if not isinstance(node, dict):
-        return None
-    ct = _ct_key(node)
-    i2 = _inp(node)
-    if "switch" in ct:
-        key = _switch_selected_key(node, obj, depth + 1)
-        return _const_of(obj, i2.get(key), depth + 1) if key else None
-    if "mathexpression" in ct or ("expression" in i2 and "values.a" in i2):
-        env = {}
-        for k, val in i2.items():
-            if isinstance(k, str) and k.startswith("values."):
-                env[k[7:]] = _const_of(obj, val, depth + 1)
-        return _math_eval(i2.get("expression"), env)
-    if "resolutionselector" in ct or ("aspect_ratio" in i2 and "megapixels" in i2):
-        # 输出顺序：0 = 宽、1 = 高（TT / Krea 双档选择器都是这个序）。
-        wh = _resolution_selector_size(obj, i2, depth + 1)
-        idx = v[1] if isinstance(v[1], int) else 0
-        return wh[idx] if wh and idx in (0, 1) else None
-    for k in ("value", "seed", "noise_seed", "boolean", "int", "float", "string", "text"):
-        if k in i2:
-            return _const_of(obj, i2[k], depth + 1)
-    return None
+    """单次取值入口。整张图的解析复用同一个按节点和输出槽缓存的读取器。"""
+    return _prompt_scalar_reader(obj)(v, depth)
 
 
 _ASPECT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*[:x×]\s*(\d+(?:\.\d+)?)")
 
 
-def _resolution_selector_size(obj: dict, i2: dict, depth=0):
+def _resolution_selector_size(read_scalar, i2: dict):
     """「宽高比 + 百万像素 + 对齐倍数」型分辨率选择器 → (宽, 高)。
 
     典型节点：Krea 双档 ResolutionSelector（inputs: aspect_ratio / megapixels /
@@ -2839,77 +2831,51 @@ def _resolution_selector_size(obj: dict, i2: dict, depth=0):
         rw, rh = float(m.group(1)), float(m.group(2))
     except (TypeError, ValueError):
         return None
-    if rw <= 0 or rh <= 0:
+    if not (math.isfinite(rw) and math.isfinite(rh) and rw > 0 and rh > 0):
         return None
-    mp = _const_of(obj, i2.get("megapixels"), depth + 1)
+    mp = read_scalar(i2.get("megapixels"))
     if isinstance(mp, bool) or not isinstance(mp, (int, float)) or mp <= 0:
         return None
-    mult = _const_of(obj, i2.get("multiple"), depth + 1)
+    mult = read_scalar(i2.get("multiple"))
     if isinstance(mult, bool) or not isinstance(mult, int) or mult <= 0:
         mult = 32
-    ar = rw / rh
-    total = float(mp) * 1_000_000.0
-    try:
-        w = math.sqrt(total * ar)
-        h = w / ar
-    except (ValueError, OverflowError):
-        return None
 
     def _align(x):
         return max(mult, int(round(x / mult)) * mult)
 
-    return (_align(w), _align(h))
+    try:
+        ar = rw / rh
+        w = math.sqrt(float(mp) * 1_000_000.0 * ar)
+        return _align(w), _align(w / ar)
+    except (ValueError, ArithmeticError):
+        return None
 
 
-def _switch_selected_key(node: dict, obj: dict, depth=0):
-    """开关当前选中的那一路 → 输入键名；不是开关 / 判不出来 → None。
+def _switch_selected_key(node, read_scalar):
+    """None 表示普通节点，空串表示无法判定的开关，否则返回选中的输入名。
 
-    与 `_switch_selected_input` 的分工：后者是给「把返回值当键名用」的老调用点
-    准备的（且只认 Impact 的 `select`），这里额外认 ComfySwitchNode 的布尔语义，
-    并允许条件本身是一串连线（PrimitiveBoolean / ComfyMathExpression）。
+    回溯时只走选中的边。开关另一臂的节点也可能在别处被使用，不能按节点删掉。
     """
-    ct = _ct_key(node)
-    if "switch" not in ct:
+    if "switch" not in _ct_key(node):
         return None
-    i2 = _inp(node)
-    if "on_true" in i2 or "on_false" in i2:          # ComfySwitchNode 语义
-        tv = _truthy(_const_of(obj, i2.get("switch"), depth + 1))
-        if tv is None:
-            return None
-        key = "on_true" if tv else "on_false"
-        return key if key in i2 else None
-    if i2.get("sel_mode"):                            # Impact：运行时才知道选哪路
-        return None
-    sel = i2.get("select")
-    if isinstance(sel, bool) or not isinstance(sel, int):
-        return None
-    key = "input%d" % sel
-    return key if key in i2 else None
-
-
-def _branch_selected_keys(node, obj):
-    """该节点「允许参与上游/下游」的分支键集合；None 表示不替它做选择。"""
-    key = _switch_selected_key(node, obj)
-    return {key} if key else None
-
-
-def _switch_selected_input(n):
-    """直通开关（ImpactSwitch / LatentSwitch…）当前选中的那一路 → "input<k>"。
-
-    不是开关、或 select 本身就是输入口（`sel_mode` 为真，运行时才知道）时返回 None，
-    表示「不替它做选择」。Impact Pack 的判定口径见 impact_server.onprompt_for_switch：
-    选中项就是 `input{select}`（select 为 1 起始的整数）。
-    """
-    if "switch" not in _ct_key(n):
-        return None
-    i2 = _inp(n)
-    if i2.get("sel_mode"):
-        return None
-    sel = i2.get("select")
-    if isinstance(sel, bool) or not isinstance(sel, int):
-        return None
-    key = "input%d" % sel
-    return key if key in i2 else None
+    inputs = _inp(node)
+    if any(k in inputs for k in _BRANCH_NAMES):
+        flag = _lora_switch_value(read_scalar(inputs.get("switch")))
+        if flag is None:
+            return ""
+        key = "on_true" if flag else "on_false"
+        return key if key in inputs else ""
+    if "select" in inputs:
+        if inputs.get("sel_mode"):  # Impact 的运行时选择
+            return ""
+        sel = read_scalar(inputs["select"])
+        key = f"input{sel}" if type(sel) is int else ""
+        return key if key in inputs else ""
+    # rgthree Any Switch 只有一个已接输入时可直接透传。
+    arms = [k for k, v in inputs.items() if _is_branch_key(k) and v is not None]
+    if arms:
+        return arms[0] if len(arms) == 1 else ""
+    return None
 
 
 def _strength_fmt(st):
@@ -3055,42 +3021,51 @@ def _node_id_of(nodes: dict, node) -> str:
     return ""
 
 
+def _scale_number(value, num):
+    resolved = num(value)
+    value = _strength_fmt(value) if resolved is None else resolved
+    if type(value) in (int, float) and 0 <= value <= 2**31:
+        return value
+    return None
+
+
 def _scaled_dimensions(node, size, num):
     """读取有明确宽高规则的放大节点。"""
     kind = _ct_key(node)
     if kind not in _SCALE_ABS and kind not in _SCALE_BY:
         return None
 
-    def read(value):
-        resolved = num(value)
-        return _strength_fmt(value) if resolved is None else resolved
-
     inputs = _inp(node)
     if kind in _SCALE_ABS:
-        w, h = read(inputs.get("width")), read(inputs.get("height"))
-        if isinstance(w, (int, float)) and isinstance(h, (int, float)) and w > 0 and h > 0:
-            return int(round(w)), int(round(h))
+        w, h = (_scale_number(inputs.get(key), num) for key in ("width", "height"))
+        if w is None or h is None:
+            return None
+        if w > 0 and h > 0:
+            return max(1, round(w)), max(1, round(h))
+        if kind == "imagescale" and size and min(size) > 0:
+            if not w and not h:
+                return size
+            sw, sh = size
+            return max(1, round(w or h * sw / sh)), max(1, round(h or w * sh / sw))
     elif kind in _SCALE_BY and size is not None:
-        scale = read(inputs.get("scale_by"))
-        if isinstance(scale, (int, float)) and 0 < scale <= 8:
+        scale = _scale_number(inputs.get("scale_by"), num)
+        if scale is not None and 0 < scale <= 8:
             w, h = size
             return max(1, int(round(w * scale))), max(1, int(round(h * scale)))
     return None
 
 
-def _pixel_input_ref(node, obj=None):
+def _pixel_input_ref(node, read_scalar=None):
     inputs = _inp(node)
     kind = _ct_key(node)
     if "controlnetapply" in kind or "applycontrolnet" in kind:
         return None
     if _sampler_type(kind):
         keys = ("latent_image", "latent")
-    elif obj is not None and (branch := _switch_selected_key(node, obj)):
+    elif read_scalar is not None and (branch := _switch_selected_key(node, read_scalar)) is not None:
         # ComfySwitchNode 的 on_true/on_false 也只是一次搬运：不认它，尺寸链会在
         # 开关处断掉（2026-12-11 样图：Krea 两段拿不到 w/h）。
-        keys = (branch,)
-    elif selected := _switch_selected_input(node):
-        keys = (selected,)
+        keys = (branch,) if branch else ()
     else:
         keys = ("image_target", "destination", "samples_to", "latent_image", "latent", "samples",
                 "samples1", "pixels", "image", "images", "image1")
@@ -3110,12 +3085,13 @@ def _is_resample_node(node) -> bool:
     return any(h in k for h in _RESAMPLE_HINTS)
 
 
-def _pixel_path_sizes(nodes, targets, source_size, num):
+def _pixel_path_sizes(nodes, targets, source_size, num, read_scalar=None):
     """按图像或潜变量连线回溯画布尺寸 → ({节点: (w,h)}, {尺寸已不可信的节点})。
 
     第二个返回值是「这段链路上有一处算不出的缩放/解码」——调用方据此**不写**尺寸，
     而不是把上游的数原样报出去。
     """
+    read_scalar = read_scalar or _prompt_scalar_reader(nodes)
     resolved, unclear = {}, set()
     for target in targets:
         path = {}
@@ -3129,23 +3105,22 @@ def _pixel_path_sizes(nodes, targets, source_size, num):
                 resolved[nid] = size
                 break
             path[nid] = node
-            nid = _pixel_input_ref(node, nodes)
+            nid = _pixel_input_ref(node, read_scalar)
         if nid in path:
             continue
         size = resolved.get(nid)
         dirty = nid in unclear
         for upstream_id, node in reversed(path.items()):
-            scaled = _scaled_dimensions(node, size, num) if size is not None else None
+            scaled = _scaled_dimensions(node, size, num)
             if scaled is not None:
                 size = scaled
-                if _ct_key(node) in _SCALE_ABS:
-                    # 绝对宽高节点把「上游倍率不明」这件事**抹平**了：它自己写着要
-                    # 多少像素，VAE 解码那个未知倍率已经影响不到它下游 ⇒ 清掉脏标记。
-                    # 反例（2026-12-11，tests/test_cmv_templates 的保存分支）：
-                    # 512 →(LatentUpscale 1024)→ VAE →(ImageScale 1536)→ SaveImage，
-                    # 成品就是 1536；早先因为链上跨了 VAEDecode 被标成「估算」，
-                    # 再被 0.5~2× 量级闸门整条丢掉，size_out 直接消失。
+                if (_ct_key(node) in _SCALE_ABS
+                        and all(_scale_number(_inp(node).get(k), num) for k in ("width", "height"))):
+                    # 两边均给定才消除上游的不确定性。等比补齐仍依赖输入的宽高比。
                     dirty = False
+            elif _ct_key(node) in _SCALE_ABS + _SCALE_BY:
+                # 丢失尺寸或倍率的缩放不能当作恒等变换继续连乘。
+                size, dirty = None, True
             elif size is not None and _is_resample_node(node):
                 # 认识这个节点，但不知道它把尺寸改成多少（VAE 解码倍率取决于 VAE 本体）。
                 # 值按「原样透传」估一份给需要 best-effort 的调用方，同时标记不可信 ——
@@ -3157,20 +3132,17 @@ def _pixel_path_sizes(nodes, targets, source_size, num):
     return resolved, unclear
 
 
-def _latent_scale_size(nodes, last_sampler_id, source_size, num):
+def _latent_scale_size(nodes, last_sampler_id, source_size, num, read_scalar=None):
     """优先用保存节点的尺寸。没有保存节点时，查看最后一个采样器的图像输出链。
 
-    返回 `(size, exact)`。`exact=False` 表示这条链跨过了「认识、但算不出倍率」的
-    节点（典型是 VAE 解码 —— 倍率取决于 VAE 本体，PNG 里看不出来），此时 size
-    只是「把 scale_by 连乘了一遍」的估算，需要调用方再按量级把关；
-    `exact=True` 是逐段精确算出来的，**不该**再卡量级（768 起手固定放大到
-    1920 是 2.5 倍，两段 1.5×2 是 3 倍，都是正常用法）。
+    返回 (尺寸, 是否确定)。解码倍率未知时保留推算值，界面单独对照文件像素。
     """
+    read_scalar = read_scalar or _prompt_scalar_reader(nodes)
     downstream, outputs = {}, []
     for nid, node in nodes.items():
         if not isinstance(node, dict) or not _node_executes(node):
             continue
-        parent = _pixel_input_ref(node, nodes)
+        parent = _pixel_input_ref(node, read_scalar)
         if parent is None:
             continue
         downstream.setdefault(parent, []).append(nid)
@@ -3191,12 +3163,9 @@ def _latent_scale_size(nodes, last_sampler_id, source_size, num):
             else:
                 outputs.append(nid)
 
-    # 这里**不用** unclear 过滤：成品尺寸常跨过 VAE 解码（倍率取决于 VAE 本体，
-    # PNG 里看不出来），一刀切会把原本正确的 1.5× 结果也丢掉。改成把 unclear
-    # 作为 `exact` 标记交回调用方：只有估算值才按量级把关，精确值原样采用。
-    sizes, unclear = _pixel_path_sizes(nodes, outputs, source_size, num)
+    sizes, unclear = _pixel_path_sizes(nodes, outputs, source_size, num, read_scalar)
     known = {sizes.get(nid) for nid in outputs}
-    if len(known) != 1:
+    if len(known) != 1 or None in known:
         return None, False
     return next(iter(known)), not any(nid in unclear for nid in outputs)
 
@@ -3931,11 +3900,6 @@ _TEXT_PASS_KEYS = ("conditioning", "conditioning_1", "conditioning_2",
 # 只用于界面上的说明文字，不是正文。
 _TEXT_SOURCE_HINT_FIELDS = ("prompt_file",)
 
-# 直通型开关节点的输入名：ImpactSwitch（input1..inputN）、rgthree Any Switch（any_01…）。
-# 2026-11-08 实测（5B9C944A….png）：CLIPTextEncode.text 接的是 Any Switch (rgthree)，
-# 只认 input\d 时这条路走不过去，生成方被误报成开关本身。
-_SWITCH_INPUT_RE = re.compile(r"(?:input|any)_?\d{1,2}")
-
 
 def _text_source_tail(obj: dict, entry):
     """从条件入口往上游追，返回运行时产出节点 {"node","file"}；没有返回 None。
@@ -3957,6 +3921,7 @@ def _text_source_tail(obj: dict, entry):
         return None
     # via: 0=入口（条件侧进来）/ 1=由文本键进来 / 2=由条件透传键进来
     seen, stack, hits = set(), [(str(entry), 0)], []
+    read_scalar = _prompt_scalar_reader(obj)
     while stack:
         nid, via = stack.pop()
         if nid in seen or nid not in obj:
@@ -3969,8 +3934,12 @@ def _text_source_tail(obj: dict, entry):
         if "zeroout" in _ct_key(n):
             continue                     # 条件被清零：这一侧确实是空的
         literal, tlinks, plinks = False, [], []
-        is_switch = "switch" in _ct_key(n)
+        arm = _switch_selected_key(n, read_scalar)
+        if arm == "":
+            continue
         for k, v in i2.items():
+            if arm and arm != k:
+                continue
             is_text = _TEXT_EDGE_RE.fullmatch(k) is not None
             if is_text and not _slot_enabled(i2, k):
                 continue                 # 关掉的文本槽不参与拼接，别顺它上溯
@@ -3981,9 +3950,7 @@ def _text_source_tail(obj: dict, entry):
             if isinstance(v, list) and len(v) == 2 and isinstance(v[0], str):
                 if is_text:
                     tlinks.append(v[0])
-                elif k in _TEXT_PASS_KEYS or (
-                        is_switch and _SWITCH_INPUT_RE.fullmatch(k)
-                        and (_switch_selected_input(n) or k) == k):
+                elif k in _TEXT_PASS_KEYS or k == arm:
                     plinks.append(v[0])
         if literal:
             # 2026-11-08（E639D3B6….png）：拼装型节点可能**一半槽位是字面量、一半是连线**
@@ -4002,7 +3969,7 @@ def _text_source_tail(obj: dict, entry):
             # 2026-11-08 实测（5B9C944A….png）：CLIPTextEncode ← Any Switch (rgthree)
             # ← ImageCaptionNode，旧逻辑在开关处按「条件透传」降级成 via=2 ⇒ 真正的
             # 产出节点不被记录，面板把生成方写成「Any Switch (rgthree)」（张冠李戴）。
-            stack.append((x, 1 if (is_switch and via <= 1) else 2))
+            stack.append((x, 1 if (arm and via <= 1) else 2))
         # 有文本上游的节点是**拼装者**，不是产出者 —— 否则 ZML_SelectTextV2 会顶替
         # 真正在生成时算文本的那个节点（这正是本次 E639D3B6 报错的形态）。
         if via == 1 and not plinks and not tlinks:
@@ -4184,70 +4151,92 @@ def _prompt_link(value):
 
 
 def _prompt_math(expression, lookup):
-    """按名字回调取值的表达式入口（PR #9 的形状）。
-
-    ⚠️ 合并时出现过两套 AST 求值器（这套 + `_math_eval`），别让它再长回来：
-    这里只做**适配**，实算全交给 `_math_eval`（它的算子集是超集 —— 多 `// % **`
-    与逻辑组合，且长度上限 4096 而这里原本只给 256）。
-    价值仍然一样：绝不 `eval`，PNG 里的表达式属于不可信输入。
-    """
-    if not isinstance(expression, str) or not (0 < len(expression) <= _MATH_MAX_LEN):
-        return None
-    try:
-        tree = ast.parse(expression, mode="eval")
-    except (SyntaxError, ValueError, MemoryError):
-        return None
-    # 只把「值位置的变量」交给 lookup；`min(...)` 里的 min 是函数名，别去查它
-    called = {n.func.id for n in ast.walk(tree)
-              if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
-    env = {n.id: lookup(n.id) for n in ast.walk(tree)
-           if isinstance(n, ast.Name) and n.id not in called}
-    value = _math_eval(expression, env)
-    if isinstance(value, bool):
-        return value
+    """表达式变量按需取值，求值和算子限制统一由 _math_eval 处理。"""
+    value = _math_eval(expression, lookup)
     if isinstance(value, (int, float)) and abs(value) <= 2 ** 64:
         return value
     return None
 
 
-def _comfy_switch_arm(value):
-    selected = _lora_switch_value(value)
-    if selected is not None:
-        return "on_true" if selected else "on_false"
-    return None
+def _expression_node(kind, inputs):
+    return "mathexpression" in kind or ("expression" in inputs and "values.a" in inputs)
+
+
+def _resolution_node(kind, inputs):
+    return "resolutionselector" in kind or ("aspect_ratio" in inputs and "megapixels" in inputs)
+
+
+_BOOLEAN_NODES = ("primitiveboolean", "boolconstant", "easyboolean")
+_PRIMITIVE_NODES = ("primitivefloat", "primitiveint", "primitivestring", "primitivestringmultiline")
 
 
 def _prompt_scalar_reader(nodes):
-    """求出已知常量节点及其连线的值，不调用任何 ComfyUI 或自定义节点代码。"""
-    cache = {}
+    """按 (节点, 输出槽) 求已知常量。不执行插件，未知值与 False、0 分开处理。"""
+    cache, visiting = {}, set()
+
+    def evaluate(node, slot, read):
+        kind, inputs = _ct_key(node), _inp(node)
+        if kind in _BOOLEAN_NODES:
+            if slot == 0:
+                flag = next((inputs[k] for k in ("value", "boolean", "bool") if k in inputs), None)
+                return _lora_switch_value(read(flag))
+        elif kind in _PRIMITIVE_NODES:
+            if slot == 0:
+                # 旧版 PrimitiveInt 的零值常写在 Number，不能用 or 取兜底。
+                names = ("value", "Number", "number", "int", "float", "string", "text")
+                return read(next((inputs[k] for k in names if k in inputs), None))
+        elif _expression_node(kind, inputs):
+            # 只有 ComfyMathExpression 定义了这三种输出。第三方表达式沿用原求值结果。
+            if kind == "comfymathexpression" and slot > 2:
+                return None
+            number = _prompt_math(inputs.get("expression"),
+                                  lambda name: read(inputs.get("values." + name)))
+            if number is not None and kind == "comfymathexpression":
+                return (float, int, bool)[slot](number)
+            return number
+        elif _resolution_node(kind, inputs):
+            wh = _resolution_selector_size(read, inputs)
+            return wh[slot] if wh and slot in (0, 1) else None
+        elif slot == 0 and (arm := _switch_selected_key(node, read)):
+            return read(inputs[arm])
+        return None
+
+    def resolve(value, depth):
+        if not _prompt_link(value):
+            if type(value) in (int, str, bool) or (type(value) is float and math.isfinite(value)):
+                return value, 0
+            return None, 0
+        key = tuple(value)
+        if depth >= _RESOLVE_MAX_DEPTH or key in visiting:
+            return None, _RESOLVE_MAX_DEPTH + 1
+        if key in cache:
+            result, height = cache[key]
+            return (result if depth + height <= _RESOLVE_MAX_DEPTH else None), height
+        node = nodes.get(value[0])
+        if not isinstance(node, dict) or not _node_executes(node):
+            return None, 0
+
+        # 缓存命中也要计入连线深度。深路径超限不能污染同一节点的浅路径。
+        height = 1
+
+        def read_child(link):
+            nonlocal height
+            result, used = resolve(link, depth + 1)
+            height = max(height, 1 + used)
+            return result
+
+        visiting.add(key)
+        try:
+            result = evaluate(node, value[1], read_child)
+        finally:
+            visiting.remove(key)
+        if depth + height > _RESOLVE_MAX_DEPTH:
+            return None, height
+        cache[key] = result, height
+        return result, height
 
     def read(value, depth=0):
-        if not _prompt_link(value):
-            return value if type(value) in (int, float, str, bool) else None
-        if depth >= _RESOLVE_MAX_DEPTH:
-            return None
-        node_id, slot = value
-        key = (node_id, slot, depth)
-        if key in cache:
-            return cache[key]
-        node = nodes.get(node_id)
-        if not isinstance(node, dict) or not _node_executes(node):
-            return None
-        kind, inputs = _ct_key(node), _inp(node)
-        result = None
-        if kind in ("primitiveboolean", "primitivefloat", "primitiveint") and slot == 0:
-            result = read(inputs.get("value"), depth + 1)
-        elif kind == "comfyswitchnode" and slot == 0:
-            arm = _comfy_switch_arm(read(inputs.get("switch"), depth + 1))
-            if arm:
-                result = read(inputs.get(arm), depth + 1)
-        elif kind == "comfymathexpression" and slot < 3:
-            number = _prompt_math(inputs.get("expression"),
-                                  lambda name: read(inputs.get("values." + name), depth + 1))
-            if number is not None:
-                result = (float, int, bool)[slot](number)
-        cache[key] = result
-        return result
+        return resolve(value, depth)[0]
 
     return read
 
@@ -4265,19 +4254,14 @@ def _prompt_sampling_paths(nodes, sampler_ids, read_scalar):
         if kind in ("saveimage", "saveanimatedpng", "saveanimatedwebp", "josiamediasave",
                     "savevideo", "vhsvideocombine"):
             outputs[node_id] = links.get("video") or links.get("latents") or _pixel_input_ref(node)
-        if kind == "comfyswitchnode":
-            arm = _comfy_switch_arm(read_scalar(inputs.get("switch")))
-            if arm:
-                links.pop("on_false" if arm == "on_true" else "on_true", None)
-            else:
-                unresolved[node_id] = (links.get("on_false"), links.get("on_true"))
-        elif (arm := _switch_selected_input(node)) is not None:
+        arm = _switch_selected_key(node, read_scalar)
+        if arm:
             links = {name: ref for name, ref in links.items()
-                     if name == arm or not name.startswith("input")}
-        elif "switch" in kind:
-            arms = tuple(links.get(name) for name in inputs if re.fullmatch(r"input\d+", name))
-            if len(arms) > 1:
-                unresolved[node_id] = arms
+                     if name == arm or not _is_branch_key(name)}
+        elif arm == "":
+            # 未知开关两边只作为候选采样链保留。字段回溯会拒绝任何未确认的连线。
+            arms = _BRANCH_NAMES if any(k in inputs for k in _BRANCH_NAMES) else inputs
+            unresolved[node_id] = tuple(links.get(k) for k in arms if _is_branch_key(k))
         upstream[node_id] = tuple(links.values())
 
     def reachable(start):
@@ -4353,6 +4337,7 @@ def parse_comfy_prompt(obj: dict) -> dict:
     # 只有运行时才知道」时标成 uncertain（界面显示「候选采样节点」），而不是硬选一个。
     read_scalar = _prompt_scalar_reader(obj)
     available, upstream, uncertain = _prompt_sampling_paths(obj, sampler_ids, read_scalar)
+    unresolved_fields = set()
     obj = {nid: node for nid, node in obj.items() if nid in available}
     active = list(obj.values())
     # ⚠️ `_live` 必须保留：下面 ks 的兜底（B05 回归的修法）要用它。PR#9 那套没有兜底，
@@ -4414,6 +4399,12 @@ def parse_comfy_prompt(obj: dict) -> dict:
     if ks is None:
         return s
 
+    def selected_edge(node, key, *fields):
+        arm = _switch_selected_key(node, read_scalar)
+        if arm == "":
+            unresolved_fields.update(fields)
+        return arm is None or arm == key
+
     def resolve_str(v, key="", depth=0):
         """名称类输入（sampler_name/scheduler）可能是连线引用，沿连线取真实字符串。
 
@@ -4434,7 +4425,10 @@ def parse_comfy_prompt(obj: dict) -> dict:
         if not isinstance(up, dict):
             return None
         uinp = _inp(up)
-        _sk = _switch_selected_key(up, obj)
+        _sk = _switch_selected_key(up, read_scalar)
+        if _sk == "" or (_ct_key(up) == "comfyswitchnode" and not (_prompt_link(v) and v[1] == 0)):
+            unresolved_fields.add("sampler" if key == "sampler_name" else key)
+            return None
         if _sk:
             # 开关是语义直通（不是数据流兜底），沿选中那一路继续取名字 ——
             # sampler_name / scheduler 挂在两档开关后面的工作流不少。
@@ -4481,26 +4475,23 @@ def parse_comfy_prompt(obj: dict) -> dict:
         up = obj.get(v[0])
         if not isinstance(up, dict):
             return None
-        _ukt = _ct_key(up)
-        _uinp = _inp(up)
-        if ("mathexpression" in _ukt or "resolutionselector" in _ukt
-                or ("expression" in _uinp and "values.a" in _uinp)):
-            # 数值不是字面量，而是运行时算出来的（Krea 的尺寸链、拆步数窗口）。
-            # 只对这两类语义明确的节点求值；求不出来就当没读到，不再往下兜底 ——
-            # 兜底会跟到源节点把「步数」读成别的数字。
-            _c = _const_of(obj, v, depth + 1)
-            if isinstance(_c, (int, float)) and not isinstance(_c, bool):
-                return int(_c) if float(_c).is_integer() else _c
+        kind, uinp = _ct_key(up), _inp(up)
+        if (_expression_node(kind, uinp) or _resolution_node(kind, uinp)
+                or kind in _BOOLEAN_NODES or kind in _PRIMITIVE_NODES):
+            number = read_scalar(v, depth)
+            if type(number) in (int, float):
+                return resolve_num(number, keys, depth + 1)
+            if keys[0] in _SAMPLER_FIELDS:
+                unresolved_fields.add(keys[0])
             return None
-        _sk = _switch_selected_key(up, obj)
+        _sk = _switch_selected_key(up, read_scalar)
+        if _sk == "" or (kind == "comfyswitchnode" and not (_prompt_link(v) and v[1] == 0)):
+            unresolved_fields.add(keys[0])
+            return None
         if _sk:
             # 直通开关对数值也只是一次搬运（steps ← 开关 ← 快速/质量两档 PrimitiveInt）。
             # 旧逻辑只看 keys，遇到开关就断链 ⇒ steps / cfg 静默丢失（2026-12-11 样图）。
-            return resolve_num(_inp(up).get(_sk), keys, depth + 1)
-        uinp = _inp(up)
-        if _ct_key(up) in ("comfyswitchnode", "comfymathexpression"):
-            number = read_scalar(v)
-            return resolve_num(number, keys, depth + 1)
+            return resolve_num(uinp.get(_sk), keys, depth + 1)
         if len(v) == 2 and type(v[1]) is int and (
                 "ksamplerconfig" in _ct_key(up) or {"steps_total", "refiner_step"} <= uinp.keys()):
             outputs = ("steps_total", "refiner_step", "cfg")
@@ -4666,7 +4657,7 @@ def parse_comfy_prompt(obj: dict) -> dict:
         return [k for k in _inp(n)
                 if k.startswith("negative") or k == "neg_prompt"]
 
-    def cond_entry(side):
+    def cond_source(side):
         """该侧条件链路的起点节点 id。
 
         标准 KSampler：inputs.positive / inputs.negative；
@@ -4694,6 +4685,23 @@ def parse_comfy_prompt(obj: dict) -> dict:
                 return c[0]
         return None
 
+    def cond_entry(side):
+        # 开关后面可能是同一编码器的正负两个输出。取最后一条已选的边，
+        # 让后面的 negative_prompt 专属字段规则仍然适用。
+        nid = cond_source(side)
+        seen = set()
+        while nid in obj and nid not in seen:
+            seen.add(nid)
+            arm = _switch_selected_key(obj[nid], read_scalar)
+            link = _inp(obj[nid]).get(arm) if arm else None
+            if not _prompt_link(link):
+                break
+            nid = link[0]
+            if nid in seen or nid not in obj:
+                unresolved_fields.add(side)
+                return None
+        return nid
+
     def collect_texts(start_key):
         side = start_key                 # "positive" / "negative"
         other = "negative" if side == "positive" else "positive"
@@ -4717,8 +4725,7 @@ def parse_comfy_prompt(obj: dict) -> dict:
         def _ref_selected(n, k):
             # 直通开关只走 select 指向的那一路：同时接着 A/B 两条提示词分支时，
             # 全走会把 A+B 拼成本侧正文（本侧其实只用了其中一条）。
-            sel = _switch_selected_input(n)
-            if sel is not None and sel != k:
+            if not selected_edge(n, k, side):
                 return False
             # 中文编号文本槽的 `启用N=False` ⇒ 这一路没参与拼接，别顺着它收文本
             # （ZML_SelectTextV2 的 文本4/文本5 常留着旧连线但被关掉）。
@@ -4729,7 +4736,7 @@ def parse_comfy_prompt(obj: dict) -> dict:
             for k, v in _inp(n).items():
                 if k in ("model", "clip", other):
                     continue
-                if _is_non_prompt_key(k):
+                if _is_non_prompt_key(k) or not _ref_selected(n, k):
                     continue
                 if isinstance(v, list) and len(v) == 2 and isinstance(v[0], str):
                     return True
@@ -4737,6 +4744,18 @@ def parse_comfy_prompt(obj: dict) -> dict:
         def visit(n):
             ct = _ct_key(n)
             i2 = _inp(n)
+            arm = _switch_selected_key(n, read_scalar)
+            if arm == "":
+                unresolved_fields.add(side)
+                return
+            if arm:
+                value = i2[arm]
+                if isinstance(value, str) and value.strip():
+                    txt, tags = _split_lora_tags(value.strip())
+                    tag_loras.extend(tags)
+                    if txt:
+                        texts.append(txt)
+                return
             if _is_gen_node(n):
                 # 反推 / 打标 / 图像理解节点：整体不收。
                 # `_prune_node` 只挡住「继续向上回溯」，而 `_walk_nodes` 是**先 visit 再
@@ -4939,9 +4958,9 @@ def parse_comfy_prompt(obj: dict) -> dict:
     # 标签），比连线能凑出来的那半截权威；为空则完全不动（不覆盖更准的连线结果）。
     # 先算「条件链路上能走到的节点」，只在那批节点里找快照 —— 工作流里留着没接线的旧
     # 采样节点是常态，不设这道闸就会把废图的提示词贴到当前图上。
-    _reach = set()
-    _pos_reach = set()                     # 正向侧单留一份：base_prompt 只认正侧（见下方兜底）
+    _pos_reach, _neg_reach = set(), set()
     for _side in ("positive", "negative"):
+        _reach = _pos_reach if _side == "positive" else _neg_reach
         _e = cond_entry(_side)
         if _e is None:
             continue
@@ -4951,17 +4970,18 @@ def parse_comfy_prompt(obj: dict) -> dict:
             if not _nid or _nid in _reach or _nid not in obj:
                 continue
             _reach.add(_nid)
-            if _side == "positive":
-                _pos_reach.add(_nid)
             _nn = obj[_nid]
             if not isinstance(_nn, dict):
                 continue
+            arm = _switch_selected_key(_nn, read_scalar)
             for _k2, _v2 in _inp(_nn).items():
-                if _k2 in ("model", "clip"):
+                if (_k2 in ("model", "clip", "negative" if _side == "positive" else "positive")
+                        or (arm is not None and _k2 != arm)
+                        or not _slot_enabled(_inp(_nn), _k2)):
                     continue
                 if isinstance(_v2, list) and len(_v2) == 2 and isinstance(_v2[0], str):
                     _stack.append(_v2[0])
-    _snap = _prompt_snapshot(obj, _reach)
+    _snap = _prompt_snapshot(obj, _pos_reach)
     if _snap:
         _p = _snap.get("positive_full") or _snap.get("positive") or ""
         if isinstance(_p, str) and _p.strip():
@@ -4983,7 +5003,9 @@ def parse_comfy_prompt(obj: dict) -> dict:
                 s["positive"] = "\n".join(_keep + [_p]) if _keep else _p
                 if "positive" in _empty_sides:
                     _empty_sides.remove("positive")
-        _n2 = _snap.get("negative")
+    _neg_snap = _prompt_snapshot(obj, _neg_reach)
+    if _neg_snap or (_snap and not _neg_reach):
+        _n2 = (_neg_snap or _snap).get("negative")
         if isinstance(_n2, str) and _n2.strip():
             s["negative"] = _n2.strip()
             if "negative" in _empty_sides:
@@ -5066,57 +5088,8 @@ def parse_comfy_prompt(obj: dict) -> dict:
                 # 界面据此把「正向提示词」的头衔从断言改成「这只是文件里那一段」
                 s["positive_partial"] = True
 
-    def _switch_pick(n):
-        """`on_true` / `on_false` 型开关当前**静态**选中的那一路 → 'on_true'/'on_false'。
-
-        ComfySwitchNode 这类节点（KJNodes 等）用一个布尔输入 `switch` 决定走哪一路，
-        取值常常也是一条连线（指向 PrimitiveBoolean）。能静态解出来就只走那一路 ——
-        否则两条分支会被一起走：实测 414456A5… 有四处这样的开关，两条臂上各挂着一份
-        模型与 LoRA（基础/微调、快速模式、原版配方/官方加速），不剪枝就会读到
-        「这张图没用过的 LoRA」和「没用过的底模」。
-        解不出来（运行时才知道 / 没有这两个输入口）返回 None，表示不替它做选择。
-        """
-        i2 = _inp(n)
-        if "on_true" not in i2 or "on_false" not in i2:
-            return None
-        if _ct_key(n) == "comfyswitchnode":
-            return _comfy_switch_arm(read_scalar(i2.get("switch")))
-        v = i2.get("switch")
-        for _ in range(8):                    # 沿连线取字面量，带防环上限
-            if isinstance(v, bool):
-                return "on_true" if v else "on_false"
-            if isinstance(v, (int, float)):
-                return "on_true" if v else "on_false"
-            if isinstance(v, str):
-                low = v.strip().lower()
-                if low in ("true", "1", "yes", "on"):
-                    return "on_true"
-                if low in ("false", "0", "no", "off"):
-                    return "on_false"
-                return None
-            if isinstance(v, list) and v and isinstance(v[0], str):
-                up = obj.get(v[0])
-                if not isinstance(up, dict):
-                    return None
-                ui = _inp(up)
-                nxt = None
-                for _nk in ("value", "boolean", "bool"):
-                    if ui.get(_nk) is not None:
-                        nxt = ui[_nk]
-                        break
-                if nxt is None or nxt is v:
-                    return None
-                v = nxt
-                continue
-            return None
-        return None
-
     def _model_ref_filter(n, k):
-        """model 链回溯时，开关只走静态选中的那一臂。"""
-        pick = _switch_pick(n)
-        if pick is None:
-            return True
-        return k == pick
+        return selected_edge(n, k, "model", "loras")
 
     def _sampler_model_ref(node):
         inputs = _inp(node)
@@ -5334,7 +5307,9 @@ def parse_comfy_prompt(obj: dict) -> dict:
             return None
         w = resolve_num(inputs.get("width"), ("width", "value"))
         h = resolve_num(inputs.get("height"), ("height", "value"))
-        return (w, h) if isinstance(w, int) and isinstance(h, int) else resolution
+        if type(w) is int and type(h) is int and 0 < w <= 2**31 and 0 < h <= 2**31:
+            return w, h
+        return resolution
 
     def resize_number(value):
         return resolve_num(value, ("scale_by", "value", "float", "int"))
@@ -5348,20 +5323,16 @@ def parse_comfy_prompt(obj: dict) -> dict:
             if size is not None:
                 sizes.append(size)
 
-        _walk_nodes(_lat_ref, obj, visit_l)
+        _walk_nodes(_lat_ref, obj, visit_l,
+                    ref_filter=lambda n, k: selected_edge(n, k, "size"))
         if sizes:
             _w0, _h0 = sizes[0]
             s["size"] = f"{_w0} x {_h0}"
             last_sampler = (ordered_ids[-1] if ordered_ids else _node_id_of(obj, ks)) if unique_order else None
             _out, _exact = _latent_scale_size(obj, last_sampler, latent_source_size,
-                                             resize_number)
-            # 跨过算不出的解码节点时，结果可能只是「把 scale_by 连乘了一遍」
-            # （实测 1888×1056 的链算成 623×348，而成品是 2488×1392）。
-            # 只有这种**估算**才需要量级把关；精确算出来的不卡 —— 固定宽高的
-            # 放大（768 → 1920，2.5×）和多段累乘（1.5×2 = 3×）都是正常用法，
-            # 一刀切会把它们全误杀（output_size_check B5 / B6）。
-            if _out and _w0 and not _exact and not (0.5 <= _out[0] / max(1, _w0) <= 2.0):
-                _out = None
+                                             resize_number, read_scalar)
+            s["size_out_exact"] = _exact
+            # 显式指定单边尺寸时也可能放大数倍，不能用固定的倍率区间判定真伪。
             if _out and _out != (_w0, _h0):
                 s["size_out"] = f"{_out[0]} x {_out[1]}"
     if not s.get("size"):                        # 兜底：节点直接给了宽高（可能是连线引用）
@@ -5372,7 +5343,8 @@ def parse_comfy_prompt(obj: dict) -> dict:
     if s.get("models"):
         stage_ids = [_node_id_of(obj, node) for _, node in _seq]
         try:
-            _st_sz, _st_bad = _pixel_path_sizes(obj, stage_ids, latent_source_size, resize_number)
+            _st_sz, _st_bad = _pixel_path_sizes(obj, stage_ids, latent_source_size, resize_number,
+                                               read_scalar)
         except Exception:
             _st_sz, _st_bad = {}, set()          # 尺寸是附加信息，读不到不能拖垮整条解析
         for _e, stage_id in zip(s["models"], stage_ids):
@@ -5394,7 +5366,7 @@ def parse_comfy_prompt(obj: dict) -> dict:
                 if isinstance(_x, (int, float)) and not isinstance(_x, bool):
                     _gv["guidance"] = round(float(_x), 4)
 
-        _walk_nodes(_cp_pos, obj, _visit_g)
+        _walk_nodes(_cp_pos, obj, _visit_g, ref_filter=selected_edge)
         if "guidance" in _gv:
             s["guidance"] = _gv["guidance"]
     # clip_skip 全图扫一遍就够：CLIPSetLastLayer 是专用节点，一张图通常只有一个，
@@ -5426,6 +5398,18 @@ def parse_comfy_prompt(obj: dict) -> dict:
                 _miss.append(_n)
         if _miss:
             s["_warn"] = ["部分参数经多层连线传递，未能读取：" + "、".join(_miss)]
+    if uncertain:
+        # 候选采样器仍列在 models 中；模板与索引不能把恰好排第一的候选当成执行结果。
+        unresolved_fields.update(k for k in ("model", "loras", "positive", "negative", "size")
+                                 if k in s or k in _empty_sides)
+    if unresolved_fields:
+        for key in unresolved_fields:
+            s.pop(key, None)
+        if "size" in unresolved_fields:
+            s.pop("size_out", None)
+            s.pop("size_out_exact", None)
+        _empty_sides = [side for side in _empty_sides if side not in unresolved_fields]
+        s["_unresolved"] = sorted(unresolved_fields)
     if _empty_sides:
         s["_empty"] = _empty_sides
     # 收尾护栏（2026-11-27）：采样器 / 调度器与正文撞成同一段文本，必是取错。
@@ -6500,6 +6484,11 @@ def _apply_parsed(tpl: dict, parsed: dict) -> dict:
 
     def recorded(name):
         return name in rep["applied"] or any(s["name"] == name for s in rep["skipped"])
+
+    labels = {**_SAMPLER_FIELDS, "model": "模型", "loras": "LoRA", "size": "出图尺寸",
+              "positive": "正向提示词", "negative": "负向提示词", "guidance": "Guidance"}
+    for key in parsed.get("_unresolved", ()):
+        skip(labels.get(key, key), "图片中的分支或参数值无法确定，已保留模板原值")
 
     nodes = _template_nodes(tpl)
     if nodes is None:
@@ -8080,14 +8069,14 @@ def frontend_file(rel: str):
 _THUMB_WARNED = set()          # §6.1：同一张图只记一次，滚屏/批量时别把日志刷满
 
 
-def thumb_for(p: Path, size: int = 320):
+def thumb_for(p: Path, size: int = 320, *, refresh=False):
     """生成/命中磁盘缓存缩略图，失败返回 None（前端回退到原图）。"""
     if not HAS_PIL or p.suffix.lower() not in IMAGE_EXTS:
         return None
     try:
         key = hashlib.sha1(f"{p}|{p.stat().st_mtime_ns}|{size}".encode("utf-8")).hexdigest()[:20] + ".jpg"
         out = THUMB_DIR / key
-        if out.exists():
+        if not refresh and out.exists():
             return out
         from PIL import ImageOps
         with Image.open(p) as im:
@@ -8135,7 +8124,7 @@ def thumb_for(p: Path, size: int = 320):
 
 IDX_FILE = DATA_DIR / "prompt_index.json"
 IDX_IMG_EXTS = (".png", ".jpg", ".jpeg", ".webp")   # 参与提示词索引的格式
-PARSER_VER = 33         # 同名 LoRA 取生效强度 + 绝对宽高重置「未知倍率」：重建旧索引。
+PARSER_VER = 34         # 开关选路、表达式输出槽与等比缩放修正，重建旧索引。
 # 33（2026-12-11）：合并后两处解析语义修正，都必须重建索引。
 #   ① LoRA 按文件名去重时，冲击碰撞留下**在生效**的强度 —— 同一个文件挂在两个
 #      加载器上（0.6 与 0）时，早先留下先撞到的 0，界面把生效的 LoRA 显示成已关掉。
@@ -8452,6 +8441,13 @@ def _idx_entry_fresh(e, st: os.stat_result) -> bool:
     return bool(e) and e.get("mtime_ns") == st.st_mtime_ns and e.get("size") == st.st_size
 
 
+def _forget_index_paths(paths):
+    with IDX_LOCK:
+        for path in paths:
+            IDX["map"].pop(path, None)
+            IDX.setdefault("removed", set()).add(path)
+
+
 def _index_builder(root: str, mygen: int):
     """后台构建/增量校验索引；根目录切换或重建时自行中止。
 
@@ -8484,6 +8480,10 @@ def _index_builder(root: str, mygen: int):
             if IDX_GEN[0] != mygen:              # 读盘期间被重建/换根取代
                 return
             old.update(cached)
+            # 删除发生在读旧缓存之前时，增量扫描也不能把这些路径重新显示出来。
+            removed = IDX.pop("removed", set())
+            for path in removed:
+                old.pop(path, None)
             # 增量校验期间继续沿用旧索引（新表建好再整体替换）：
             # 否则每 30 秒一次的增量校验会短暂清空索引，期间提示词搜索返回 0 条、
             # 左栏「工作流」数量也会掉到 0。
@@ -8624,11 +8624,14 @@ def _index_builder(root: str, mygen: int):
         with IDX_LOCK:
             if IDX_GEN[0] != mygen:
                 return
-        if changed or len(newmap) != len(old):
+        if changed or removed or len(newmap) != len(old):
             _save_idx_cache(newmap, myroot, mygen)
         with IDX_LOCK:
             if IDX_GEN[0] != mygen:              # P1-15：收工前最后一道闸 —— 旧代结果禁止覆盖新索引
                 return
+            # 若删除发生在扫描中，再过滤一次。下轮会在读取缓存时同步排除并重写缓存。
+            for path in IDX.get("removed", ()):
+                newmap.pop(path, None)
             IDX["map"] = newmap                  # 整体替换：期间旧索引一直可用
             IDX["building"] = False
             IDX["built_at"] = time.time()
@@ -8850,7 +8853,14 @@ def _clamp_search_limit(limit) -> int:
     return max(1, min(n, SEARCH_LIMIT_MAX))
 
 
-def search_index(q: str, base_dir: str = "", limit=None) -> dict:
+SEARCH_SCOPES = ("dir", "fav", "recent", "marked")
+
+
+def search_index(q: str, base_dir: str = "", limit=None, *,
+                 scope: str = "dir", cat: str = "", state: str = "") -> dict:
+    if scope not in SEARCH_SCOPES:
+        raise ValueError("未知搜索范围")
+    root = STATE.get("root")
     with IDX_LOCK:
         building = IDX["building"]
         done, total = IDX["done"], IDX["total"]
@@ -8859,17 +8869,29 @@ def search_index(q: str, base_dir: str = "", limit=None) -> dict:
         # `building:false` + 一份旧索引的结果，看不出「这是过期数据 / 建库被中止了」。
         # `/api/stats` 早就带这两个字段，搜索这条路径漏了，现在补齐。
         idx_stale, idx_stale_reason = IDX.get("stale", False), IDX.get("stale_reason", "")
-        snap = list(IDX["map"].items())
+        snap = list(IDX["map"].items()) if root and IDX["root"] == root else []
     terms = q.lower().split()              # 多关键词 AND：全部命中才算
-    prefix = ""
-    if base_dir:
-        prefix = _dir_cmp(base_dir)   # 限定当前目录（含子目录）
+    # 跨目录视图只取当前根索引与用户表的交集。先限定范围，再计算命中总数与截断。
+    prefix = _dir_cmp(base_dir if scope == "dir" and base_dir else root or "")
+    hidden = hidden_snapshot(root)
     favs = load_favs()
+    members = None
+    if scope == "fav":
+        members = {p for p, v in favs.items()
+                   if not cat or cat == "*" or (v.get("cat") or "默认") == cat}
+    elif scope == "recent":
+        members = {item["path"] for item in load_recent()}
+    elif scope == "marked":
+        marks = load_marks()
+        members = {p for p, v in marks.items()
+                   if not state or state == "*" or v["state"] == state}
     tgs = load_tags()
     _nctx = nsfw_ctx()          # 一份快照整个循环复用：每张都取锁/读盘会明显拖慢搜索
     results = []
     for path, e in snap:
-        if prefix and not _dir_cmp(path).startswith(prefix):
+        if members is not None and path not in members:
+            continue
+        if not _dir_cmp(path).startswith(prefix) or _hid_hit(hidden, path):
             continue
         # P3（2026-11-15）：小写版 `_low` 在索引条目里预算好（派生字段，不落盘）。
         #   改前每条都 `join` 4 个字段再 `lower()` —— 11942 条实测 56 ms，其中
@@ -8893,6 +8915,11 @@ def search_index(q: str, base_dir: str = "", limit=None) -> dict:
                 pos0 = i
         if not ok:
             continue
+        if members is not None:
+            # 历史记录可能属于旧图库，且增量索引尚未清掉移动或失效的条目。
+            p = Path(path)
+            if not inside_root(p) or is_solo_path(p) or not p.is_file():
+                continue
         if hay is None:
             hay = _hay_of(e["pos"], e["neg"], e["model"], e["loras"])
         i = pos0 or 0
@@ -8909,6 +8936,7 @@ def search_index(q: str, base_dir: str = "", limit=None) -> dict:
             "playable": _typ == "image" or _ext in PLAYABLE_VIDEO,
             "png": _ext == ".png", "fav": path in favs,
             "favcat": favs[path]["cat"] if path in favs else None,
+            **({"mark": marks[path]["state"]} if scope == "marked" else {}),
             "tags": sorted(tgs.get(path, [])),      # 搜索语法 tag: 需要（提示词模式同样生效）
             "snippet": snip,
             **({"w": _w, "h": _h} if (_w and _h) else {}),
@@ -8980,6 +9008,9 @@ NSFW_THREAD = [None]
 # 用户换根 / 又点一次「检测」时，旧根的结果会被当成新根的表写进去。
 # 起线程处 +1，收尾处比对；与 _index_builder 的 IDX_GEN 同款。
 NSFW_GEN = [0]
+# 与状态锁分开，串行发布、清除和保存断点。不得在 NSFW_LOCK 内取这把锁。
+_NSFW_IO = threading.RLock()
+_NSFW_PUBLISHED = {}
 _NSFW_MANUAL = {"at": -1.0, "map": {}}      # 按文件 mtime 缓存，别每个请求都读一次盘
 _NSFW_MANUAL_LOCK = threading.Lock()
 # A11（2026-11-05 审计复核）：人工标注是「读 → 改 → 写盘 → 回填缓存」的复合操作，
@@ -8987,19 +9018,6 @@ _NSFW_MANUAL_LOCK = threading.Lock()
 # 旧快照，各自改一条再各自整文件覆盖，后写的把先写的那条**静默吃掉**。
 # 写路径用这把独立锁整体串行；它不与 `_NSFW_MANUAL_LOCK` 嵌套（读缓存仍在更里层取锁）。
 _NSFW_MANUAL_WLOCK = threading.Lock()
-
-# ---- 根目录变更迁移（V2.12.0）----
-# 换根（移动/改名/换盘符）后，所有按绝对路径存的东西集体失配：NSFW 缓存文件名是
-# md5(根)（_nsfw_cache_path），map 键与人工纠正/收藏/标签/标记/最近的键全是绝对路径。
-# 数据其实都还在盘上，只是键对不上了 —— 这里做一次「指纹验证 + 前缀重写」把它们接回家。
-NSFW_MIGRATE_RATIO = 0.60     # 指纹命中率门槛（实测定的默认值）
-NSFW_MIGRATE_MIN_HITS = 10    # 命中数下限：防「碰巧相似」的库被误迁；小库按比例放宽
-NSFW_MIGRATE_SAMPLE = 500     # 指纹抽样上限：打分只看这么多张，大库不必全比
-_MIGRATE_LOCK = threading.Lock()
-_MIGRATE_STATE = {"running": False, "done": None, "last_try": 0.0}
-# done   : 最近一次迁移的报告 dict（前端经 /api/migrate_report 取走即清，一次迁移只提示一次）
-# last_try: 自动检测的节流戳 —— stats 是秒级轮询，没有它「索引没建好等下一拍」会变成
-#           每秒一次的全目录扫描
 
 # 把「数据目录下的模型目录」也纳入查找（设置页下载的精确档落在这里）。
 # 随包分发的 models/nsfw 由 nsfw.py 自己按程序目录 / PyInstaller 解包目录去找 ——
@@ -9069,10 +9087,22 @@ def valid_nsfw_model(mid: str) -> bool:
 def save_nsfw_model(mid: str) -> bool:
     if not valid_nsfw_model(mid):
         return False
-    with _store_lock(SETTINGS_LOCK, "NSFW 模型"):
+    with _MUTATION_LOCK, _store_lock(SETTINGS_LOCK, "NSFW 模型"), _NSFW_IO:
         s = load_settings()
+        changed = s.get("nsfw_model", load_nsfw_model()) != mid
+        if changed:
+            # 换回同一模型也不能再接上换档前的进度。
+            s["nsfw_progress_epoch"] = secrets.token_hex(12)
         s["nsfw_model"] = str(mid)
-        return save_settings(s)
+        if not save_settings(s):
+            return False
+        if changed:
+            with NSFW_LOCK:
+                NSFW_GEN[0] += 1
+                NSFW_THREAD[0] = None
+                NSFW.update(root=None, model=None, map={}, done=0, total=0,
+                            building=False, built_at=0, last_error="")
+        return True
 
 
 _NSFW_THR = {"at": -1.0, "v": NSFW_DEFAULT_THRESHOLD}
@@ -9292,8 +9322,7 @@ def _load_nsfw_cache(root: str, model: str):
 
 
 def _save_nsfw_cache(mp: dict, root: str, model: str, generation=None) -> bool:
-    """原子换名落盘，只写 root 自己的文件。失败只记日志 —— 派生数据，
-    丢了重扫一遍就行，不该让用户看到报错。
+    """原子换名落盘，只写 root 自己的文件。失败时由调用者保留断点并提示。
 
     mp/root/model 由调用方显式传入，不从 NSFW[] 现读：扫描线程收尾时用户可能
     已经切走，按 NSFW 现值落盘会把 A 根目录的分数写进 B 的文件里（本版修的竞态）。
@@ -9349,11 +9378,11 @@ def nsfw_prime(root: str = None):
     root = root or STATE.get("root")
     if not root:
         return
-    model = load_nsfw_model()
     with NSFW_LOCK:
         generation = NSFW_GEN[0]
         if NSFW["building"] or STATE.get("root") != root:
             return
+    model = load_nsfw_model()
     mp, at = _load_nsfw_cache(root, model)
     with NSFW_LOCK:
         if NSFW_GEN[0] != generation or NSFW["building"] or STATE.get("root") != root:
@@ -9419,6 +9448,35 @@ def nsfw_fields(path, mtime, size, ctx=None):
     return ("nsfw" if sc >= thr else "sfw"), round(sc, 6)
 
 
+def _nsfw_progress_dir(root):
+    return NSFW_DIR.parent / "nsfw-progress" / _nsfw_cache_path(root).stem
+
+
+def _nsfw_stamp(st):
+    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, getattr(st, "st_birthtime_ns", 0)]
+
+
+def _nsfw_resume(root, model, epoch):
+    partial = {}
+    for f in sorted(_nsfw_progress_dir(root).glob("*.json")):
+        try:
+            d = json.loads(f.read_bytes())
+            if (d["root"], d["model"], d["epoch"]) != (root, model, epoch):
+                continue
+            for p, e in d["map"].items():
+                if isinstance(e, dict) and e.get("md") == model and "sc" in e and "stamp" in e:
+                    partial[p] = e
+        except (OSError, ValueError, KeyError, AttributeError, TypeError):
+            continue
+    return partial
+
+
+def _nsfw_discard_progress(root, generation):
+    _NSFW_PUBLISHED[_nsfw_cache_path(root)] = generation
+    for f in _nsfw_progress_dir(root).glob("*.json"):
+        f.unlink(missing_ok=True)
+
+
 def _nsfw_builder(root: str, model: str, mygen: int = None):
     """后台检测线程：遍历 → 增量复用 → 推理 → 落盘。根目录切换时自行中止。"""
     myroot = root
@@ -9435,7 +9493,14 @@ def _nsfw_builder(root: str, model: str, mygen: int = None):
     # 这类问题，没有这两行就只能靠猜（这次就吃过亏——中止分支静默退场，查了半天）。
     log(f"[nsfw] 扫描开始 root={myroot} model={model}")
     try:
-        old, _at = _load_nsfw_cache(root, model)
+        with _NSFW_IO:
+            if _superseded():
+                return
+            epoch = load_settings().get("nsfw_progress_epoch")
+            old, _at = _load_nsfw_cache(root, model)
+            partial = _nsfw_resume(root, model, epoch)
+        task_id = f"{time.time_ns()}-{mygen}-{secrets.token_hex(6)}"
+        incomplete = False
         imgs = []
         stack, seen = [(str(Path(root)), 0)], set()
         try:
@@ -9459,9 +9524,9 @@ def _nsfw_builder(root: str, model: str, mygen: int = None):
                             elif os.path.splitext(e.name)[1].lower() in NSFW_IMG_EXTS:
                                 imgs.append(e.path)
                         except OSError:
-                            continue
+                            incomplete = True
             except OSError:
-                continue
+                incomplete = True
         with NSFW_LOCK:
             if _superseded():
                 return
@@ -9486,21 +9551,16 @@ def _nsfw_builder(root: str, model: str, mygen: int = None):
         newmap, changed = {}, False
         skipped = 0                              # predict 返回 None 的条数（坏图 / 会话半死）
 
-        def _abort_save():
-            """中止时把已扫到的那部分落进**它自己这个根**的缓存文件，下次接着用。
+        fresh = {}
 
-            V2.11.3 的「中止不白扫」：PR #9 重写代际闸时，中止路径只剩 `return`，
-            几十分钟的推理结果整份丢掉 —— 切回来还得重扫全库（一万张是分钟级）。
-            这里故意传 generation=None：本代已被取代，带代际的落盘会被
-            `_save_nsfw_cache` 自己拒掉；而目标文件按 root+model 命名，只写自己
-            那份，不会污染新根目录。旗标与内存表一概不动（它们已归新代所有）。
-            """
-            if not newmap:
-                return
-            try:
-                _save_nsfw_cache(newmap, myroot, model)
-            except Exception as ex:              # 派生数据，落不下也不该拖垮线程
-                log(f"[warn] 中止时落盘失败: {type(ex).__name__}: {ex}")
+        def _abort_save():
+            # 只保存新推理结果，正式缓存永远留给完整且仍有效的一代发布。
+            with _NSFW_IO:
+                if (not fresh or epoch != load_settings().get("nsfw_progress_epoch")
+                        or _NSFW_PUBLISHED.get(_nsfw_cache_path(root), -1) > mygen):
+                    return True
+                path = _nsfw_progress_dir(root) / f"{task_id}.json"
+                return _save_json(path, dict(root=root, model=model, epoch=epoch, map=fresh))
 
         for i, p in enumerate(imgs):
             if _superseded():
@@ -9510,10 +9570,13 @@ def _nsfw_builder(root: str, model: str, mygen: int = None):
                 st = os.stat(p)
                 key = str(p)
                 e = old.get(key)
-                if (e and int(e.get("m", -1)) == int(st.st_mtime)
-                        and int(e.get("s", -1)) == st.st_size
-                        and e.get("md") == model):
-                    newmap[key] = e              # 没变且同档位：直接复用，不重跑推理
+                stamp = _nsfw_stamp(st)
+                if (e and e.get("m") == int(st.st_mtime) and e.get("s") == st.st_size
+                        and e.get("md") == model and e.get("stamp", stamp) == stamp):
+                    newmap[key] = e
+                elif key in partial and partial[key]["stamp"] == stamp:
+                    newmap[key] = partial[key]
+                    changed = True
                 else:
                     r = NSFW_ENGINE.predict(p, model)
                     if r is None:
@@ -9525,22 +9588,35 @@ def _nsfw_builder(root: str, model: str, mygen: int = None):
                             log(f"[warn] NSFW 推理返回空 #{skipped} "
                                 f"{p}（{NSFW_ENGINE.last_load_error(model) or '该图解码失败'}）")
                         continue
-                    newmap[key] = {"m": int(st.st_mtime), "s": st.st_size, "md": model,
-                                   "sc": r["sc"], "tp": r["top"]}
+                    if stamp != _nsfw_stamp(os.stat(p)):
+                        incomplete = True
+                        skipped += 1
+                        continue
+                    fresh[key] = newmap[key] = {"m": int(st.st_mtime), "s": st.st_size,
+                                                "md": model, "stamp": stamp,
+                                                "sc": r["sc"], "tp": r["top"]}
                     changed = True
             except Exception as ex:              # 单张出错不得拖垮整批（_index_builder 同款兜底）
+                incomplete = True
                 log(f"[warn] NSFW 跳过 {os.path.basename(p)}: {type(ex).__name__}: {ex}")
                 continue
             with NSFW_LOCK:
-                if _superseded():
-                    _abort_save()
-                    return
-                NSFW["done"] = i + 1
-                # 每 500 张把表露出去一次：进度条、以及「边扫边出结果」都靠它。
-                # 公布的是**部分表**（还没轮到的读成 unknown）而不是旧表 —— 诚实一点，
-                # 反正单张 2 ms，全库也就十几秒，没必要为这点时间差维护两套表。
-                if changed and (i + 1) % 500 == 0:
-                    NSFW["map"] = dict(newmap)
+                stopped = _superseded()
+                if not stopped:
+                    NSFW["done"] = i + 1
+                    if changed and (i + 1) % 500 == 0:
+                        NSFW["map"] = dict(newmap)
+            if stopped:
+                _abort_save()
+                return
+        if incomplete:
+            saved = _abort_save()
+            with NSFW_LOCK:
+                if not _superseded():
+                    NSFW.update(map=old, built_at=_at, building=False,
+                                last_error="部分目录或文件无法读取，已保留原评分" +
+                                           ("" if saved else "，进度保存失败"))
+            return
         # 「跑完但零结果」是这条链路最坏的形态：进度照走满、状态报「完成」，
         # 用户以为保护在生效。按失败率如实留痕，交给 nsfw_status 带出去。
         _lerr = ""
@@ -9595,15 +9671,25 @@ def _nsfw_builder(root: str, model: str, mygen: int = None):
         # 未变条目是直接复用 `old` 里的对象（`newmap[key] = e`），所以整表相等
         # 就等价于「这一轮没有任何产出」，跳过落盘不丢任何信息。
         # 注意：这里只省写盘，不改「先落盘、后宣告 building=False」的顺序。
-        if newmap != old:
-            _save_nsfw_cache(newmap, myroot, model, generation=mygen)
-        with NSFW_LOCK:
+        with _NSFW_IO:
             if _superseded():
+                _abort_save()
                 return
-            NSFW["map"] = newmap
-            NSFW["built_at"] = time.time()
-            NSFW["last_error"] = _lerr
-            NSFW["building"] = False
+            if newmap != old and not _save_nsfw_cache(newmap, myroot, model, generation=mygen):
+                saved = _abort_save()
+                with NSFW_LOCK:
+                    if not _superseded():
+                        NSFW.update(map=old, building=False, built_at=_at,
+                                    last_error="检测缓存写入失败，" + ("已保留进度" if saved else "进度也未能保存"))
+                return
+            try:
+                _nsfw_discard_progress(root, mygen)
+            except OSError as ex:
+                log(f"[warn] 检测断点清理失败：{ex}")
+            with NSFW_LOCK:
+                if _superseded():
+                    return
+                NSFW.update(map=newmap, built_at=time.time(), last_error=_lerr, building=False)
         log(f"[nsfw] 扫描完成 {len(newmap)} 张")
     except Exception as ex:
         log(f"[warn] NSFW 扫描异常: {type(ex).__name__}: {ex}")
@@ -9614,6 +9700,11 @@ def _nsfw_builder(root: str, model: str, mygen: int = None):
 
 
 def ensure_nsfw(auto_only: bool = True) -> bool:
+    with _NSFW_IO:
+        return _ensure_nsfw_locked(auto_only)
+
+
+def _ensure_nsfw_locked(auto_only):
     """启动后台检测。
 
     auto_only=True（默认，挂在既有轮询里）只在「这个根目录已经扫过」时做增量补测 ——
@@ -9646,6 +9737,11 @@ def ensure_nsfw(auto_only: bool = True) -> bool:
 
 
 def nsfw_start(force: bool = False) -> dict:
+    with _MUTATION_LOCK, _NSFW_IO:
+        return _nsfw_start_locked(force)
+
+
+def _nsfw_start_locked(force):
     """用户点「开始检测 / 重新检测」。force=True 先丢掉派生缓存（人工纠正不动）。"""
     if not nsfw_available():
         return {"ok": False, "error": nsfw_reason() or "检测引擎不可用"}
@@ -9655,11 +9751,13 @@ def nsfw_start(force: bool = False) -> dict:
     with NSFW_LOCK:
         if NSFW["building"]:
             return {"ok": True, "building": True, "msg": "已在检测中"}
-    cleared = nsfw_clear_cache() if force else 0
+    try:
+        cleared = nsfw_clear_cache() if force else 0
+    except OSError as ex:
+        return {"ok": False, "error": f"旧缓存未能清理：{ex}"}
     model = load_nsfw_model()
     with NSFW_LOCK:
-        # 清缓存与载模型都在锁外，并发点两次可能双双穿过上面那道 building 预检；
-        # 这里必须再挡一次，否则同一档位会各起一条推理线程、两条都写 NSFW["map"]。
+        # 重新检查根目录和已有线程，避免启动重叠的扫描。
         if STATE.get("root") != root:
             return {"ok": False, "error": "根目录已切换，请重试"}
         t = NSFW_THREAD[0]
@@ -9677,6 +9775,11 @@ def nsfw_start(force: bool = False) -> dict:
 
 
 def nsfw_clear_cache() -> int:
+    with _MUTATION_LOCK, _NSFW_IO:
+        return _nsfw_clear_locked()
+
+
+def _nsfw_clear_locked() -> int:
     """丢弃当前根目录的派生缓存（人工纠正表不动，其他根目录的缓存也不动 ——
     V2.11.3 起按根分文件，「重新检测」清的是自己这份）。返回丢掉的条数。"""
     root = STATE.get("root")
@@ -9688,19 +9791,14 @@ def nsfw_clear_cache() -> int:
         n = len(json.loads(f.read_text("utf-8")).get("map") or {})
     except (OSError, ValueError, AttributeError):
         n = 0
-    try:
-        f.unlink()
-    except OSError:
-        pass
+    with NSFW_LOCK:
+        NSFW_GEN[0] += 1
+        NSFW_THREAD[0] = None
+        NSFW.update(root=None, model=None, map={}, done=0, total=0, building=False,
+                    built_at=0, last_error="")
+    _nsfw_discard_progress(root, NSFW_GEN[0])
+    f.unlink(missing_ok=True)
     return n
-
-
-# ---- 根目录变更迁移（V2.12.0）----
-# 场景：D:\图库 被移动/改名/换了盘符。此时缓存文件名（md5(根)）变了、map 键和
-# 人工纠正/收藏/标签/标记/最近的键全对不上 —— 数据都在盘上，只是找不回来。
-# 思路：拿新根下的文件清单拼回旧路径查旧表，size 一致算指纹命中；命中够多就
-# 认定「只是搬了家」，把六张表的键整体重写到新根。目录结构变过（命中率低）
-# 不自动迁，走设置页手动兜底（用户指定旧根，跳过门槛、保留逐条验证）。
 
 
 def _dir_cmp(p: str) -> str:
@@ -9722,410 +9820,79 @@ def _migrate_target(key, old_prefix, new_root):
     return os.path.normpath(os.path.join(new_root, relative))
 
 
-def _migrate_key_prefix(table: dict, old_root: str, new_root: str):
-    """dict 形态路径表（manual/favs/tags/marks 共用）的前缀重写。
-    逐条 isfile 验证：验证不过的条目**原样保留**而不是丢弃 —— 键迁错比键失配
-    更糟（失配顶多显示不出来，迁错会张冠李戴）。返回 (新表, 迁移条数, 冲突条数)。"""
-    old_n, new_n = os.path.normpath(old_root), os.path.normpath(new_root)
-    pre_old = _dir_cmp(old_n)
-    out, n, conflicts = {}, 0, 0
-    for k, v in table.items():
-        nk = _migrate_target(k, pre_old, new_n)
-        if nk:
-            if os.path.isfile(nk):
-                # B5-P2-3（2026-10-17）：目标键已经在表里 ⇒ **保留新根下的现值**。
-                # 原先 `out[nk] = v` 直接覆盖，谁赢取决于 dict 遍历顺序，现值可能
-                # 无声消失、报告还说「成功 N 条」。源键也不写回（它指向已被搬走的
-                # 旧路径，留着只是一条永远显示不出来的死键）。
-                if nk in out:
-                    conflicts += 1
-                    continue
-                out[nk] = v
-                n += 1
-                continue
-        key_s = str(k)
-        if key_s in out:
-            # 反过来的遍历顺序：先迁过来的值已占了这位，现在是**现值**后到。
-            # 同样「现值优先」—— 换成现值，并记一次冲突（否则结果对但不说）。
-            conflicts += 1
-        out[key_s] = v
-    return out, n, conflicts
+_MIGRATION_PLANS = {}
 
 
-def _migrate_recent_prefix(items: list, old_root: str, new_root: str):
-    """recent 表是 list（[{path,...}]），键在 value 里，单独一份重写。
-    返回 (新表, 迁移条数, 冲突条数)；冲突语义同 `_migrate_key_prefix`。"""
-    old_n, new_n = os.path.normpath(old_root), os.path.normpath(new_root)
-    pre_old = _dir_cmp(old_n)
-    # 现值集合：表里本来就有的 path，迁移结果撞上它就是冲突（保留现值那一条）。
-    # 反向遍历（现值的条目后到）会留下两条同路径记录 —— recent 是易失的使用记录，
-    # 重复一条只多一次画面，不影响任何功能，故不为它做二次去重（有意取舍）。
-    live = {os.path.normcase(os.path.normpath(str((e or {}).get("path") or "")))
-            for e in items if isinstance(e, dict) and (e or {}).get("path")}
-    out, n, conflicts = [], 0, 0
-    for e in items:
-        p = str(e.get("path") or "") if isinstance(e, dict) else ""
-        nk = _migrate_target(p, pre_old, new_n) if p else None
-        if nk:
-            if os.path.isfile(nk):
-                cnk = os.path.normcase(os.path.normpath(nk))
-                if cnk in live:
-                    conflicts += 1
-                    continue
-                live.add(cnk)
-                e2 = dict(e)
-                e2["path"] = nk
-                out.append(e2)
-                n += 1
-                continue
-        out.append(e)
-    return out, n, conflicts
+def _refresh_migrated_tables():
+    for name in root_migration.TABLES:
+        _invalidate_json(DATA_DIR / name)
+    with _NSFW_MANUAL_LOCK:
+        _NSFW_MANUAL.update(at=None, map={})
+    census_invalidate()
 
 
-def _migrate_write_json(path: Path, obj) -> bool:
-    """迁移专用落盘：先把现文件留一份 .mig-bak 再原子覆盖。
-    这些表全是用户资产（收藏/标签没有任何重建途径），bak 是最后的保险；
-    bak 写不出来不拦迁移 —— 此刻原文件一个字节都还没动，失败可重跑（幂等）。
-
-    返回 True = 有一份**迁移前**的备份可用（或本来就没有文件可备份）；
-    False = 备份没写成，调用方据此在报告里带 `bak_failed`，前端能提示。
-
-    B5-P2-4（2026-10-17）：两处修正 ——
-    ① 备份只在 .mig-bak **不存在时**写。原先每次迁移都重写 bak，而手动迁移可
-       无限次触发 ⇒ 第二次备份的是「已经迁过一次」的表，迁移前的原始状态再也
-       找不回来，恰好废掉了 bak 作为「最后保险」的唯一价值。
-    ② 备份失败不再 `except OSError: pass` 吞掉：写一条 warn 日志，并把 False
-       带回去。静默失败比没有备份更糟 —— 用户以为有退路。
-    """
-    bak_ok = True
-    if path.is_file():
-        bak = path.with_suffix(path.suffix + ".mig-bak")
-        if bak.exists():
-            bak_ok = True          # 更早那份才是原始状态，保留它，别覆盖
-        else:
-            try:
-                bak.write_bytes(path.read_bytes())
-            except OSError as ex:
-                bak_ok = False
-                log(f"[warn] 迁移备份写入失败（{path.name}）：{ex} —— 本次迁移没有可回退的备份")
-    if not _save_json(path, obj):
-        raise WriteError(f"{path.name}写入失败（磁盘不可写或文件被占用）")
-    return bak_ok
+def _migration_snapshot():
+    if datadir_status()["state"] == "running" or _DATADIR_PENDING:
+        raise root_migration.Changed("数据目录切换中，请完成切换并重启后重新预览")
+    return _root_snapshot()
 
 
-def _migrate_save(path: Path, obj, report: dict) -> None:
-    """落盘并把「没有备份」记进报告（report["bak_failed"] 是文件名列表）。"""
-    if not _migrate_write_json(path, obj):
-        report["bak_failed"].append(path.name)
+def _preview_migration(old):
+    if not isinstance(old, str):
+        raise ValueError("旧目录应为完整路径")
+    with _MUTATION_LOCK, _data_lock() as ok:
+        if not ok:
+            raise DataLockTimeout("数据目录正忙，请重试")
+        roots = _migration_snapshot()
+        raw = root_migration.snapshot(DATA_DIR)
+    plan = root_migration.preview(DATA_DIR, roots, old.strip(), raw,
+                                  lambda p, src, dst: _migrate_target(p, _dir_cmp(src), dst),
+                                  MEDIA_EXTS)
+    with _MUTATION_LOCK:
+        root_migration.check(plan, [], DATA_DIR, _migration_snapshot(), hash_files=False)
+        plan_id = secrets.token_urlsafe(24)
+        while len(_MIGRATION_PLANS) >= 4:
+            _MIGRATION_PLANS.pop(next(iter(_MIGRATION_PLANS)))
+        _MIGRATION_PLANS[plan_id] = plan
+    items = [{k: v for k, v in item.items() if k not in ("fingerprints", "keys")}
+             for item in plan["rows"].values()]
+    return {"ok": True, "preview_only": True, "plan_id": plan_id, "items": items,
+            "new_root": roots[0], "old_root": plan["old"], "counts": plan["counts"],
+            "expires_in": root_migration.TTL}
 
 
-def _migrate_sample(new_root: str) -> list:
-    """新根的指纹样本 [(相对路径, mtime, size)]。直接走文件系统而不是等提示词
-    索引建好：索引比它慢一个数量级，迁移要赶在用户反应过来之前完成，等不起。"""
-    out = []
-    base = os.path.normpath(new_root)
-    try:
-        for cur, dirs, files in os.walk(base):
-            dirs[:] = dirs[:64]          # 变态深的树抽样够用了，别为一两个环白烧时间
-            for name in files:
-                if os.path.splitext(name)[1].lower() in NSFW_IMG_EXTS:
-                    p = os.path.join(cur, name)
+def _apply_migration(request):
+    plan_id = request.get("plan_id")
+    with _MUTATION_LOCK:
+        plan = _MIGRATION_PLANS.pop(plan_id, None) if isinstance(plan_id, str) else None
+        if not plan:
+            raise root_migration.Changed("预览无效或已使用，请重新预览")
+        roots = _migration_snapshot()
+    items = root_migration.selection(plan, request)
+    # 用原生只读句柄跨过哈希与提交之间的间隔。同大小、同时间的原位覆盖也不可穿过。
+    with contextlib.ExitStack() as held:
+        for row in items:
+            for key, identity in zip(("source", "target"), row["fingerprints"]):
+                if identity is not None:
                     try:
-                        st = os.stat(p)
-                    except OSError:
-                        continue
-                    out.append((os.path.relpath(p, base), int(st.st_mtime), st.st_size))
-                    if len(out) >= NSFW_MIGRATE_SAMPLE:
-                        return out
-    except OSError:
-        pass
-    return out
+                        held.enter_context(dupe_files.hold_read(row[key]))
+                    except OSError as ex:
+                        raise root_migration.Changed(f"文件已变化或被占用，请重新预览：{row[key]}") from ex
+        root_migration.check(plan, items, DATA_DIR, roots, hash_files=True)
+        return _commit_migration(plan, items)
 
 
-def _migrate_read_cache(root: str):
-    """读某根的缓存文件，不管档位。迁移是搬运不是判定 —— 档位匹配是读端
-    （_load_nsfw_cache）的职责，这里过滤会把「换根+换档」的用户挡在门外。"""
-    try:
-        d = json.loads(_nsfw_cache_path(root).read_text("utf-8"))
-    except (OSError, ValueError):
-        return {}, ""
-    if not isinstance(d, dict) or d.get("v") != 1:
-        return {}, ""
-    m = d.get("map")
-    return (m if isinstance(m, dict) else {}), str(d.get("model") or "")
-
-
-def _migrate_score(sample: list, old_root: str, old_map: dict) -> int:
-    """按「拼回旧路径后 size 一致」计命中。mtime 不参与计分：复制、网盘回迁都
-    可能动 mtime，把它卡死会把最需要救援的用户挡在门外（迁移时会用 stat 对齐）。"""
-    base = os.path.normpath(old_root)
-    idx = {}
-    for k in old_map:
-        idx[os.path.normcase(os.path.normpath(str(k)))] = k
-    hits = 0
-    for rel, _mt, size in sample:
-        e = old_map.get(idx.get(os.path.normcase(os.path.normpath(
-            base + os.sep + str(rel))), ""))
-        try:
-            if isinstance(e, dict) and e.get("s") is not None and int(e["s"]) == size:
-                hits += 1
-        except (TypeError, ValueError):
-            continue
-    return hits
-
-
-def _migrate_candidates(new_root: str):
-    """候选旧根 = 数据目录里每个 NSFW 缓存文件的 root 字段（map 顺手带回：
-    打分和迁移用同一份材料，不用读两遍）。当前根自己的文件不算候选。"""
-    want = os.path.normcase(os.path.normpath(new_root))
-    try:
-        files = sorted(NSFW_DIR.glob("*.json"))
-    except OSError:
-        return
-    for f in files:
-        try:
-            d = json.loads(f.read_text("utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(d, dict) or d.get("v") != 1:
-            continue
-        r = str(d.get("root") or "")
-        if not r or os.path.normcase(os.path.normpath(r)) == want:
-            continue
-        m = d.get("map")
-        if isinstance(m, dict) and m:
-            yield r, m, str(d.get("model") or "")
-
-
-def _migrate_run(new_root: str, old_root: str = None, manual: bool = False) -> dict:
-    """执行一次迁移。old_root 缺省时自动选候选（打分最高且过门槛）；
-    manual=True 由设置页显式指定旧根 —— 跳过门槛（用户说迁就迁），验证照做。
-
-    全程 copy 语义：所有旧文件一律不动，迁错了把目录改回去就复原。
-    落盘顺序是刻意的：用户数据表先写，NSFW 缓存文件**最后**写 —— 它存在
-    就代表迁移完整走完，自动检测靠这个判断「要不要再试」。
-    """
-    report = {"ok": False, "migrated": False, "new_root": new_root,
-              "old_root": old_root or "", "cache": 0, "manual": 0,
-              "favs": 0, "tags": 0, "marks": 0, "recent": 0,
-              # B5（2026-10-17）：conflicts = 新旧目录下同一张图各有记录、保留了
-              # 现值（旧值没并进来）的条数；bak_failed = 迁移前没备份成的表名。
-              # 两个都是「办成了但有损失」，必须回传，不能只留在日志里。
-              "conflicts": 0, "bak_failed": []}
-    try:
-        # ---- 自动模式：选候选 + 门槛（old_root 在这里才确定，路径规范化必须放在它后面）----
-        old_map, old_model = {}, ""
-        if not manual:
-            sample = _migrate_sample(new_root)
-            if not sample:
-                report["error"] = "新目录里没有可核对的图片"
-                return report
-            best = None
-            for cand_root, cand_map, cand_model in _migrate_candidates(new_root):
-                h = _migrate_score(sample, cand_root, cand_map)
-                if best is None or h > best[0]:
-                    best = (h, cand_root, cand_map, cand_model)
-            if best is None:
-                report["error"] = "没有可用的旧缓存"
-                return report
-            h, cand_root, cand_map, cand_model = best
-            # 小库按比例放宽下限：总共 8 张的库不可能凑够 10 个命中
-            need = max(1, min(NSFW_MIGRATE_MIN_HITS,
-                              int(len(sample) * NSFW_MIGRATE_RATIO)))
-            if h < need or h / len(sample) < NSFW_MIGRATE_RATIO:
-                # 明确告诉调用方「不是搬家」——自动入口据此记住不再重试
-                report["reason"] = f"指纹命中率不足（{h}/{len(sample)}，需 {need}）"
-                report["ok"] = True
-                return report
-            old_root, old_map, old_model = cand_root, cand_map, cand_model
-        else:
-            old_map, old_model = _migrate_read_cache(old_root)
-        report["old_root"] = old_root
-
-        old_n, new_n = os.path.normpath(old_root), os.path.normpath(new_root)
-        old_c, new_c = _dir_cmp(old_n), _dir_cmp(new_n)
-        if old_c == new_c:
-            report["error"] = "新旧路径相同，无需迁移"
-            return report
-        # B5-P2-2（2026-10-17）：两者是包含关系时**必须拒绝**。旧根是新根的父目录
-        # 时（旧填 D:/lib、当前根 D:/lib/2026），`旧根 + 后缀` 会同时匹配到新根
-        # 自己的条目，把它们再拼一层前缀 —— 收藏/标签整批指向不存在的路径，用户
-        # 看到的是「收藏全空了」，而报告还是一片成功。反过来（旧根在新根里面）
-        # 同理，且还会把新根外的条目卷进来。这种迁移没有正确结果，只能不做。
-        if old_c.startswith(new_c) or new_c.startswith(old_c):
-            report["error"] = ("新旧目录存在包含关系（一个在另一个里面），迁移会把路径越拼越深，已拒绝。"
-                               "请换一个与当前目录互不包含的旧目录。")
-            return report
-
-        # ---- P2（V2.12.1）检查点①：切根即中止。用户切走 = 放弃这个根，别再动
-        # 他的表。检查点必须压在任何写盘之前；这里过了之后到写缓存之间还有检查点②
-        # 兜底。中止不记 skip（用户可能切回来，30s 后轮询会再试）。----
-        if STATE.get("root") != new_root:
-            report["aborted"] = True
-            report["reason"] = "根目录已切换，迁移中止"
-            report["ok"] = True
-            return report
-
-        # ---- ① 用户数据表：前缀重写（验证不过的条目原样保留）----
-        # P1（V2.12.1）：快照→重写→落盘必须整段在同一把表锁里。旧写法快照在锁外、
-        # 只给写盘上锁，3000 键的 isfile 循环把窗口拉到数百毫秒 —— 审计探针实测
-        # 窗口内 40 次收藏 toggle 被 40/40 整表覆盖。锁内化后与 toggle_fav（同锁
-        # 读写）串行，谁也不吞谁；load_* 本身不拿锁，锁内调用不会死锁。
-        with _store_lock(_NSFW_MANUAL_WLOCK, "人工纠正迁移"):
-            man = load_nsfw_manual()
-            man2, report["manual"], c_man = _migrate_key_prefix(man, old_root, new_root)
-            report["conflicts"] += c_man
-            if report["manual"]:
-                with _NSFW_MANUAL_LOCK:
-                    _migrate_save(NSFW_MANUAL_FILE, man2, report)
-                    _NSFW_MANUAL["at"] = -1.0
-
-        with _store_lock(FAV_LOCK, "数据目录迁移"):
-            favs2, report["favs"], c_fav = _migrate_key_prefix(load_favs(), old_root, new_root)
-            report["conflicts"] += c_fav
-            if report["favs"]:
-                _migrate_save(FAV_FILE, favs2, report)
-
-        with _store_lock(TAGS_LOCK, "数据目录迁移"):
-            tags2, report["tags"], c_tag = _migrate_key_prefix(load_tags(), old_root, new_root)
-            report["conflicts"] += c_tag
-            if report["tags"]:
-                _migrate_save(TAGS_FILE, tags2, report)
-
-        with _store_lock(MARKS_LOCK, "数据目录迁移"):
-            marks2, report["marks"], c_mark = _migrate_key_prefix(load_marks(), old_root, new_root)
-            report["conflicts"] += c_mark
-            if report["marks"]:
-                _migrate_save(MARKS_FILE, marks2, report)
-
-        # recent 是易失性的使用记录（丢了无感），不为它上锁 —— 重写窗口内并发的
-        # recent_add 可能被覆盖，可接受（V2.12.1 审计定级：不修）。
-        rec, report["recent"], c_rec = _migrate_recent_prefix(load_recent(), old_root, new_root)
-        report["conflicts"] += c_rec
-        if report["recent"]:
-            _migrate_save(RECENT_FILE, rec, report)
-
-        # ---- ② NSFW 派生缓存：键重写 + mtime 对齐（读端 nsfw_fields 卡 mtime）----
-        # P2 检查点②：用户表已动、缓存还没写 —— 这中途切根就收手（已写的表不回滚，
-        # copy 语义 + 30s 重试自愈）。P16：builder 正在扫就让路，它收尾会落一份
-        # 全新的完整缓存，迁移半路插一份旧分数只会跟新结果打架。
-        with NSFW_LOCK:
-            _building = bool(NSFW["building"])
-            generation = NSFW_GEN[0]
-        if _building or STATE.get("root") != new_root:
-            report["aborted"] = True
-            report["reason"] = ("检测进行中，迁移只迁了用户数据表" if _building
-                                else "根目录已切换，迁移中止")
-            report["ok"] = True
-            return report
-        if old_map:
-            pre_old = _dir_cmp(old_n)
-            new_map = {}
-            for k, e in old_map.items():
-                if not isinstance(e, dict):
-                    continue
-                nk = _migrate_target(k, pre_old, new_n)
-                if not nk:
-                    continue
-                try:
-                    st = os.stat(nk)               # isfile + 新 mtime 一次拿到
-                except OSError:
-                    continue                       # 新根下没这文件：留在旧文件里
-                if nk in new_map:                  # B5-P2-3：同一目标只留先到的那条
-                    report["conflicts"] += 1
-                    continue
-                e2 = dict(e)
-                e2["m"] = int(st.st_mtime)         # 复制/回迁会动 mtime：对齐新值，
-                new_map[nk] = e2                   # 否则全表会被打成 unknown 白迁一趟
-                report["cache"] += 1
-            if report["cache"]:
-                # model 沿用旧文件的档位：行为等同「同一份缓存换了个根」，
-                # 之后换档作废走既有逻辑，迁移不掺和档位的事
-                _model = old_model or load_nsfw_model()
-                # 4.1-5（2026-11-05 审计）：**不能整份覆盖新根已有的缓存**。
-                # 新根可能此前已经扫过一份（先扫后迁 / 手工迁移），那份分数是针对
-                # 新根文件实测出来的，比「旧根分数 + 对齐 mtime」更可信；直接
-                # replace 会把它一起抹掉，用户只能再全库重扫一遍。
-                # 合并原则：新根已有条目优先，迁移表只补缺位（update 顺序即优先级）。
-                _cur, _ = _load_nsfw_cache(new_root, _model)
-                if _cur:
-                    _merged = dict(new_map)
-                    _merged.update(_cur)
-                    new_map = _merged
-                if not _save_nsfw_cache(new_map, new_root, _model, generation=generation):
-                    report["cache"] = 0
-                    report["aborted"] = True
-                    report["reason"] = "检测缓存未写入，图库状态可能已变化"
-
-        if not any(report[k] for k in ("cache", "manual", "favs", "tags", "marks", "recent")):
-            report["reason"] = "没有可迁移的条目"
-            report["ok"] = True
-            return report
-        report["ok"] = True
-        report["migrated"] = True
-        return report
-    except Exception as ex:                        # 迁移失败不能 500：报告里如实带回
-        report["error"] = f"{type(ex).__name__}: {ex}"
-        return report
-
-
-def _migrate_auto_worker(new_root: str):
-    with _MIGRATE_LOCK:
-        if _MIGRATE_STATE["running"]:
-            return
-        _MIGRATE_STATE["running"] = True
-    try:
-        r = _migrate_run(new_root, manual=False)
-        if r.get("migrated"):
-            with _MIGRATE_LOCK:
-                _MIGRATE_STATE["done"] = r
-            log(f"[migrate] 已从旧目录找回数据: {r}")
-            # P13（V2.12.1）：迁移只写盘不刷内存 —— 内存那份是切根时 prime 的，
-            # 那时候缓存文件还不存在，读到的必然是空表。不在这里补 prime，找回的
-            # 分数要等用户再切一次根（或重启）才上屏。扫描进行中不刷：builder 收尾
-            # 有自己的落盘节奏，prime 半路改 building/map 会打架（prime 与用户点
-            # 扫描的极小竞态窗口最多导致重扫一遍，可接受）。
-            with NSFW_LOCK:
-                _building = bool(NSFW["building"])
-            if not _building and STATE.get("root") == new_root:
-                nsfw_prime(new_root)
-        elif r.get("error"):
-            log(f"[warn] 根目录迁移失败: {r.get('error')}")
-        elif r.get("reason"):
-            if r.get("aborted"):
-                # 切根/检测中是暂态：不记 skip，用户切回来（或扫完）后下一拍就会再试
-                log(f"[migrate] 迁移中止: {r.get('reason')}")
-            else:
-                # 命中率不足 = 真的是个新目录，不是搬家。记住这个根不再重试，
-                # 否则 stats 每隔 30 秒就会白扫一遍文件系统。
-                _MIGRATE_STATE["skip"] = os.path.normcase(os.path.normpath(new_root))
-                log(f"[migrate] 跳过迁移: {r.get('reason')}")
-    finally:
-        with _MIGRATE_LOCK:
-            _MIGRATE_STATE["running"] = False
-
-
-def root_migrate_maybe():
-    """stats 轮询每拍都调。发现「当前根没有缓存文件」才考虑迁移 —— 有缓存说明
-    这个根路径没变过（或上次迁移已完整做完），一分钟节流防止把轮询变成扫描器。"""
-    root = STATE.get("root")
-    if not root or not NSFW_DIR.is_dir():
-        return
-    try:
-        if _nsfw_cache_path(root).is_file():
-            return
-    except OSError:
-        return
-    if _MIGRATE_STATE.get("skip") == os.path.normcase(os.path.normpath(root)):
-        return
-    now = time.time()
-    with _MIGRATE_LOCK:
-        if _MIGRATE_STATE["running"]:
-            return
-        if now - _MIGRATE_STATE["last_try"] < 30.0:
-            return
-        _MIGRATE_STATE["last_try"] = now
-    threading.Thread(target=_migrate_auto_worker, args=(root,), daemon=True).start()
+def _commit_migration(plan, items):
+    with _MUTATION_LOCK, _data_lock() as ok:
+        if not ok:
+            raise DataLockTimeout("数据目录正忙，请重新预览")
+        with FAV_LOCK, TAGS_LOCK, MARKS_LOCK, RECENT_LOCK, _NSFW_MANUAL_WLOCK:
+            root_migration.check(plan, items, DATA_DIR, _migration_snapshot(), hash_files=False)
+            try:
+                backup = root_migration.commit(DATA_DIR, plan, items)
+            finally:
+                _refresh_migrated_tables()
+    return {"ok": True, "migrated": True, "copied": len(items), "backup": backup}
 
 
 def nsfw_status() -> dict:
@@ -10958,15 +10725,24 @@ def load_trash(*, strict: bool = False) -> dict:
 
 
 def save_trash(idx: dict):
+    tmp = None
     try:
         TRASH_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = TRASH_DIR / f"index.{_tmp_tag()}.tmp"
-        tmp.write_text(json.dumps(idx, ensure_ascii=False), "utf-8")
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=TRASH_DIR,
+                                         prefix="index.", suffix=".tmp", delete=False) as out:
+            tmp = Path(out.name)
+            json.dump(idx, out, ensure_ascii=False)
+            out.flush()
+            os.fsync(out.fileno())
         tmp.replace(TRASH_DIR / "index.json")
         return True
     except OSError as ex:
         log(f"[warn] 回收站索引写入失败: {ex}")
         return False
+    finally:
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
 
 
 def _move_trash_file(src: Path, dest: Path):
@@ -11017,7 +10793,7 @@ def _move_trash_file(src: Path, dest: Path):
         raise
 
 
-def _rollback_move(moved: Path, p: Path) -> Path:
+def _rollback_move(moved: Path, p: Path, *, move=None) -> Path:
     """把文件退回原位置，重名时另存并返回实际落点。"""
     p.parent.mkdir(parents=True, exist_ok=True)
     stem, suf = os.path.splitext(p.name)
@@ -11028,7 +10804,7 @@ def _rollback_move(moved: Path, p: Path) -> Path:
             tail = " (恢复)" if i == 1 else f" (恢复{i})"
             dest = p.with_name(stem + tail + suf)
         try:
-            _move_trash_file(moved, dest)
+            (move or _move_trash_file)(moved, dest)
             return dest
         except FileExistsError:
             continue
@@ -11116,6 +10892,43 @@ def _trash_move_chunk(paths, out):
     return batch_error
 
 
+def _commit_trash_meta(keys, entries=None):
+    """普通删除补写快照。查重一次登记整组及快照，失败交给调用方回滚。"""
+    failures = []
+    with _store_lock(TRASH_LOCK, "删除清理"), FAV_LOCK, TAGS_LOCK, MARKS_LOCK:
+        favs, tags, marks = load_favs(), load_tags(), load_marks()
+        tables = (("收藏", favs, save_favs), ("标签", tags, save_tags),
+                  ("标记", marks, lambda m: _save_json(MARKS_FILE, m)))
+        dirty = [row for row in tables if any(path in row[1] for path in keys)]
+        if not dirty and not entries:
+            return failures
+        idx = load_trash(strict=True)
+        if entries:
+            if any(k in idx for k in entries):
+                raise TrashIndexError("回收站编号重复")
+            idx.update(entries)
+        for path, key in keys.items():
+            if not isinstance(idx.get(key), dict) or idx[key].get("orig") != path:
+                raise TrashIndexError("回收站条目已变化，原标注保留")
+            if path in favs:
+                idx[key]["fav"] = favs.pop(path)["cat"]
+            if path in tags:
+                idx[key]["tags"] = tags.pop(path)
+            if path in marks:
+                idx[key]["mark"] = marks.pop(path)["state"]
+        if not save_trash(idx):
+            raise TrashIndexError("回收站索引写入失败，原标注保留")
+        # 此处之后索引已提交，表写入失败必须保留可还原的快照，不能再回滚文件。
+        for name, table, save in dirty:
+            try:
+                if not save(table):
+                    failures.append(name)
+            except Exception as ex:
+                log(f"[trash] {name}清理失败：{ex}")
+                failures.append(name)
+    return failures
+
+
 def _trash_stored_path(key: str, entry: dict = None):
     """按 key 找到回收站里真正落盘的那个文件；找不到返回 None（B6-3）。
 
@@ -11168,7 +10981,7 @@ def _trash_operation_lock():
 
 
 def trash_restore(key: str) -> dict:
-    with _trash_operation_lock():
+    with _MUTATION_LOCK, _trash_operation_lock():
         return _restore_trash_entry(key)
 
 
@@ -12465,8 +12278,154 @@ def _dupe_group(entries, *, exact, maxdist):
     return {"items": items, "exact": exact, "maxdist": maxdist}
 
 
+_DUPE_LOCK = threading.Lock()
+_DUPE_SCANS = {}
+_DUPE_TTL = 15 * 60
+
+
+def _dupe_publish(root, groups, got, hashes, bad):
+    """仅为本机展示的组签发删除凭据。相似图也必须先有可复核的内容摘要。"""
+    saved = {}
+    protected = DATA_DIR.resolve(), SOLO_DIR.resolve()
+    for group in groups:
+        members = {}
+        for item in group["items"]:
+            fp = item["path"]
+            st = got[fp][1]
+            try:
+                path = Path(fp)
+                if (not st.st_ino or st.st_nlink != 1 or path.resolve(strict=True) != path
+                        or not path.is_relative_to(Path(root[0]))
+                        or any(path.is_relative_to(d) for d in protected)):
+                    raise OSError("文件身份不明确或路径不可清理")
+                if fp not in hashes:
+                    hashes[fp] = _dupe_content_hash(fp, st)
+                iid = item["item_id"] = secrets.token_hex(12)
+                members[iid] = path, dupe_files.signature(st), hashes[fp]
+            except (OSError, RuntimeError):
+                bad.add(fp)
+        if len(members) == len(group["items"]):
+            gid = group["group_id"] = secrets.token_hex(12)
+            saved[gid] = group["exact"], members
+
+    with _DUPE_LOCK:
+        if _root_snapshot() != root:
+            return {"error": "图库已变化，请重新扫描"}
+        now = time.monotonic()
+        for sid in list(_DUPE_SCANS):
+            if _DUPE_SCANS[sid]["until"] <= now:
+                del _DUPE_SCANS[sid]
+        # 限制驻留扫描数量与单次凭据体积，超大扫描仍允许查看、缩小目录后重扫。
+        if sum(len(m) for _, m in saved.values()) > 50000:
+            return {"preview_only": True}
+        if len(_DUPE_SCANS) >= 8:
+            del _DUPE_SCANS[next(iter(_DUPE_SCANS))]
+        sid = secrets.token_hex(16)
+        _DUPE_SCANS[sid] = {"root": root, "until": now + _DUPE_TTL,
+                            "groups": saved, "requests": {}}
+        return {"scan_id": sid, "expires_in": _DUPE_TTL}
+
+
+def _dupe_selection(scan, kind, groups):
+    """先验证整份请求，任何一项不合法时不消费凭据、不移动文件。"""
+    if (not isinstance(groups, list) or not 1 <= len(groups) <= 100
+            or kind not in ("exact", "reviewed_similar")
+            or (kind == "reviewed_similar" and len(groups) != 1)):
+        raise ValueError
+    result, paths, identities = [], set(), set()
+    count = 0
+    for group in groups:
+        if not isinstance(group, dict) or set(group) != {"group_id", "keep", "remove"}:
+            raise ValueError
+        gid, keep, remove = group["group_id"], group["keep"], group["remove"]
+        if not isinstance(gid, str) or gid not in scan["groups"]:
+            raise ValueError
+        exact, members = scan["groups"][gid]
+        if (exact != (kind == "exact") or not isinstance(keep, list)
+                or not isinstance(remove, list) or not remove or (exact and not keep)
+                or len(keep) + len(remove) != len(members)
+                or not all(isinstance(i, str) for i in keep + remove)
+                or set(keep + remove) != set(members)
+                or (exact and len({digest for _, _, digest in members.values()}) != 1)):
+            raise ValueError
+        count += len(remove)
+        if count > DELETE_MAX_PATHS:
+            raise ValueError
+        for path, sig, _ in members.values():
+            if path in paths or sig[:2] in identities:
+                raise ValueError
+            paths.add(path)
+            identities.add(sig[:2])
+        result.append((gid, members, remove))
+    return result
+
+
+def _dupe_delete(data):
+    if (not isinstance(data, dict) or set(data) != {"scan_id", "request_id", "kind", "groups"}
+            or not all(isinstance(data[k], str) and 0 < len(data[k]) <= 100
+                       for k in ("scan_id", "request_id", "kind"))):
+        return {"error": "查重请求不完整，请重新扫描"}, 400
+    sid, rid = data["scan_id"], data["request_id"]
+    fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).digest()
+    stale = {"error": "查重结果已失效，请重新扫描"}, 409
+    with _DUPE_LOCK:
+        scan = _DUPE_SCANS.get(sid)
+        if not scan or scan["until"] <= time.monotonic() or scan["root"] != _root_snapshot():
+            return stale
+        if rid in scan["requests"]:
+            prior, response = scan["requests"][rid]
+            if prior != fingerprint:
+                return stale
+            return response or ({"error": "该请求正在处理，结果待核实，请刷新"}, 409)
+        try:
+            selected = _dupe_selection(scan, data["kind"], data["groups"])
+        except ValueError:
+            return {"error": "查重选择无效、已提交或超出上限，请重新扫描"}, 400
+        for gid, _, _ in selected:
+            del scan["groups"][gid]
+        scan["requests"][rid] = fingerprint, None
+
+    result = {"ok": True, "mode": "app", "deleted_paths": [], "skipped": [],
+              "failed": [], "meta_failed": [], "recovery_required": []}
+    try:
+        with _MUTATION_LOCK, _trash_operation_lock():
+            if scan["root"] != _root_snapshot() or scan["until"] <= time.monotonic():
+                return stale
+            if _DATADIR_PENDING or datadir_status()["state"] == "running":
+                response = {"error": "数据目录正在切换，请完成切换并重启后重新扫描"}, 409
+                with _DUPE_LOCK:
+                    scan["requests"][rid] = fingerprint, response
+                return response
+            for gid, members, remove in selected:
+                recovery = []
+                try:
+                    with dupe_files.stage(members, remove, TRASH_DIR, _rollback_move, recovery) as entries:
+                        keys = {entry["orig"]: key for key, entry in entries.items()}
+                        result["meta_failed"].extend(_commit_trash_meta(keys, entries))
+                    result["deleted_paths"].extend(keys)
+                    _forget_index_paths(keys)
+                except dupe_files.Changed:
+                    if not recovery:
+                        result["skipped"].append({"group_id": gid, "reason": "file_changed"})
+                except (OSError, ValueError, DataLockTimeout) as ex:
+                    result["failed"].append({"group_id": gid, "error": str(ex)})
+                if recovery:
+                    result["recovery_required"].extend(recovery)
+                    log(f"[dupes] 暂停后续清理，需核实恢复位置：{recovery}")
+                    break
+            if result["deleted_paths"]:
+                census_invalidate()
+        result["deleted"] = len(result["deleted_paths"])
+        response = result, 200
+    except DataLockTimeout as ex:
+        response = {"error": str(ex)}, 409
+    with _DUPE_LOCK:
+        scan["requests"][rid] = fingerprint, response
+    return response
+
+
 def find_dupes(path: Path, recursive: bool, limit: int = 3000,
-               near: int = 6) -> dict:
+               near: int = 6, *, snapshot=None) -> dict:
     """用感知哈希筛选候选，用整个文件的 SHA-256 确认完全重复。"""
     cap = limit if limit and limit > 0 else None      # None = 不设上限
     files = []
@@ -12481,6 +12440,7 @@ def find_dupes(path: Path, recursive: bool, limit: int = 3000,
     # 此前只有深度上限 —— junction/符号链接自环会让同一目录反复入栈，
     # limit=3000 的扫描预算被环目录吃满，真正的图反而一张都扫不到。
     visited = {os.path.realpath(str(path))}
+    protected_dirs = {DATA_DIR.resolve(), SOLO_DIR.resolve()}
     while stack and not scan_limited:
         d, lvl = stack.pop()
         try:
@@ -12490,9 +12450,18 @@ def find_dupes(path: Path, recursive: bool, limit: int = 3000,
                 # 排序后再取，至少让「先扫到哪些」是确定的。
                 for e in sorted(it, key=lambda x: (x.name.lower(), x.name)):
                     try:
+                        if e.is_symlink() or (hasattr(e, "is_junction") and e.is_junction()):
+                            if e.is_dir():
+                                skipped_dirs[e.path] = e.path
+                            elif os.path.splitext(e.name)[1].lower() in IMAGE_EXTS:
+                                bad.add(e.path)
+                            continue
                         if e.is_dir():
                             if recursive and not _hid_hit(hid, e.path):
                                 rp = os.path.realpath(e.path)
+                                if Path(rp) in protected_dirs or not Path(rp).is_relative_to(path):
+                                    skipped_dirs[rp] = e.path
+                                    continue
                                 if rp not in visited:
                                     if lvl >= 10:
                                         skipped_dirs.setdefault(rp, e.path)
@@ -12545,6 +12514,7 @@ def find_dupes(path: Path, recursive: bool, limit: int = 3000,
 
     out = []
     similar = {}
+    content_hashes = {}
     for h, entries in buckets.items():
         sizes = {}
         for fp, st in entries:
@@ -12557,6 +12527,7 @@ def find_dupes(path: Path, recursive: bool, limit: int = 3000,
             for fp, st in same_size:
                 try:
                     digest = _dupe_content_hash(fp, st)
+                    content_hashes[fp] = digest
                 except OSError:
                     bad.add(fp)
                     continue
@@ -12583,10 +12554,11 @@ def find_dupes(path: Path, recursive: bool, limit: int = 3000,
         if len(entries) > 1:
             out.append(_dupe_group(entries, exact=False, maxdist=maxdist))
 
+    out.sort(key=lambda g: -len(g["items"]))
+    preview = _dupe_publish(snapshot, out[:100], got, content_hashes, bad) if snapshot else {}
     failed = sorted(os.path.basename(fp) for fp in bad)
     for nm in failed[:5]:
         log(f"[dupes] 无法比对 {nm}")
-    out.sort(key=lambda g: -len(g["items"]))
     groups_limited = len(out) > 100
     truncated = scan_limited or groups_limited or bool(skipped_dirs)
     # 只有「没被截断」的扫描才有资格 prune：截断时没扫到的部分不代表文件没了。
@@ -12596,7 +12568,7 @@ def find_dupes(path: Path, recursive: bool, limit: int = 3000,
     _cacheable = bool(_root) and _dir_cmp(str(path)).startswith(_dir_cmp(_root))
     if _cacheable:
         _dh_save(str(path), prune=not (scan_limited or skipped_dirs or bad))
-    return {"groups": out[:100], "scanned": len(files),
+    return {**preview, "groups": out[:100], "scanned": len(files),
             "truncated": truncated,
             "scan_limited": scan_limited, "groups_limited": groups_limited,
             "skipped_dirs": len(skipped_dirs),
@@ -14229,7 +14201,7 @@ c.focus();
             stt = fp.stat()
         except OSError:
             return self._json({"error": "not found"}, 404)
-        etag = f'"{stt.st_mtime_ns}-{stt.st_size}"'
+        etag = f'"{APP_VERSION}-{stt.st_mtime_ns}-{stt.st_size}"'
         last_mod = self.date_time_string(stt.st_mtime)
         inm = (self.headers.get("If-None-Match") or "").strip()
         fresh = False
@@ -14277,8 +14249,7 @@ c.focus();
         ⚠️ 4.3-1（2026-11-05 审计）：**写副作用必须挡在 do_GET 之前**。
         这些端点全挂在 GET 上（历史设计），HEAD 直接复用 do_GET 等于「只看头就
         把事干了」：`/api/pull` 会真的摘走队列里的件并挂 in-flight（回执永远不来
-        ⇒ 120s 后重投）、`/api/migrate_report` 取走即清（用户唯一一次换根提示被
-        吞掉）、`/api/stats` / `/api/search` 会起全量索引、`/api/thumb` 会写缓存。
+        ⇒ 120s 后重投）、`/api/stats` / `/api/search` 会起全量索引、`/api/thumb` 会写缓存。
         HEAD 对这些路径只回「这条路存在」，状态一点不碰。
         """
         real = self.wfile
@@ -14399,13 +14370,16 @@ c.focus();
             if u.path == "/api/list":
                 return self.api_list(qs)
             if u.path == "/api/search":
+                scope = qs.get("scope", ["dir"])[0]
+                if scope not in SEARCH_SCOPES:
+                    return self._json({"error": "未知搜索范围"}, 400)
                 q = qs.get("q", [""])[0].strip()
                 if not q:
                     return self._json({"building": False, "done": 0,
                                        "total": 0, "matched": 0, "truncated": False,
                                        "results": []})
                 ensure_index()
-                base = qs.get("base", [""])[0]
+                base = qs.get("base", [""])[0] if scope == "dir" else ""
                 if base:
                     bp = Path(base)
                     if not bp.is_dir() or not inside_root(bp):
@@ -14413,7 +14387,9 @@ c.focus();
                 # 2026-10-18：`limit` 可选（前端/脚本想问「最多给几条」），
                 # 一律经 _clamp_search_limit 收敛 —— 不接受任意大的数字。
                 _lv = (qs.get("limit", [""])[0] or "").strip()
-                return self._json(search_index(q, base, _lv or None))
+                return self._json(search_index(q, base, _lv or None, scope=scope,
+                                               cat=qs.get("cat", [""])[0],
+                                               state=qs.get("state", [""])[0]))
             if u.path == "/api/meta":
                 return self.api_meta(qs)
             if u.path == "/api/favs":
@@ -14534,7 +14510,9 @@ c.focus();
                 rp = Path(qs.get("p", [""])[0])
                 if not rp or not inside_root(rp):      # 越权路径一律拒绝
                     return self._json({"error": "forbidden"}, 403)
-                t = thumb_for(rp, size=size)
+                # 查重重扫不能沿用保留原 mtime 的旧图预览，尤其是手工确认的相似组。
+                rescan = self._local_direct() and bool(qs.get("dupe"))
+                t = thumb_for(rp, size=size, refresh=rescan)
                 if t:
                     # 带 v= 才敢长缓存：那是前端给的「内容指纹」（mtime-size），
                     # 源图一改 URL 就变，缓存自然失效。老书签/外部调用不带 v 的
@@ -14584,8 +14562,10 @@ c.focus();
                 if not HAS_PIL:                     # 需要 Pillow 做 dHash，缺库时给提示而不是 500
                     return self._json({"error": "查重需要 Pillow（pip install pillow）",
                                        "need_pil": True}, 503)
-                p = Path(qs.get("path", [""])[0] or STATE["root"])
-                if not p.is_dir() or not inside_root(p):
+                root = _root_snapshot()
+                p = Path(qs.get("path", [""])[0] or root[0]).resolve()
+                if (not p.is_dir() or not inside_root(p) or is_solo_path(p)
+                        or p.is_relative_to(DATA_DIR.resolve())):
                     return self._json({"error": "目录不存在或在根目录之外"}, 400)
                 # 2026-11-15：扫描预算与相似阈值改成调用方可选（原先写死 3000 / 6，
                 # 11942 张的库永远只覆盖 25%，而界面只写一句「已达扫描上限」）。
@@ -14598,8 +14578,11 @@ c.focus();
                     return self._json({"error": "limit / near 需要是整数"}, 400)
                 limit = 0 if limit <= 0 else min(limit, 200000)
                 near = max(0, min(near, 16))
-                return self._json(find_dupes(
-                    p, qs.get("rec", ["0"])[0] == "1", limit=limit, near=near))
+                result = find_dupes(p, qs.get("rec", ["0"])[0] == "1", limit=limit, near=near,
+                                    snapshot=root if self._local_direct() else None)
+                if "error" in result or _root_snapshot() != root:
+                    return self._json({"error": "图库已变化，请重新扫描"}, 409)
+                return self._json(result)
             if u.path == "/api/fav_view":           # 跨目录收藏视图
                 return self._json({"items": fav_view(qs.get("cat", [""])[0])})
             if u.path == "/api/stats":
@@ -14608,22 +14591,9 @@ c.focus();
                 # auto_only=True 保证「从没扫过」时什么都不做 —— 首次打开软件
                 # 不会因为看了眼统计就把 CPU 打满；用户点过「开始检测」之后才自动跟上新图。
                 ensure_nsfw(auto_only=True)
-                # 同款思路挂上换根迁移检测：前端每秒都在调这里，迁移检测自己有
-                # 「新根无缓存文件才动手」+ 30 秒节流，空转成本接近零。
-                root_migrate_maybe()
                 j = stats_view()
                 j["nav"] = nav_stats()      # 左栏导航统一口径（全部/图片/视频/收藏/工作流/标签）
-                # P4（V2.12.1）：迁移完成待领取时随 stats 捎个信 —— 前端只在
-                # boot+4s / 切根+4s 各查一次报告，大库迁移超 4s 提示就永远丢了；
-                # 挂在 stats 上等于每次统计刷新都有一次领取机会（报告取走即清）。
-                with _MIGRATE_LOCK:
-                    j["mig"] = _MIGRATE_STATE["done"] is not None
                 return self._json(j)
-            if u.path == "/api/migrate_report":  # 换根迁移报告（取走即清：一次迁移只提示一次）
-                with _MIGRATE_LOCK:
-                    r = _MIGRATE_STATE["done"]
-                    _MIGRATE_STATE["done"] = None
-                return self._json({"report": r})
             if u.path == "/api/recent_view":        # 最近使用视图
                 return self._json({"items": recent_view()})
             if u.path == "/api/marks_view":         # 已标记视图（可按状态过滤）
@@ -14954,8 +14924,7 @@ c.focus();
                        # 没有它们 ⇒ 任意网页一张 <img> 就能让后端起全量索引 / 换根迁移线程、
                        # 逼它写缩略图缓存，还能把「取走即清」的迁移报告吞掉 —— 用户唯一
                        # 一次换根提示被吃掉，界面上看起来什么都没发生。
-                       "/api/stats",           # ensure_index / ensure_nsfw / root_migrate_maybe
-                       "/api/migrate_report",  # 取走即清（破坏性读）
+                       "/api/stats",           # ensure_index / ensure_nsfw
                        "/api/search",          # ensure_index（冷启动会起索引线程）
                        "/api/thumb",           # 写缩略图缓存
                        "/api/trash_thumb",     # 写回收站缩略图缓存
@@ -15061,6 +15030,104 @@ c.focus();
             return not self._origin_trusted(referer)
         # ④ 三个头全缺：**只有这里**存在「放行还是拒绝」的分歧 ⇒ 交给浏览器指纹。
         return self._browser_fetch()
+
+    def _ordinary_delete(self):
+        body = self._post_body
+        try:
+            d = json.loads(body.decode("utf-8"))
+            if isinstance(d.get("paths"), list):       # 批量
+                raw = [str(Path(x).resolve()) for x in d["paths"] if x]
+            else:                                      # 单个（兼容旧调用）
+                raw = [str(Path(d["path"]).resolve())]
+            # 去重：同一路径传两次时第二次会因「文件不存在」被计入 failed，
+            # 前端会把已成功删除的文件误标成失败
+            targets = list(dict.fromkeys(raw))
+            # ⚠️ P1-1：这里原本是 [:500] 静默截断，踩过一个坑 —— 服务端只删前 500 条
+            #   却照常回 deleted=500/failed=[]，而前端按「全部路径 − failed」计算已删集合，
+            #   于是第 501 条以后的文件**磁盘还在、界面已消失**（实测 620 条残留 120 个）。
+            #   现在改为：不截断（本机回环请求，几千条也只多几秒）；确实超上限时
+            #   把被丢弃的路径并入 failed 如实上报，前端就不会把它们当成已删。
+            dropped = []
+            if len(targets) > DELETE_MAX_PATHS:
+                dropped = targets[DELETE_MAX_PATHS:]
+                targets = targets[:DELETE_MAX_PATHS]
+        except Exception:
+            return self._json({"error": "bad request"}, 400)
+        if not targets:
+            return self._json({"error": "bad request"}, 400)
+        if any(is_solo_path(Path(path)) for path in targets):
+            return self._json({"error": _SOLO_WRITE_ERROR}, 400)
+        # 删除去向：请求可显式指定（批量脚本 / 桥接），缺省用设置面板里的偏好
+        # B9-P2-5（2026-10-18）：非法 mode 原先静默回落到默认值 —— 用户填
+        # `systemm`（拼错）本意「进系统回收站」，实际进了应用内回收站，
+        # 之后「去资源管理器还原」自然找不到。只有**缺省**才回落，写错就 400。
+        mode = str(d.get("mode") or "").strip().lower()
+        if mode and mode not in DELETE_MODES:
+            return self._json({"error": "mode 只能是 app 或 system"}, 400)
+        if not mode:
+            mode = load_delete_mode()
+        deleted, failed = 0, []
+        failed_details = []
+        keys = {}              # 应用内回收站 key（写快照 / 供撤销还原）
+        fellback = []          # 系统回收站不可用、退回应用内回收站的路径
+        # O3（2026-10-28）：走应用内回收站的路径先攒起来，最后**一次**批量搬。
+        # 原来每条都调 trash_move ⇒ 每条都要整份 index.json 的 load + save
+        # （回收站 1 万条时单次 15ms，删 500 个 = 7.5s，还全程占着 TRASH_LOCK）。
+        to_trash = []          # [(路径字符串, 是否系统回收站退回)]
+        for t in targets:
+            p = Path(t)
+            # ε-14（§6.8）：路由层此前不做 inside_root —— 本机回环之外，
+            # DNS rebinding / 恶意页面（若同源校验被绕过）可借 POST 删任意盘文件。
+            # 逐条校验：根外的路径进 failed 如实回报，不静默吞。
+            if not inside_root(p):
+                failed.append(t)
+                continue
+            if mode == "system":
+                err = recycle_bin_delete(p)
+                if err is None:
+                    # 进了系统回收站：不动收藏/标签/标记 —— 用户从资源管理器
+                    # 还原后路径没变，元数据照样有效，清了反而丢数据
+                    deleted += 1
+                    _forget_index_paths([t])
+                    continue
+                # 目标卷没有回收站（exFAT / 网络盘）或路径超长 → 退回应用内回收站。
+                # 让「删除」这个意图达成，比点了没反应好；响应里回报数量告知用户
+                to_trash.append((t, True))
+            else:
+                to_trash.append((t, False))
+        if to_trash:
+            moved = trash_move_many([t for t, _fb in to_trash])
+            for t, is_fb in to_trash:
+                err, _key = moved.get(t, ("移入回收站失败", None))
+                if err:
+                    failed.append(t)
+                    failed_details.append({"path": t, "error": err})
+                    continue
+                keys[t] = _key
+                if is_fb:
+                    fellback.append(t)
+                deleted += 1
+                _forget_index_paths([t])
+        try:
+            meta_failed = _commit_trash_meta(keys) if keys else []
+        except (DataLockTimeout, OSError, ValueError) as ex:
+            meta_failed = [f"回收站元数据快照（{ex}）"]
+        if deleted:
+            census_invalidate()                  # 目录数量变了，下次统计重扫
+        failed = failed + dropped                # P1-1：被截断的路径如实计入未删除
+        if len(targets) == 1 and failed and not dropped:  # 单删失败：保持旧响应语义
+            return self._json({"ok": False, "error": failed_details[0]["error"]
+                               if failed_details else failed[0]})
+        resp = {"ok": True, "deleted": deleted, "failed": failed,
+                "mode": mode, "fallback": len(fellback),
+                "dropped": len(dropped)}
+        if failed_details:
+            resp["failed_details"] = failed_details
+        if meta_failed:                      # §6.1：文件删了、元数据没跟上 ⇒ 如实带回
+            resp["meta_failed"] = meta_failed
+            resp["warning"] = ("文件已删除，但 " + "、".join(meta_failed)
+                               + " 未能写回（磁盘可能已满或被占用）")
+        return self._json(resp)
 
     def do_POST(self):
         if not self._host_ok():
@@ -15235,9 +15302,9 @@ c.focus();
                 if _is_volume_root(Path(new)):
                     return self._json({"error": "不能把磁盘根目录（如 C:\\）或网络共享根设为媒体根目录，"
                                                 "请选择一个具体的文件夹"}, 400)
-                with STATE_LOCK, IDX_LOCK, NSFW_LOCK:
+                with _MUTATION_LOCK, STATE_LOCK, IDX_LOCK, NSFW_LOCK:
                     if STATE.get("root") != new:
-                        STATE["root"] = new
+                        _set_root_locked(new)
                         IDX_GEN[0] += 1
                         IDX_THREAD[0] = None
                         NSFW_GEN[0] += 1
@@ -15249,10 +15316,9 @@ c.focus();
                     # B1-3：换根本身是内存态、一定成功；但「记住它」要写盘。
                     # 写不进去必须说出来 —— 否则用户以为记住了、重启回到旧目录。
                     remembered = add_root(new)
-                pruned = prune_favs(new)          # 清理该 root 下的悬空收藏
-                prune_tags(new)                   # 同步清理悬空标签
+                # 切根不清理失联条目，保留手动清理入口。
                 nsfw_prime(new)                   # NSFW 缓存是按根目录走的，换目录要换表
-                resp = {"ok": True, "root": new, "pruned": pruned}
+                resp = {"ok": True, "root": new, "pruned": 0}
                 if not remembered:
                     _ws = data_write_state()
                     resp["warning"] = ("目录已切换，但「常用目录 / 上次目录」未能写入数据"
@@ -15411,171 +15477,17 @@ c.focus();
                     return self._json(r)
                 # 扩展名不在白名单 ⇒ 400（调用方传错）；拉不起来（无关联程序）⇒ 500
                 return self._json(r, 400 if r.get("error", "").startswith("只能用") else 500)
-            if u.path == "/api/delete":
-                body = self._post_body
+            if u.path == "/api/dupes/delete":
+                if not self._local_direct():
+                    return self._json({"error": "请在本机操作"}, 403)
                 try:
-                    d = json.loads(body.decode("utf-8"))
-                    if isinstance(d.get("paths"), list):       # 批量
-                        raw = [str(Path(x).resolve()) for x in d["paths"] if x]
-                    else:                                      # 单个（兼容旧调用）
-                        raw = [str(Path(d["path"]).resolve())]
-                    # 去重：同一路径传两次时第二次会因「文件不存在」被计入 failed，
-                    # 前端会把已成功删除的文件误标成失败
-                    targets = list(dict.fromkeys(raw))
-                    # ⚠️ P1-1：这里原本是 [:500] 静默截断，踩过一个坑 —— 服务端只删前 500 条
-                    #   却照常回 deleted=500/failed=[]，而前端按「全部路径 − failed」计算已删集合，
-                    #   于是第 501 条以后的文件**磁盘还在、界面已消失**（实测 620 条残留 120 个）。
-                    #   现在改为：不截断（本机回环请求，几千条也只多几秒）；确实超上限时
-                    #   把被丢弃的路径并入 failed 如实上报，前端就不会把它们当成已删。
-                    dropped = []
-                    if len(targets) > DELETE_MAX_PATHS:
-                        dropped = targets[DELETE_MAX_PATHS:]
-                        targets = targets[:DELETE_MAX_PATHS]
-                except Exception:
-                    return self._json({"error": "bad request"}, 400)
-                if not targets:
-                    return self._json({"error": "bad request"}, 400)
-                if any(is_solo_path(Path(path)) for path in targets):
-                    return self._json({"error": _SOLO_WRITE_ERROR}, 400)
-                # 删除去向：请求可显式指定（批量脚本 / 桥接），缺省用设置面板里的偏好
-                # B9-P2-5（2026-10-18）：非法 mode 原先静默回落到默认值 —— 用户填
-                # `systemm`（拼错）本意「进系统回收站」，实际进了应用内回收站，
-                # 之后「去资源管理器还原」自然找不到。只有**缺省**才回落，写错就 400。
-                mode = str(d.get("mode") or "").strip().lower()
-                if mode and mode not in DELETE_MODES:
-                    return self._json({"error": "mode 只能是 app 或 system"}, 400)
-                if not mode:
-                    mode = load_delete_mode()
-                deleted, failed = 0, []
-                failed_details = []
-                dead = []              # 删除成功的全部路径（计数 + 目录统计失效用）
-                purge_meta = []        # 需要清掉收藏/标签/标记的路径
-                keys = {}              # 应用内回收站 key（写快照 / 供撤销还原）
-                fellback = []          # 系统回收站不可用、退回应用内回收站的路径
-                # O3（2026-10-28）：走应用内回收站的路径先攒起来，最后**一次**批量搬。
-                # 原来每条都调 trash_move ⇒ 每条都要整份 index.json 的 load + save
-                # （回收站 1 万条时单次 15ms，删 500 个 = 7.5s，还全程占着 TRASH_LOCK）。
-                to_trash = []          # [(路径字符串, 是否系统回收站退回)]
-                for t in targets:
-                    p = Path(t)
-                    # ε-14（§6.8）：路由层此前不做 inside_root —— 本机回环之外，
-                    # DNS rebinding / 恶意页面（若同源校验被绕过）可借 POST 删任意盘文件。
-                    # 逐条校验：根外的路径进 failed 如实回报，不静默吞。
-                    if not inside_root(p):
-                        failed.append(t)
-                        continue
-                    if mode == "system":
-                        err = recycle_bin_delete(p)
-                        if err is None:
-                            # 进了系统回收站：不动收藏/标签/标记 —— 用户从资源管理器
-                            # 还原后路径没变，元数据照样有效，清了反而丢数据
-                            deleted += 1
-                            dead.append(t)
-                            with IDX_LOCK:               # 同步清理搜索索引
-                                IDX["map"].pop(t, None)
-                            continue
-                        # 目标卷没有回收站（exFAT / 网络盘）或路径超长 → 退回应用内回收站。
-                        # 让「删除」这个意图达成，比点了没反应好；响应里回报数量告知用户
-                        to_trash.append((t, True))
-                    else:
-                        to_trash.append((t, False))
-                if to_trash:
-                    moved = trash_move_many([t for t, _fb in to_trash])
-                    for t, is_fb in to_trash:
-                        err, _key = moved.get(t, ("移入回收站失败", None))
-                        if err:
-                            failed.append(t)
-                            failed_details.append({"path": t, "error": err})
-                            continue
-                        keys[t] = _key
-                        purge_meta.append(t)
-                        if is_fb:
-                            fellback.append(t)
-                        deleted += 1
-                        dead.append(t)
-                        with IDX_LOCK:                   # 同步清理搜索索引
-                            IDX["map"].pop(t, None)
-                meta_failed = []                         # §6.1：元数据清理失败要带回去，别让「已删除」独占说法
-                if purge_meta:                           # 收藏/标签/标记一次性批量清理，避免每文件全量读写
-                    try:
-                        # ① 只取快照，不动原表（2026-09-24 外审 P1-1：原顺序是「先清表、后写快照」，
-                        #    快照写盘失败时原表已清、回收站又没有快照 ⇒ 收藏/标签/标记真丢。
-                        #    现改为先把快照持久化进回收站条目，成功才清原表；快照写失败则原表原地保留）
-                        fav_snap, tag_snap, mark_snap = {}, {}, {}
-                        with _store_lock(FAV_LOCK, "删除清理"):
-                            favs = load_favs()
-                            for t in purge_meta:
-                                if t in favs:
-                                    fav_snap[t] = favs[t].get("cat") or "默认"
-                        with _store_lock(TAGS_LOCK, "删除清理"):
-                            tgs = load_tags()
-                            for t in purge_meta:
-                                if t in tgs:
-                                    tag_snap[t] = list(tgs[t])
-                        with _store_lock(MARKS_LOCK, "删除清理"):
-                            mk = load_marks()
-                            for t in purge_meta:
-                                if t in mk:
-                                    mark_snap[t] = mk[t].get("state")
-                        snap_ok = True
-                        if fav_snap or tag_snap or mark_snap:  # ② 快照先落盘，供还原时恢复
-                            with _store_lock(TRASH_LOCK, "删除清理"):
-                                idx = load_trash(strict=True)
-                                for t in purge_meta:
-                                    k = keys.get(t)
-                                    if not k or k not in idx:
-                                        continue
-                                    if t in fav_snap:
-                                        idx[k]["fav"] = fav_snap[t]
-                                    if t in tag_snap:
-                                        idx[k]["tags"] = tag_snap[t]
-                                    if t in mark_snap:
-                                        idx[k]["mark"] = mark_snap[t]
-                                if not save_trash(idx):      # 快照没落盘 ⇒ 不清原表，元数据原地保留
-                                    snap_ok = False
-                                    meta_failed.append("回收站元数据快照")
-                        if snap_ok:                          # ③ 快照已持久化才清原表
-                            with _store_lock(FAV_LOCK, "删除清理"):
-                                if fav_snap:
-                                    favs = load_favs()
-                                    for t in fav_snap:
-                                        favs.pop(t, None)
-                                    if not save_favs(favs):  # §6.1：文件已删、收藏没清干净 ⇒ 必须说出来
-                                        meta_failed.append("收藏")
-                            with _store_lock(TAGS_LOCK, "删除清理"):
-                                if tag_snap:
-                                    tgs = load_tags()
-                                    for t in tag_snap:
-                                        tgs.pop(t, None)
-                                    if not save_tags(tgs):
-                                        meta_failed.append("标签")
-                            with _store_lock(MARKS_LOCK, "删除清理"):
-                                if mark_snap:
-                                    mk = load_marks()
-                                    for t in mark_snap:
-                                        mk.pop(t, None)
-                                    if not _save_json(MARKS_FILE, mk):
-                                        meta_failed.append("标记")
-                    except DataLockTimeout:
-                        meta_failed.append("收藏、标签或标记（数据目录正被占用）")
-                    except TrashIndexError as ex:
-                        meta_failed.append(f"回收站元数据快照（{ex}）")
-                if deleted:
-                    census_invalidate()                  # 目录数量变了，下次统计重扫
-                failed = failed + dropped                # P1-1：被截断的路径如实计入未删除
-                if len(targets) == 1 and failed and not dropped:  # 单删失败：保持旧响应语义
-                    return self._json({"ok": False, "error": failed_details[0]["error"]
-                                       if failed_details else failed[0]})
-                resp = {"ok": True, "deleted": deleted, "failed": failed,
-                        "mode": mode, "fallback": len(fellback),
-                        "dropped": len(dropped)}
-                if failed_details:
-                    resp["failed_details"] = failed_details
-                if meta_failed:                      # §6.1：文件删了、元数据没跟上 ⇒ 如实带回
-                    resp["meta_failed"] = meta_failed
-                    resp["warning"] = ("文件已删除，但 " + "、".join(meta_failed)
-                                       + " 未能写回（磁盘可能已满或被占用）")
-                return self._json(resp)
+                    data = json.loads(self._post_body)
+                except (ValueError, RecursionError):
+                    return self._json({"error": "请求格式不正确"}, 400)
+                return self._json(*_dupe_delete(data))
+            if u.path == "/api/delete":
+                with _MUTATION_LOCK, _trash_operation_lock():
+                    return self._ordinary_delete()
             if u.path == "/api/trash_restore":
                 body = self._post_body
                 try:
@@ -16255,48 +16167,22 @@ c.focus();
                 return self._json(_res)
             if u.path == "/api/bridge/install":     # 把桥接脚本装进 ComfyUI custom_nodes
                 return self._json(bridge_install())
-            if u.path == "/api/root/migrate":       # 换根迁移：设置页手动兜底（同步执行）
-                # 自动迁移靠指纹命中率判断「是不是搬家」，目录结构变过的场景它不敢动；
-                # 这里用户显式指定旧根 —— 人说迁就迁，跳过门槛，逐条验证照做。
-                body = self._post_body
+            if u.path in ("/api/root/migrate", "/api/root/migrate/apply"):
+                if not self._local_direct():
+                    return self._json({"error": "仅限本机操作"}, 403)
                 try:
-                    d = json.loads(body.decode("utf-8"))
-                    old_root = str((d or {}).get("old_root") or "").strip()
-                except Exception:
-                    return self._json({"error": "bad request"}, 400)
-                if not Path(old_root).is_absolute() or not os.path.isdir(old_root):
-                    return self._json({"error": "旧目录必须是存在且可读的绝对路径"}, 400)
-                try:
-                    old_root = str(Path(old_root).resolve())
-                except (OSError, RuntimeError, ValueError):
-                    return self._json({"error": "旧目录路径无效"}, 400)
-                root = STATE.get("root")
-                if not root:
-                    return self._json({"error": "尚未设置根目录"}, 400)
-                # P3（V2.12.1）：新旧同路径是请求本身的问题，路由层直接 400，
-                # 不必进 _migrate_run 兜一圈再拿 500 表达（审计探针 S4 记录在案）。
-                if os.path.normcase(os.path.normpath(old_root)) == \
-                        os.path.normcase(os.path.normpath(root)):
-                    return self._json({"error": "新旧路径相同，无需迁移"}, 400)
-                # P29（V2.12.1）：手动迁移与自动迁移共用 running 守卫 —— 两路并发
-                # 改同一批表，后写赢前写，谁落盘的都可能是半成品。
-                with _MIGRATE_LOCK:
-                    if _MIGRATE_STATE["running"]:
-                        return self._json({"error": "迁移正在进行中，请稍后再试"}, 409)
-                    _MIGRATE_STATE["running"] = True
-                try:
-                    r = _migrate_run(root, old_root=old_root, manual=True)
-                finally:
-                    with _MIGRATE_LOCK:
-                        _MIGRATE_STATE["running"] = False
-                if r.get("ok") and r.get("migrated"):
-                    log(f"[migrate] 手动迁移完成: {r}")
-                    # P13 同款：设置页同步等到了结果，列表也得立刻见到分数
-                    with NSFW_LOCK:
-                        _building = bool(NSFW["building"])
-                    if not _building:
-                        nsfw_prime(root)
-                return self._json(r, 200 if r.get("ok") else 500)
+                    d = json.loads(self._post_body)
+                    if not isinstance(d, dict):
+                        raise ValueError("需要 JSON 对象")
+                    result = (_apply_migration(d) if u.path.endswith("/apply")
+                              else _preview_migration(d.get("old_root")))
+                    return self._json(result)
+                except root_migration.Changed as ex:
+                    return self._json({"error": str(ex)}, 409)
+                except ValueError as ex:
+                    return self._json({"error": str(ex)}, 400)
+                except OSError as ex:
+                    return self._json({"error": f"备份或读写失败，迁移未提交：{ex}"}, 500)
             if u.path == "/api/nsfw/scan":          # 内容安全：开始检测 / 重新检测
                 # force=1 → 先丢派生缓存重扫（人工纠正表不动）；缺省做增量，秒级完成。
                 # 参数走查询串而不是 body：这个按钮不该因为一个 Content-Type 就被 403 掉。
@@ -16463,98 +16349,20 @@ def datadir_for(mode: str) -> Path:
     return _user_data_dir()
 
 
-def _migrate_data(src: Path, dst: Path, conflict_backup: bool = True) -> dict:
-    """把源数据目录里 CMV 的条目复制到目标。逐条捕异常。
-
-    `conflict_backup=False`（2026-11-05，A07 补同步专用）：目标端同名但内容不同时
-    **直接覆盖，不生成 `.cmv-conflict-*` 备份**。理由：补同步写的是本轮迁移在
-    收尾时追上的最新版本，目标端那份是本轮自己刚拷过去的中间态、不是「用户既有数据」；
-    再备份一遍只会让新目录里堆一串 `favorites.json.cmv-conflict-<ts>` 垃圾，
-    而真正需要保住的旧数据在**第一次**迁移时已经备份过了。
-
-    ε-11（§6.4）：同名文件分两种情形，不再一律静默跳过 ——
-      · 大小 + mtime 都一致 ⇒ 视为同一份，跳过（来回切换幂等、不产生垃圾文件）；
-      · 内容不同 ⇒ 目标端旧文件先改名备份为 `<名>.cmv-conflict-<ts>` 再写入源端这份。
-        「不覆盖用户数据」的底线不变（P0-2）：旧数据改名保留、可见可恢复，
-        而不是像以前那样原地跳过 —— 来回切换后新目录里跑的还是旧数据，观感等同丢数据。
-    逐条捕异常的理由同批量删除 —— 一个文件坏掉不该让整次迁移失败。
-
-    ⚠️ P0-2：失败**必须上报**。「逐条捕异常」+「返回值里没有失败数」这个组合踩过一个坑：
-      exFAT/满盘/被占用导致 copy2 失败时，后端只 log 一句（无控制台 exe 下这句直接丢弃），
-      返回值只有 {files, skipped} ⇒ 前端看到 files>0 就弹「已切换…复制 N 个文件」。
-      重启后发现 favorites.json / settings.json 没过去，表现就是「数据全丢了」，
-      而真身还躺在旧目录 —— 用户不会回去找。所以这里显式累计 failed 与失败清单。
-    """
-    n_f = n_skip = n_b = n_conf = 0
-    failed = []
-    _ts = str(int(time.time()))
-
-    def _one(s: Path, d: Path):
-        nonlocal n_f, n_skip, n_b, n_conf
-        if d.exists():
-            try:
-                ss, ds = s.stat(), d.stat()
-                if ds.st_size == ss.st_size:
-                    # 小文件与人工纠正数据直接比内容，避免同秒改写被误判为相同。
-                    if ss.st_size <= (1 << 20) or s.name == "nsfw_manual.json":
-                        with open(str(s), "rb") as _a, open(str(d), "rb") as _b:
-                            same = all(chunk == _b.read(len(chunk))
-                                       for chunk in iter(lambda: _a.read(1 << 20), b""))
-                    else:
-                        same = int(ds.st_mtime) == int(ss.st_mtime)
-                    if same:
-                        n_skip += 1                    # 同一份内容：跳过（幂等）
-                        return
-            except OSError:
-                pass
-            if conflict_backup:
-                bak = d.with_name(d.name + ".cmv-conflict-" + _ts)
-                try:
-                    d.rename(bak)                  # 备份目标端旧文件，绝不覆盖
-                    n_conf += 1
-                except OSError as ex:
-                    failed.append({"name": d.name,
-                                   "error": f"同名旧文件备份失败 {type(ex).__name__}: {ex}"})
-                    log(f"[warn] 迁移备份 {d} 失败: {ex}")
-                    return
-        try:
-            d.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(str(s), str(d))
-            n_f += 1
-            n_b += d.stat().st_size
-        except OSError as ex:
-            failed.append({"name": d.name,
-                           "error": f"{type(ex).__name__}: {ex}"})
-            log(f"[warn] 迁移 {s} 失败: {ex}")
-
-    for name in DATA_FILES:
-        s = src / name
-        if s.is_file():
-            _one(s, dst / name)
-    for name in DATA_SUBDIRS:
-        s = src / name
-        if not s.is_dir():
-            continue
-        try:
-            for f in s.iterdir():
-                if f.is_file():
-                    _one(f, dst / name / f.name)
-        except OSError as ex:
-            failed.append({"name": name, "error": f"{type(ex).__name__}: {ex}"})
-            log(f"[warn] 遍历 {s} 失败: {ex}")
-    return {"files": n_f, "skipped": n_skip, "bytes": n_b,
-            "conflicts": n_conf,
-            "failed": len(failed), "failed_items": failed[:20],
-            "dirs": len([x for x in DATA_SUBDIRS if (dst / x).is_dir()])}
+def _migrate_data(src: Path, dst: Path) -> dict:
+    return portable_data.copy_data(src, dst, DATA_FILES, DATA_SUBDIRS)
 
 
 def datadir_switch(mode: str, migrate: bool) -> dict:
-    """切换数据目录并落盘标记（F28）。返回给前端的摘要。
+    with _MUTATION_LOCK:
+        if datadir_status()["state"] == "running":
+            return {"error": "已有数据目录迁移正在进行", "busy": True, "restart_required": False}
+        if _DATADIR_PENDING:
+            return {"error": "数据目录已切换，请先重启", "restart_required": True}
+        return _datadir_switch_locked(mode, migrate)
 
-    只写标记、不改内存里的 DATA_DIR —— 那 8 个常量在启动时算好，运行中改不了，
-    所以如实返回 restart_required，由前端引导重启。宁可明说，也不要让用户
-    「切了但当前会话还是老目录」却毫无提示。
-    """
+
+def _datadir_switch_locked(mode, migrate):
     mode = str(mode or "").strip().lower()
     if mode not in ("user", "portable"):
         return {"error": "mode 只能是 user 或 portable"}
@@ -16572,11 +16380,11 @@ def datadir_switch(mode: str, migrate: bool) -> dict:
     # 这时候要给出可读的原因，而不是留一个半途而废的状态。
     try:
         dst.mkdir(parents=True, exist_ok=True)
-        probe = dst / ".cmv-write-test"
-        probe.write_text("x", "utf-8")
-        probe.unlink()
+        with tempfile.NamedTemporaryFile(dir=dst, prefix=".cmv-probe-") as probe:
+            probe.write(b"x")
     except OSError as ex:
-        return {"error": f"目标目录不可写：{dst}（{type(ex).__name__}: {ex}）"}
+        return {"error": f"目标目录不可写：{dst}（{type(ex).__name__}: {ex}）",
+                "restart_required": False}
 
     if migrate:
         # ε-12（§6.3）：迁移挪后台线程 —— 立即返回 migrating，前端轮询
@@ -16591,71 +16399,60 @@ def datadir_switch(mode: str, migrate: bool) -> dict:
 
         def _job():
             try:
-                # A07：resync_src=src ⇒ 收尾时把迁移期间写进旧目录的改动补过去
-                resp = _datadir_finalize(mode, src, dst, _migrate_data(src, dst),
-                                         resync_src=src)
-            except Exception as ex:          # 迁移线程不许静默死：异常也如实落槽
-                import traceback
+                # 首次复制允许源表继续编辑，末轮锁住原表并复核。目标有未完成的事务时不写。
+                with _file_lock(dst / ".data.lock", DATA_LOCK_TIMEOUT) as target_locked:
+                    if not target_locked or (dst / root_migration.PENDING).exists():
+                        raise OSError("目标正在使用或需要先恢复未完成的迁移")
+                    copied = _migrate_data(src, dst)
+                    with _MUTATION_LOCK, _trash_operation_lock(), _data_lock() as ok:
+                        if not ok:
+                            raise DataLockTimeout("数据目录正忙")
+                        resp = _datadir_finalize(mode, src, dst, copied, resync_src=src)
+            except Exception as ex:
                 log("[datadir] 迁移线程异常: " + traceback.format_exc(limit=3))
-                resp = {"error": f"迁移线程异常：{type(ex).__name__}: {ex}"}
+                resp = {"error": f"迁移未完成，保留原目录：{ex}", "restart_required": False}
             with _DD_MIG_LOCK:
                 _DD_MIG["state"] = "error" if resp.get("error") else "done"
                 _DD_MIG["result"] = resp
 
         threading.Thread(target=_job, name="datadir-migrate", daemon=True).start()
         return {"migrating": True, "mode": mode, "dir": str(dst), "from": str(src),
-                "restart_required": True}
+                "restart_required": False}
     return _datadir_finalize(mode, src, dst,
                              {"files": 0, "skipped": 0, "bytes": 0,
                               "failed": 0, "failed_items": [], "dirs": 0})
 
+
 def _datadir_finalize(mode: str, src: Path, dst: Path, copied: dict,
                       resync_src: Path = None) -> dict:
-    """ε-12（§6.3）：迁移完成后的收尾 —— 写/删便携标记并构造响应。
-
-    从 datadir_switch 拆出来：同步路径（不迁移）与后台迁移线程共用。
-
-    A07（2026-11-05 审计复核）：`resync_src` 给了就在写标记**之前**再同步一次。
-    迁移跑在后台线程（几秒到几分钟），而 `DATA_DIR` 在运行期不变 —— 期间用户
-    改的收藏 / 标签 / 人工标注 / 设置全都写进**旧目录**，迁移线程早就扫过那些文件了。
-    迁移完成 → 写便携标记 → 用户重启 → `DATA_DIR` 指向新目录 ⇒ 这段时间的改动
-    整体消失（新目录里只有迁移开始那一刻的快照）。
-    `_migrate_data` 本身是幂等的（同内容跳过、不同内容备份后覆盖），所以迁移收尾时
-    再跑一遍就是天然增量同步。窗口被压到「补同步 → 写标记」之间这几毫秒。
-    """
-    if resync_src is not None:
-        try:
-            tail = _migrate_data(resync_src, dst, conflict_backup=False)
-        except Exception as ex:              # 补同步失败不许把整次迁移判成失败
-            tail = {"files": 0, "skipped": 0, "bytes": 0, "conflicts": 0,
-                    "failed": 1, "failed_items": [{"name": "（迁移期间的增量同步）",
-                                                   "error": f"{type(ex).__name__}: {ex}"}]}
-        copied = {
-            "files": int(copied.get("files") or 0) + int(tail.get("files") or 0),
-            "skipped": int(copied.get("skipped") or 0) + int(tail.get("skipped") or 0),
-            "bytes": int(copied.get("bytes") or 0) + int(tail.get("bytes") or 0),
-            "conflicts": int(copied.get("conflicts") or 0) + int(tail.get("conflicts") or 0),
-            "failed": int(copied.get("failed") or 0) + int(tail.get("failed") or 0),
-            "failed_items": (list(copied.get("failed_items") or [])
-                             + list(tail.get("failed_items") or []))[:20],
-            "dirs": copied.get("dirs") or 0,
-            "resynced": int(tail.get("files") or 0),   # 迁移期间新写入、本次补过去的条数
-        }
-    if mode == "portable":
-        try:
-            tmp = PORTABLE_FLAG.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"dir": str(dst)}, ensure_ascii=False, indent=1), "utf-8")
-            tmp.replace(PORTABLE_FLAG)
-        except OSError as ex:
-            return {"error": f"便携标记写入失败：{PORTABLE_FLAG}（{type(ex).__name__}: {ex}）",
-                    "migrated": copied}
-    else:
-        try:
-            if PORTABLE_FLAG.exists():
-                PORTABLE_FLAG.unlink()
-        except OSError as ex:
-            return {"error": f"便携标记删除失败：{PORTABLE_FLAG}（{type(ex).__name__}: {ex}）",
-                    "migrated": copied}
+    """在完成两轮复制和逐项复核后才切换启动标记；当前进程始终使用源目录。"""
+    global _DATADIR_PENDING
+    try:
+        if resync_src is not None:
+            if copied.get("critical_failed", copied.get("failed", 0)):
+                raise OSError(f"关键数据复制失败：{copied.get('failed_items', [])[:3]}")
+            # 首轮跳过的文件也可能在复制期间才发生冲突。末轮同样先备份目标。
+            tail = _migrate_data(resync_src, dst)
+            for field in ("files", "skipped", "bytes", "conflicts", "failed", "critical_failed"):
+                copied[field] = copied.get(field, 0) + tail.get(field, 0)
+            copied["failed_items"] = (copied.get("failed_items", []) + tail.get("failed_items", []))[:20]
+            copied["resynced"] = tail["files"]
+            if tail.get("critical_failed", tail.get("failed", 0)):
+                raise OSError(f"关键数据补同步失败：{tail.get('failed_items', [])[:3]}")
+            portable_data.verify(src, dst)
+        if mode == "portable":
+            # 自定义的绝对路径、相对路径都保留原有含义。新建的默认配置始终随程序移动。
+            cfg = {"dir": PORTABLE_DATA_NAME if dst == _exe_dir() / PORTABLE_DATA_NAME else str(dst)}
+            if _portable_flag_dir() == dst:
+                cfg = json.loads(PORTABLE_FLAG.read_text("utf-8"))
+            portable_data.write_flag(PORTABLE_FLAG, cfg)
+        else:
+            portable_data.write_flag(PORTABLE_FLAG, None)
+        _DATADIR_PENDING = True
+        _MIGRATION_PLANS.clear()
+    except (ValueError, OSError) as ex:
+        return {"error": f"未切换数据目录，原数据保留在 {src}。{ex}",
+                "migrated": copied, "restart_required": False}
     log(f"[datadir] 切换为 {mode}：{src} -> {dst}（迁移 {copied['files']} 个文件"
         f"，跳过 {copied['skipped']} 个已存在，失败 {copied.get('failed', 0)} 个）")
     # P0-2：有文件没搬过去时，别让前端报「一切正常」—— 带上 partial 让 UI 改用警告色
@@ -16675,6 +16472,7 @@ def _datadir_finalize(mode: str, src: Path, dst: Path, copied: dict,
 # 前端轮询 /api/datadir_status 到 done/error。
 _DD_MIG = {"state": "idle", "result": None, "mode": None}
 _DD_MIG_LOCK = threading.Lock()
+_DATADIR_PENDING = False
 
 
 def datadir_status() -> dict:
@@ -16725,7 +16523,7 @@ def sysinfo() -> dict:
             "flag_exists": PORTABLE_FLAG.is_file(),
             "pending": (("portable" if PORTABLE_FLAG.is_file() else "user") != DATA_MODE),
             "targets": {"user": str(_user_data_dir()),
-                        "portable": str(_exe_dir() / PORTABLE_DATA_NAME)},
+                        "portable": str(datadir_for("portable"))},
         },
         "thumbs": dict(_dir_usage(THUMB_DIR), dir=str(THUMB_DIR)),
         # B1-3：数据目录写入状态（与 /api/info 同源）。设置页「数据」页每次刷新都会
@@ -18159,6 +17957,15 @@ def main():
                          "释放到别处运行时会传它，以还原用户真正放程序的那个目录；"
                          "普通直启不用传。环境变量 CMV_EXE_DIR 优先级更高")
     args = ap.parse_args()
+    # 上次进程可能在多表替换中途退出。先核对备份，再接受任何写操作。
+    if (DATA_DIR / root_migration.PENDING).exists():
+        try:
+            with _data_lock() as ok:
+                if not ok:
+                    raise DataLockTimeout("无法取得数据锁，未开始恢复")
+        except DataLockTimeout as ex:
+            _startup_error(f"请保留原数据与备份，处理后重启。\n{ex}")
+            return
     # P1-39：最早启用日志 —— 之后的任何崩溃（含 argparse 之后的路径）都会留痕
     init_logging()
     # B1-3（2026-10-09）：数据目录可写性自检。放在最前面 —— 便携模式被指向只读
@@ -18258,7 +18065,7 @@ def main():
         while time.time() < _dl and _port_listening(args.port):
             time.sleep(0.05)
     with STATE_LOCK:
-        STATE["root"] = str(Path(root).resolve())
+        _set_root_locked(str(Path(root).resolve()))
         if _lan_on:
             STATE["lan"] = True
             STATE["token"] = _lan_tok

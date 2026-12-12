@@ -210,6 +210,13 @@ class TrashOperations(unittest.TestCase):
         self.assertEqual(stored.read_bytes(), b"first.png")
         self.assertTrue(server.trash_restore(key)["ok"])
 
+    def test_index_replace_failure_cleans_temp_and_allows_retry(self):
+        with patch.object(Path, "replace", side_effect=PermissionError("blocked")):
+            self.assertFalse(server.save_trash({"entry": {"name": "first.png"}}))
+        self.assertEqual(list(server.TRASH_DIR.iterdir()), [])
+        self.assertTrue(server.save_trash({"entry": {"name": "second.png"}}))
+        self.assertEqual(server.load_trash(strict=True)["entry"]["name"], "second.png")
+
     def test_corrupt_index_is_preserved_when_deleting_restoring_or_purging(self):
         original = self.media("first.png")
         _, key = server.trash_move_many([original])[str(original)]

@@ -124,6 +124,18 @@ let viewGen = 0;
 const curList = () => (S.solo ? S.solo.items : S.view);
 const curIdx  = () => (S.solo ? S.solo.idx  : S.idx);
 const curItem = () => (curList()[curIdx()] || null);
+// 提示词结果与目录、标签列表中的同一文件可能是不同对象。写入回执按全路径同步。
+function patchMediaItem(it, fields){
+  Object.assign(it, fields);
+  const live=S.view.find(x=>x.path===it.path);
+  if(live && live!==it) Object.assign(live, fields);
+  for(const list of [S.items,S.tagView]){
+    if(!list || list===S.view) continue;
+    const item=list.find(x=>x.path===it.path);
+    if(item && item!==it && item!==live) Object.assign(item, fields);
+  }
+  return live || it;
+}
 /* ---------- 删除去向（设置项） ----------
    app    = 应用内回收站：删到 %LOCALAPPDATA%\ComfyMediaViewer\trash，可在顶栏「回收站」还原
    system = Windows 回收站：走系统回收站，在资源管理器里还原（软件内看不到条目）

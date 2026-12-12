@@ -17,6 +17,8 @@ from urllib.parse import urlencode
 
 import lora_links
 import nsfw
+import root_migration
+import portable_data
 import server
 import ws_client
 
@@ -45,7 +47,8 @@ class RequestBoundaries(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
+        # Match startup and /api/root even when TEMP contains an 8.3 alias.
+        self.root = Path(directory.name).resolve(strict=True)
         self.gallery = self.root / "gallery"
         self.data = self.gallery / "app-data"
         self.trash = self.data / "trash"
@@ -94,6 +97,16 @@ class RequestBoundaries(unittest.TestCase):
         )
         response.begin()
         return response.status, response.headers, response.read()
+
+    def test_paired_lan_cannot_submit_dupes_or_preview_and_commit_migrations(self):
+        for route in ("/api/dupes/delete", "/api/root/migrate", "/api/root/migrate/apply"):
+            with self.subTest(route=route):
+                code, _, response = self.request(route, {}, remote=True)
+                self.assertEqual(code, 403)
+                self.assertTrue(json.loads(response)["readonly"])
+                self.assertEqual(self.request(route, b"{}", headers={"Content-Type": "text/plain"})[0], 403)
+                self.assertEqual(self.request(route, {}, headers={"Sec-Fetch-Site": "cross-site",
+                                                                  "Origin": "https://example.invalid"})[0], 403)
 
     def test_paired_lan_client_cannot_change_global_preferences(self):
         for prefs in ({"delete_mode": "system"}, {"trash_keep_days": 1},
@@ -160,6 +173,18 @@ class RequestBoundaries(unittest.TestCase):
             self.assertEqual(server.search_index("disabled")["results"], [])
             self.assertEqual(json.loads(cache.read_text("utf-8"))["pver"], server.PARSER_VER)
 
+    def test_prompt_search_routes_category_and_rejects_unknown_scope(self):
+        with patch.object(server, "ensure_index"), patch.object(
+                server, "search_index", return_value={"results": []}) as search:
+            code, _, _ = self.request("/api/search?q=nature&scope=unknown")
+            self.assertEqual(code, 400)
+            search.assert_not_called()
+            code, _, _ = self.request("/api/search?" + urlencode({
+                "q": "nature", "scope": "fav", "cat": "其他", "base": str(self.gallery),
+            }))
+            self.assertEqual(code, 200)
+            search.assert_called_once_with("nature", "", None, scope="fav", cat="其他", state="")
+
     def test_prompt_search_matches_word_start_not_inside_words(self):
         """搜 tifa 不能把负提示词里的 `jpeg artifacts` 算成命中（2026-12-11 真实报障）。"""
         hit = server._find_word_start
@@ -174,6 +199,208 @@ class RequestBoundaries(unittest.TestCase):
         self.assertGreaterEqual(hit("tifa_lockhart", "lock"), 0)
         # 中文没有词边界，不做词首限制
         self.assertGreaterEqual(hit("一位蒂法·洛克哈特", "蒂法"), 0)
+
+    def _migration_pair(self):
+        old = self.root / "old"
+        old.mkdir()
+        src = old / self.photo.name
+        src.write_bytes(self.photo.read_bytes())
+        for name in root_migration.TABLES:
+            entry = [{"path": str(src), "time": 1}] if name == "recent.json" else {str(src): "sfw"}
+            (self.data / name).write_text(json.dumps(entry), encoding="utf-8")
+        return old, src
+
+    def test_root_preview_is_read_only_and_apply_is_local_one_shot(self):
+        old, src = self._migration_pair()
+        route = "/api/root/migrate"
+        server.TAGS_FILE.write_text(json.dumps({str(src): ["old"], str(self.photo): ["new"]}))
+        original = root_migration.snapshot(self.data)
+        for suffix in ("", "/apply"):
+            code, _, _ = self.request(route + suffix, {"old_root": str(old)}, remote=True)
+            self.assertEqual(code, 403)
+        code, _, body = self.request(route, {"old_root": str(old)})
+        self.assertEqual(code, 200, body)
+        preview = json.loads(body)
+        self.assertTrue(preview["preview_only"])
+        self.assertEqual(root_migration.snapshot(self.data), original)
+        row, = preview["items"]
+        self.assertEqual(row["state"], "same")
+        self.assertEqual(row["conflicts"], ["tags.json"])
+        req = {"plan_id": preview["plan_id"], "items": [row["item_id"]]}
+        code, _, body = self.request(route + "/apply", req)
+        self.assertEqual(code, 200, body)
+        self.assertEqual(root_migration.snapshot(Path(json.loads(body)["backup"])), original)
+        self.assertEqual(server.TAGS_FILE.read_bytes(), original["tags.json"])
+        for name, contents in root_migration.snapshot(self.data).items():
+            self.assertIn(str(src), root_migration._paths(json.loads(contents)), name)
+            self.assertIn(str(self.photo), root_migration._paths(json.loads(contents)), name)
+        self.assertEqual(self.request(route + "/apply", req)[0], 409)
+
+    @unittest.skipUnless(os.name == "nt", "case-insensitive Windows file names")
+    def test_migration_targets_actual_filename_case(self):
+        old, src = self._migration_pair()
+        actual = self.photo.with_name("Example.PNG")
+        self.photo.rename(actual)
+        server.TAGS_FILE.write_text(json.dumps({str(src): ["old"]}))
+        plan = server._preview_migration(str(old))
+        self.assertEqual(plan["items"][0]["target"], str(actual))
+        server._apply_migration(dict(plan_id=plan["plan_id"], items=[plan["items"][0]["item_id"]]))
+        self.assertEqual(server.load_tags()[str(actual)], ["old"])
+
+    def test_root_migration_checks_content_edit_and_generation(self):
+        old, src = self._migration_pair()
+
+        def plan():
+            preview = server._preview_migration(str(old))
+            return dict(plan_id=preview["plan_id"], items=[preview["items"][0]["item_id"]])
+
+        request = plan()
+        src.write_bytes(b"x" * self.photo.stat().st_size)
+        with self.assertRaises(root_migration.Changed):
+            server._apply_migration(request)
+        with self.assertRaises(ValueError):
+            server._apply_migration(plan())
+        src.write_bytes(self.photo.read_bytes())
+        request = plan()
+        with server.STATE_LOCK:
+            server._set_root_locked(str(old))
+            server._set_root_locked(str(self.gallery))
+        with self.assertRaises(root_migration.Changed):
+            server._apply_migration(request)
+        request = plan()
+        server.recent_add(str(self.photo), "preview")
+        with self.assertRaises(root_migration.Changed):
+            server._apply_migration(request)
+        old.rename(self.root / "moved")
+        with self.assertRaises(ValueError):
+            server._apply_migration(plan())
+        request = plan()
+        request["confirm_unverified"] = request["items"]
+        self.assertEqual(server._apply_migration(request)["copied"], 1)
+
+    @unittest.skipUnless(os.name == "nt", "Windows read-sharing semantics")
+    def test_migration_holds_verified_files_until_commit(self):
+        old, src = self._migration_pair()
+        plan = server._preview_migration(str(old))
+        commit = server._commit_migration
+
+        def attempt_overwrite(plan, items):
+            for path in (src, self.photo):
+                with self.assertRaises(PermissionError):
+                    path.write_bytes(b"X" * path.stat().st_size)
+            return commit(plan, items)
+
+        with patch.object(server, "_commit_migration", attempt_overwrite):
+            self.assertTrue(server._apply_migration(dict(
+                plan_id=plan["plan_id"], items=[plan["items"][0]["item_id"]]))["ok"])
+
+    def test_failed_backup_and_third_table_write_leave_all_original_bytes(self):
+        old, _ = self._migration_pair()
+        original = root_migration.snapshot(self.data)
+        replace = root_migration._replace
+        for stage in ("backup", "write", "crash", "conflict"):
+            def fail(path, data):
+                if ((stage == "backup" and path.parent != self.data and path.name == "tags.json")
+                        or (stage != "backup" and path == self.data / "marks.json")):
+                    if stage in ("crash", "conflict"):
+                        raise SystemExit
+                    raise OSError("injected failure")
+                replace(path, data)
+
+            plan = server._preview_migration(str(old))
+            with patch.object(root_migration, "_replace", fail):
+                with self.assertRaises((SystemExit, OSError)):
+                    server._apply_migration(dict(plan_id=plan["plan_id"], items=[plan["items"][0]["item_id"]]))
+            if stage == "conflict":
+                server.TAGS_FILE.write_bytes(b'{"later": []}')
+                with self.assertRaises(server.DataLockTimeout):
+                    server.recent_add(str(self.photo), "preview")
+                self.assertEqual(server.TAGS_FILE.read_bytes(), b'{"later": []}')
+                self.assertTrue((self.data / root_migration.PENDING).is_file())
+                break
+            with server._data_lock() as ok:
+                self.assertTrue(ok)
+                self.assertEqual(root_migration.snapshot(self.data), original)
+                self.assertFalse((self.data / root_migration.PENDING).exists())
+
+    def test_portable_location_choice_never_merges_or_recreates_missing_old_root(self):
+        flag = self.root / "portable.flag"
+        local = self.root / "cmv-data"
+        local.mkdir()
+        (local / "settings.json").write_bytes(b"{}")
+        old = self.root / "custom" / "cmv-data"
+        original = json.dumps({"dir": str(old)}).encode()
+        flag.write_bytes(original)
+        with self.assertRaises(SystemExit):
+            portable_data.select(flag, old, local, lambda text, available: 2)
+        self.assertFalse(old.exists())
+        self.assertEqual(flag.read_bytes(), original)
+        old.mkdir(parents=True)
+        (old / "settings.json").write_bytes(b'{"old":true}')
+        self.assertEqual(portable_data.select(flag, old, local, lambda *_: 7), old)
+        self.assertEqual(json.loads(flag.read_bytes())["dir"], str(old))
+        self.assertEqual(portable_data.select(flag, old, local, lambda *_: self.fail()), old)
+        flag.write_bytes(original)
+        self.assertEqual(portable_data.select(flag, old, local, lambda *_: 6), local)
+        self.assertEqual(json.loads(flag.read_bytes())["dir"], "cmv-data")
+        self.assertTrue(any(f.read_bytes() == original for f in self.root.glob("portable.flag.*.bak")))
+        self.assertEqual((local / "settings.json").read_bytes(), b"{}")
+        self.assertEqual((old / "settings.json").read_bytes(), b'{"old":true}')
+
+    def test_portable_critical_failures_leave_original_flag_and_files(self):
+        flag = self.root / "portable.flag"
+        dst = self.root / "copy"
+        flag.write_bytes(b'{"dir":"previous"}')
+        with patch.multiple(server, PORTABLE_FLAG=flag, _DATADIR_PENDING=False):
+            for stage in ("copy", "tail", "trash", "flag"):
+                self.trash_index.write_bytes(b'{"key":{"stored":"missing.png"}}' if stage == "trash" else b"{}")
+                with self.subTest(stage=stage):
+                    if stage == "copy":
+                        with patch.object(portable_data.shutil, "copy2", side_effect=OSError("full")):
+                            result = server._migrate_data(self.data, dst)
+                    else:
+                        result = server._migrate_data(self.data, dst)
+                    failure = (patch.object(server, "_migrate_data", return_value=dict(
+                        files=0, failed=1, critical_failed=1)) if stage == "tail" else
+                        patch.object(portable_data, "write_flag", side_effect=OSError("readonly"))
+                        if stage == "flag" else patch.object(server, "log"))
+                    with failure:
+                        out = server._datadir_finalize("portable", self.data, dst, result, self.data)
+                    self.assertIn("error", out)
+                    self.assertFalse(out["restart_required"])
+                    self.assertFalse(server._DATADIR_PENDING)
+                    self.assertEqual(flag.read_bytes(), b'{"dir":"previous"}')
+                    self.assertEqual(self.settings.read_bytes(), self.original_settings)
+
+    def test_portable_resync_backs_up_newly_conflicting_destination(self):
+        flag = self.root / "portable.flag"
+        dst = self.root / "copy"
+        dst.mkdir()
+        previous = b'{"other":["existing"]}'
+        (dst / "tags.json").write_bytes(previous)
+        first = server._migrate_data(self.data, dst)
+        server.TAGS_FILE.write_bytes(b'{"source":["new"]}')
+        with patch.multiple(server, PORTABLE_FLAG=flag, _DATADIR_PENDING=False, _MIGRATION_PLANS={}):
+            result = server._datadir_finalize("portable", self.data, dst, first, self.data)
+            self.assertTrue(result["ok"])
+            backup, = dst.glob("tags.json.cmv-conflict-*")
+            self.assertEqual(backup.read_bytes(), previous)
+            self.assertEqual((dst / "tags.json").read_bytes(), server.TAGS_FILE.read_bytes())
+
+    def test_portable_large_trash_same_timestamp_is_verified_by_content(self):
+        target = self.root / "new-data"
+        (target / "trash").mkdir(parents=True)
+        item = self.trash / "key.png"
+        other = target / "trash" / "key.png"
+        item.write_bytes(b"A" * 1100000)
+        other.write_bytes(b"B" * 1100000)
+        os.utime(other, ns=(item.stat().st_atime_ns, item.stat().st_mtime_ns))
+        self.trash_index.write_bytes(b'{"key":{"stored":"key.png"}}')
+        result = server._migrate_data(self.data, target)
+        self.assertEqual(result["failed"], 0)
+        self.assertEqual(result["conflicts"], 1)
+        portable_data.verify(self.data, target)
+        self.assertEqual(item.read_bytes(), other.read_bytes())
 
     def test_data_directory_migration_preserves_manual_labels(self):
         with patch.object(server, "_NSFW_MANUAL", {"at": -1.0, "map": {}}):
@@ -303,6 +530,79 @@ class RequestBoundaries(unittest.TestCase):
             self.assertFalse(server._save_nsfw_cache({}, str(self.gallery), "lite", generation=1))
         self.assertEqual(cache.read_bytes(), b"old scores")
         self.assertEqual(list(self.data.glob("*.tmp")), [])
+
+    def test_nsfw_failed_publish_resumes_only_matching_progress(self):
+        folder = self.root / "scores"
+        gallery = str(self.gallery)
+        calls = []
+
+        def predict(path, model):
+            calls.append(str(path))
+            return {"sc": 0.42, "top": "neutral"}
+
+        engine = SimpleNamespace(warm=lambda m: True, predict=predict)
+        with patch.multiple(server, NSFW_ENGINE=engine, NSFW_DIR=folder,
+                            NSFW_GEN=[1], NSFW_THREAD=[None], NSFW=dict(server.NSFW)):
+            with patch.object(server, "_save_nsfw_cache", return_value=False):
+                server._nsfw_builder(gallery, "light")
+            self.assertIn("写入失败", server.NSFW["last_error"])
+            self.assertEqual(server._load_nsfw_cache(gallery, "light")[0], {})
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(server._nsfw_resume(gallery, "other", None), {})
+            server._nsfw_builder(gallery, "light")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(server._load_nsfw_cache(gallery, "light")[0]), 1)
+            self.assertFalse(server._nsfw_resume(gallery, "light", None))
+            server.nsfw_clear_cache()
+            with patch.object(server, "_save_nsfw_cache", return_value=False):
+                server._nsfw_builder(gallery, "light")
+                self.photo.write_bytes(b"now changed")
+                server._nsfw_builder(gallery, "light")
+            self.assertEqual(len(calls), 3)
+            server.nsfw_clear_cache()
+            self.assertFalse(server._nsfw_resume(gallery, "light", None))
+
+    def test_partial_directory_failure_keeps_complete_cache_and_new_progress(self):
+        blocked = self.gallery / "offline"
+        blocked.mkdir()
+        gallery = str(self.gallery)
+        scan = os.scandir
+
+        def scoped_scan(path):
+            if Path(path) == blocked:
+                raise PermissionError("unavailable")
+            return scan(path)
+
+        engine = SimpleNamespace(warm=lambda m: True, predict=lambda *args: {"sc": 0.2, "top": "neutral"})
+        with patch.multiple(server, NSFW_ENGINE=engine, NSFW_DIR=self.root / "scores",
+                            NSFW_GEN=[1], NSFW_THREAD=[None], NSFW=dict(server.NSFW)):
+            scores = {str(blocked / "original.png"): {"sc": 0.95}}
+            self.assertTrue(server._save_nsfw_cache(scores, gallery, "light"))
+            cache = server._nsfw_cache_path(gallery)
+            original = cache.read_bytes()
+            with patch.object(os, "scandir", scoped_scan):
+                server._nsfw_builder(gallery, "light")
+            self.assertEqual(cache.read_bytes(), original)
+            self.assertIn("无法读取", server.NSFW["last_error"])
+            self.assertIn(str(self.photo), server._nsfw_resume(gallery, "light", None))
+
+    def test_nsfw_model_switch_and_late_worker_cannot_publish(self):
+        gallery = str(self.gallery)
+
+        def predict(path, model):
+            with patch.object(server, "valid_nsfw_model", return_value=True):
+                self.assertTrue(server.save_nsfw_model("precise"))
+            return {"sc": 0.42, "top": "neutral"}
+
+        engine = SimpleNamespace(warm=lambda m: True, predict=predict)
+        with patch.multiple(server, NSFW_ENGINE=engine, NSFW_DIR=self.root / "scores",
+                            NSFW_GEN=[1], NSFW_THREAD=[None], NSFW=dict(server.NSFW),
+                            load_nsfw_model=lambda: "light"):
+            server._nsfw_builder(gallery, "light")
+            self.assertFalse(server.NSFW["building"])
+            self.assertEqual(server.NSFW_GEN[0], 2)
+            self.assertFalse(server._load_nsfw_cache(gallery, "light")[0])
+            self.assertFalse(list(server._nsfw_progress_dir(gallery).glob("*.json")))
 
     def test_nsfw_prime_does_not_overwrite_a_scan(self):
         with patch.multiple(server, NSFW=dict(server.NSFW, building=True, map={"new": {}}),
@@ -747,9 +1047,7 @@ class Parsers(unittest.TestCase):
                                          join=ntpath.join, isabs=ntpath.isabs,
                                          splitdrive=ntpath.splitdrive, isfile=lambda path: True), sep="\\")):
                 source, dest = ntpath.join(old, "sub", "first.png"), ntpath.join(new, "sub", "first.png")
-                self.assertEqual(server._migrate_key_prefix({source: "v"}, old, new), ({dest: "v"}, 1, 0))
-                self.assertEqual(server._migrate_recent_prefix([{"path": source}], old, new),
-                                 ([{"path": dest}], 1, 0))
+                self.assertEqual(server._migrate_target(source, server._dir_cmp(old), new), dest)
 
     def test_jpeg_header_accepts_repeated_marker_prefix(self):
         jpeg = b"\xff\xd8\xff\xff\xff\xc0\x00\x11\x08\x00\x10\x00\x20" + bytes(12)

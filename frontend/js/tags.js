@@ -24,8 +24,8 @@ function refreshTagStats(){
 function renderTagPanel(){
   const panel=$("#tagPanel"); if(!panel) return;
   if(S.solo){ panel.innerHTML=""; return; }   // 单图模式：临时副本没有标签概念
-  const it = (S.idx>=0) ? S.view[S.idx] : null;
-  if(!it || lb.classList.contains("on")===false){ panel.innerHTML=""; return; }
+  const session=lbSession, it=lbItem(session);
+  if(!it){ panel.innerHTML=""; return; }
   const tags = it.tags || [];
   const seg = t => { const i=t.indexOf("/"); return i>=0 ? '<span class="seg">'+esc(t.slice(0,i+1))+'</span>' : ""; };
   let h='<div class="tph">标签<span class="cnt">'+tags.length+'</span></div><div class="tagwrap">';
@@ -37,13 +37,12 @@ function renderTagPanel(){
   panel.innerHTML=h;
   // 摘除
   panel.querySelectorAll(".tagchip .x").forEach(x=>x.onclick=async()=>{
+    if(!lbItem(session)) return;
     const t=x.dataset.rm;
     const j=await api("/api/tags",{method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify({op:"remove",path:it.path,tag:t})}).catch(e=>({error:e.message}));
     if(j.error){ toast(j.error,"err"); return; }
-    it.tags=j.tags||[];
-    renderTagPanel(); refreshTagStats();
-    syncCardTags(it); refreshStatsSoon(); renderTagSuggestions(it);
+    updatePhotoTags(it, j.tags||[], session);
   });
   // chip 点击可改名(管理弹窗放 P2,这里点击=无操作占位)
   // 输入联想
@@ -82,14 +81,15 @@ function renderTagPanel(){
     else if(e.key==="ArrowUp"){ e.preventDefault(); moveSel(-1); }
     else if(e.key==="Escape"){ closeSug(); inp.value=""; }
     else if(e.key==="Enter"){
-      e.preventDefault(); closeSug();
+      e.preventDefault();
       const q=inp.value.trim();
       /* P1-17 兜底：只认下标合法的项。越界/为空一律回退到输入框原文，
          绝不拿 `_items[_sel]` 里一个 undefined 去猜名字。 */
       const cur = (_sel>=0 && _sel<_items.length) ? _items[_sel] : null;
       const tag = (cur && cur.name) ? cur.name : q;
+      closeSug();
       if(!tag) return;
-      await tagAdd(it, tag);
+      await tagAdd(session, tag);
       inp.value=""; _sel=0;
       /* 2026-11-15：提交后**收焦点**，别再 `focus()` 回输入框。
          原写法（清空后继续聚焦，方便连打下一个标签）把焦点留在 INPUT 里，而 nav.js
@@ -110,11 +110,19 @@ function renderTagPanel(){
     const item=_items[+el.dataset.i];
     const tag=item?item.name:"";
     closeSug(); inp.value="";
-    if(tag) await tagAdd(it, tag);
+    if(tag) await tagAdd(session, tag);
     /* 2026-11-15：与上面的 Enter 分支同源 —— `sug.onmousedown` 有 preventDefault
        （防建议列表抢走焦点），所以点选完焦点仍在输入框里，键盘快捷键同样会被让路。 */
     inp.blur();
   };
+  renderTagSuggestions(session);
+}
+
+// 搜索会换掉 item 对象。迟到的请求只同步原路径的数据和卡片，不重绘其他会话的面板。
+function updatePhotoTags(it, tags, session){
+  syncCardTags(patchMediaItem(it, {tags}));
+  refreshTagStats(); refreshStatsSoon();
+  if(lbItem(session)) renderTagPanel();
 }
 /* F5-P2-3（2026-10-20）：标签名的规则在后端 `_norm_tag`（server.py）里，前端此前**零校验** ——
    用户输错只得到一句「无效的标签名」，分不清是字符非法、太长、还是单层太长。
@@ -142,8 +150,9 @@ function _tagInvalid(name){
    `tags_add` 用 `tag not in cur`）—— 原来前端按小写比对，`Cat` 存在时 `cat` 会被前端
    拦下、而后端其实允许共存，三处（本处 / 左栏高亮 / 搜索）各一套口径。 */
 const _tagBusy = new Map();          // path -> Set(tag)（在途请求）
-async function tagAdd(it, tag){
-  if(!tag || !it || !it.path) return;
+async function tagAdd(session, tag){
+  const it=lbItem(session);
+  if(S.solo || !tag || !it || !it.path) return;
   tag = String(tag).trim();
   if(!tag) return;
   const _bad = _tagInvalid(tag);
@@ -158,10 +167,8 @@ async function tagAdd(it, tag){
   const j=await api("/api/tags",{method:"POST",headers:{"Content-Type":"application/json"},
     body:JSON.stringify({op:"add",path:it.path,tag:tag})}).catch(e=>({error:e.message}));
   if(j.error){ toast(j.error,"err"); return; }
-  it.tags=j.tags||[];
+  updatePhotoTags(it, j.tags||[], session);
   toast("已贴「"+tag+"」","ok");
-  renderTagPanel(); refreshTagStats(); refreshStatsSoon();
-  syncCardTags(it);
   }finally{
     busy.delete(tag);
     if(!busy.size) _tagBusy.delete(it.path);
@@ -217,28 +224,6 @@ function prepCardTags(){
     if(cardEl) syncCardTagsInto(cardEl, it);
   }
 }
-/* 打开大图时渲染标签面板 */
-let tagPanelTimer;
-window._renderTagPanelOnOpen=function(){
-  clearInterval(tagPanelTimer);
-  if(S.solo) return;   // 单图模式：S.idx 指的是库里上一张，别拿它去算建议
-  const it = (S.idx>=0) ? S.view[S.idx] : null;
-  if(it){
-    renderTagPanel(); setTimeout(prepCardTags,0);
-    // meta 就绪后(轮询检测 curMeta 变化)渲染 AI 建议
-    const _i=S.idx, _p=it.path;                 // 轮询期间可能已切图：用索引+路径双重校验
-    let attempts=0;
-    tagPanelTimer=setInterval(()=>{
-      const cur=S.view[S.idx];
-      if(!lb.classList.contains("on") || S.solo || S.idx!==_i || cur?.path!==_p){
-        clearInterval(tagPanelTimer);
-        return;
-      }
-      if(S.curMeta) renderTagSuggestions(it);
-      if(S.curMeta || ++attempts>=20) clearInterval(tagPanelTimer);
-    },300);
-  }
-};
 
 /* ================= 标签筛选 P2:左栏 AND 累加 ================= */
 let TAG_FILTER = [];            // 当前激活的标签
@@ -492,12 +477,6 @@ function bindTagNav(){
   });
 }
 /* 应用标签筛选:走 /api/tags_filter 全量换 S.view(保留 S.path 供退出恢复) */
-/* ε-6 E6-4：这里原来是本文件**自造**的 `tagTok`。它与 app.js 的 `loadTok`、
-   filters.js 的 `pTok` 是同一个病的三份药 —— 各自只能作废「自己这一类」的在途请求，
-   于是「切目录」作废不了在途的标签筛选（慢的 /api/tags_filter 后到 ⇒ 刚切到的目录
-   又被换成上一次的标签结果，而路径框/面包屑仍显示目录态）。
-   统一到 state.js 的 `viewGen`：**凡决定整个列表内容**的加载（load / loadFavView /
-   setTagFilter / promptSearch）都是权威视图加载，一律 `++viewGen`。 */
 async function setTagFilter(tags){
   /* P1（2026-10-09）：进入先快照。下面 TAG_FILTER 是**同步**改的，而
      tagFilterActive / S.tagView 只在请求成功后才更新 —— 失败时若不回滚，
@@ -505,14 +484,13 @@ async function setTagFilter(tags){
      而且只有一句 3.2 秒就消失的 toast。回滚需要调用前的原值。 */
   const _prevF=TAG_FILTER, _prevE=TAG_EXCLUDE, _prevActive=tagFilterActive;
   TAG_FILTER=tags;
+  cancelPromptSearch();
   const tok=++viewGen;
   renderTagNav();                     // 立即刷新高亮(含"全部图片"清除行)
   if(!TAG_FILTER.length && !TAG_EXCLUDE.length){
     S.tagView=null;
     if(tagFilterActive){
       tagFilterActive=false;
-      S.view=[]; S.shown=0;
-      vObs.disconnect(); grid.innerHTML="";
       if(S.metaMap) await loadMetaMap();      // 元数据面板开着：基准列表切回目录列表
       if(tok!==viewGen) return;
       applyFilter();                          // 用内存里的目录列表重建视图；不动元数据筛选
@@ -529,8 +507,6 @@ async function setTagFilter(tags){
     if(tok!==viewGen) return;
     tagFilterActive=true;
     S.tagView=j.items||[];              // 标签筛选的基准列表：后续本地筛选都基于它
-    S.shown=0;
-    vObs.disconnect(); grid.innerHTML="";
     if(S.metaMap) await loadMetaMap();       // 先让元数据映射覆盖标签结果，再叠加筛选
     if(tok!==viewGen) return;
     applyFilter();                           // 叠加类型/时间/排序/元数据筛选（不再直接 renderMore）
@@ -739,11 +715,13 @@ let _tagStatsTok = 0;          // F5-P2-2：统计请求的世代号（定义在
 
 /* --- 批量给 batchSel 贴标签 --- */
 function openBatchTag(){
-  const n=batchSel.size;
+  const {paths,hidden,current}=batchSnapshot();
+  if(!current()) return;
+  const n=paths.length;
   if(!n){ toast("请先选择图片","err"); return; }
   const dlg=bigDialog("批量贴标签（"+n+" 张）");
   dlg.body.innerHTML='<div style="margin-bottom:10px;font-size:calc(12px*var(--fsx));color:var(--tx3)">'
-    +'勾选要贴到全部 '+n+' 张上的标签；已存在的不会重复。也可输入新标签回车添加。</div>'
+    +'勾选要贴到全部 '+n+' 张'+(hidden?`（其中 ${hidden} 张当前不可见）`:"")+'上的标签，已存在的不会重复。也可输入新标签回车添加。</div>'
     +'<div id="btChips" class="tagwrap" style="margin-bottom:10px"></div>'
     +'<div style="display:flex;gap:6px;align-items:center;margin-bottom:14px">'
     +'<input id="btNew" placeholder="新标签名…" style="flex:1;min-width:120px" maxlength="40">'
@@ -801,7 +779,7 @@ function openBatchTag(){
   dlg.body.querySelector("#btCancel").onclick=dlg.close;
   dlg.body.querySelector("#btGo").onclick=async()=>{
     if(!picked.size) return;
-    const paths=[...batchSel];
+    if(!current()){ dlg.close(); toast("选择或视图已变化，请重新确认标签","warn"); return; }
     const tags=[...picked];
     /* P1-18：原来是 N×M 次串行 await，且 `ok++` 写在内层循环外 —— 成功计数恒等于
        选中张数，全失败也照样报「已给 N 张图贴上 M 个标签」。现在改走服务端单请求
@@ -1116,10 +1094,11 @@ function suggestTagsFromMeta(it){
    展开状态按**图片路径**记忆：翻页即收起，同一张图点掉几个建议不会又缩回去。 */
 const TAG_SUG_SHOW=3;
 let _tagSugOpen=false, _tagSugPath="";
-function renderTagSuggestions(it){
+function renderTagSuggestions(session){
+  const it=lbItem(session);
+  if(!it || S.solo || !S.curMeta || lbMetaSession!==session) return;
   const panel=$("#tagPanel"); if(!panel) return;
   const sug=$("#tagSugRow"); if(sug) sug.remove();
-  if(!it) return;
   if(_tagSugPath!==it.path){ _tagSugPath=it.path; _tagSugOpen=false; }
   const tags=(it.tags||[]).map(x=>x.toLowerCase());
   const leaf=t=>String(t||"").toLowerCase().split("/").pop();
@@ -1133,7 +1112,7 @@ function renderTagSuggestions(it){
   for(const t of show){
     const s=document.createElement("span"); s.className="tagchip sug";
     s.textContent=t; s.dataset.tip="点击贴上标签："+t;
-    s.onclick=async()=>{ await tagAdd(it, t); renderTagSuggestions(it); };
+    s.onclick=()=>{ if(lbMetaSession===session) tagAdd(session, t); };
     row.appendChild(s);
   }
   if(cand.length>TAG_SUG_SHOW){
@@ -1142,7 +1121,10 @@ function renderTagSuggestions(it){
     const rest=cand.length-TAG_SUG_SHOW;
     b.textContent=_tagSugOpen ? "收起" : ("+"+rest);
     b.dataset.tip=_tagSugOpen ? "收起建议标签" : ("展开全部 "+cand.length+" 条建议标签");
-    b.onclick=()=>{ _tagSugOpen=!_tagSugOpen; renderTagSuggestions(it); };
+    b.onclick=()=>{
+      if(!lbItem(session) || lbMetaSession!==session) return;
+      _tagSugOpen=!_tagSugOpen; renderTagSuggestions(session);
+    };
     row.appendChild(b);
   }
   panel.appendChild(row);

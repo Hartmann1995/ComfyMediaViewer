@@ -23,6 +23,7 @@ jobs:
         run: >
           python -m py_compile
           server.py nsfw.py lora_links.py ws_client.py build_manual.py make_icon.py
+          dupe_files.py root_migration.py portable_data.py
 
       - name: 行为回归测试
         env:
@@ -61,3 +62,31 @@ jobs:
             test -f "$f" || { echo "缺少 $f"; exit 1; }
             echo "ok $f"
           done
+
+  acceptance:
+    name: Windows Edge 与隔离图库验收
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 安装运行依赖与 Playwright
+        run: python -m pip install -r requirements.txt "playwright==1.60.0"
+      - name: 检查 Edge 并运行全部场景
+        shell: pwsh
+        run: |
+          if (!(Test-Path "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe") -and
+              !(Test-Path "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe")) {
+            python -m playwright install msedge
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          python -B -X utf8 tests/acceptance/verify.py --repo . --json "${{ runner.temp }}\cmv-results.json"
+      - name: 保存验收结果
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-acceptance
+          path: ${{ runner.temp }}\cmv-results.json
+          if-no-files-found: error

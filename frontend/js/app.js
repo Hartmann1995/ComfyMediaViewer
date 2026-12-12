@@ -477,35 +477,6 @@ function noteDeleteMeta(j){
   return true;
 }
 
-/* ---- 换根迁移：报告展示 + 自动迁移结果拉取 ----
-   换根（移动/改名/换盘符）后后端会自动把旧目录的检测结果、人工纠正、收藏等接回来；
-   报告经 /api/migrate_report「取走即清」，一次迁移只提示一次。手动兜底（设置页）
-   拿到的就是同一份报告结构，共用这一个展示函数。 */
-function mvToastMigrate(r){
-  if(!r || !r.ok || !r.migrated) return;
-  const parts=[];
-  if(r.cache)  parts.push("检测结果 " + r.cache);
-  if(r.manual) parts.push("人工纠正 " + r.manual);
-  if(r.favs)   parts.push("收藏 " + r.favs);
-  if(r.tags)   parts.push("标签 " + r.tags);
-  if(r.marks)  parts.push("标记 " + r.marks);
-  if(parts.length) toast("已从旧目录找回：" + parts.join("、"), "ok", 7000);
-  /* B5（2026-10-17）：报告里还有两类「办成了但有损失」的实情，原先一声不响 ——
-     · conflicts  新旧目录下同一张图各有记录，保留了当前目录那份，旧值没并进来
-     · bak_failed 迁移前的备份没写成（磁盘不可写 / 被占用），出事就回不去了
-     合成一条提示，别为此连弹几个 toast。 */
-  const notes=[];
-  if(r.conflicts) notes.push(r.conflicts + " 条记录在新旧目录下都存在，已保留当前目录的版本");
-  if(r.bak_failed && r.bak_failed.length) notes.push("迁移前的备份没写成（" + r.bak_failed.join("、") + "），出问题无法还原");
-  if(notes.length) toastErr("迁移提示", notes.join("；"));
-}
-async function mvMigrateReport(){
-  try{
-    const j = await api("/api/migrate_report");
-    mvToastMigrate(j && j.report);
-  }catch(_){ /* 报告拉不到就拉不到，不值得打扰用户 */ }
-}
-
 /* ================= 底栏状态中枢（V3） =================
    底栏左侧从写死的「已就绪」改为实时状态位：它是**全局反馈原语**（与 toast 同级），
    所以放在 app.js —— 任何模块都能报状态，不必互相依赖。
@@ -577,6 +548,7 @@ const API_TIMEOUT_LONG={
   "/api/export_save":180000, "/api/export_copy":180000,
   "/api/cache_clear":300000, "/api/datadir":1800000, "/api/datadir_status":60000,
   "/api/search":180000, "/api/fav_view":180000, "/api/dupes":300000,
+  "/api/dupes/delete":300000,
   "/api/trash_purge":180000, "/api/trash_restore":180000, "/api/nsfw/label":300000
 };
 function _apiTimeoutMs(url){
@@ -637,6 +609,7 @@ let _loadCtl=null;                                       // F1-P1-1：在途 loa
    同一路径只提示一次 —— 否则每 30 秒弹一条，比不提示更烦。 */
 const _hidSelfTold = new Set();
 async function load(path, opts={}){
+  cancelPromptSearch();
   const tok=++viewGen;
   /* 2026-11-04：静默刷新要保住「你正在看的那张」——锚点必须在**清空网格之前**取，
      否则 applyFilter 已经把 #grid 清空，什么都没得锚。
@@ -779,7 +752,9 @@ async function load(path, opts={}){
     const sameDir = normPath(want) === normPath(prevPath || "");
     if(!sameDir){
       S.loadErr = {path: want, msg: String((e && e.message) || e)};
-      S.items = []; S.dirs = []; S.view = []; S.shown = 0;
+      cancelPromptSearch();
+      S.items = []; S.dirs = [];
+      replaceGridView([], []);
       if(typeof vObs !== "undefined" && vObs && vObs.disconnect){
         try{ vObs.disconnect(); }catch(_){}
       }

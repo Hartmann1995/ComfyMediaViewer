@@ -19,6 +19,19 @@ class TemplateBehavior(unittest.TestCase):
         self.assertEqual(self.sampler["widgets_values"][0], 321)
         self.assertIn("Seed", report["applied"])
 
+    def test_integer_output_is_truncated_before_the_next_expression_and_template_write(self):
+        graph = {
+            "a": {"class_type": "ComfyMathExpression", "inputs": {"expression": "41 / 2"}},
+            "b": {"class_type": "ComfyMathExpression",
+                  "inputs": {"expression": "a * 2", "values.a": ["a", 1]}},
+            "sample": {"class_type": "KSampler", "inputs": {"steps": ["b", 1]}},
+        }
+        parsed = server.parse_comfy_prompt(graph)
+        self.assertEqual(parsed["steps"], 40)
+        receipt = server._apply_parsed({"nodes": [self.sampler]}, parsed)
+        self.assertEqual(self.sampler["widgets_values"][2], 40)
+        self.assertEqual(receipt, {"applied": ["步数"], "skipped": []})
+
     def test_invalid_steps_are_reported_without_writing_over_old_steps(self):
         report = server._apply_parsed({"nodes": [self.sampler]}, {"steps": "abc"})
         self.assertEqual(self.sampler["widgets_values"][2], 15)
