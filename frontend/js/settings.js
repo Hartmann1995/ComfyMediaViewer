@@ -1570,10 +1570,10 @@ async function setLibFilter(kind){
   // 收藏夹视图（favMode）同样要先退回目录列表：否则「全部 / 图片 / 视频 / 工作流」
   // 点下去只是改了筛选条件，网格还是收藏夹那批数据，看起来像按钮失灵
   const leaving = favMode || libMode==="recent" || libMode==="marked";
-  if(leaving) await load(S.path||S.root,{silent:true});   // 先回到目录列表（load 会复位 favMode/libMode）
+  if(leaving && !await load(S.path||S.root,{silent:true})) return;
   if(kind==="workflow"){
     if(!S.metaMap){                                // 首次点「工作流」：拉元数据（顺带触发索引构建）
-      await loadMetaMap();
+      if(await loadMetaMap()==="stale") return;
       if(!S.metaMap){ toast("当前目录没有可解析生成参数的图片"); return; }
     }
     libMode="workflow";                            // 「库」各行是互斥主视图
@@ -1590,14 +1590,14 @@ async function setLibFilter(kind){
 }
 
 /* 6c. 跨目录视图：最近使用 / 已标记（服务端过滤，前端只叠加类型与搜索） */
-async function loadLibView(kind, keepPath){
+async function loadLibView(kind){
   /* F2-P2-1（2026-10-19）：这是**权威视图加载**（整片重写 S.items / S.dirs /
      favMode / libMode / 面包屑），必须与 load() / loadFavView() 同款：
      开头 ++viewGen，await 回来先判令牌。
      旧实现没有令牌 ⇒ 在「最近使用 / 已标记」请求在途时点左栏某个目录，
      慢的旧响应后到会无条件 applyFilter()，把刚切到的目录盖成列表视图，
-     而面包屑与路径框仍是目录态 ⇒ 界面自相矛盾（看着像「点目录没反应」）。
-     `keepPath` 为真时表示「刷新当前列表视图」，同样由令牌裁决胜负。 */
+     而面包屑与路径框仍是目录态 ⇒ 界面自相矛盾（看着像「点目录没反应」）。 */
+  cancelPromptSearch();
   const tok=++viewGen;
   const url = kind==="recent"
     ? "/api/recent_view"
@@ -1628,7 +1628,6 @@ async function loadLibView(kind, keepPath){
   $("#wfClass").style.display="none";
   $("#markState").style.display = kind==="marked" ? "" : "none";
   applyFilter();
-  if(keepPath) keepIdxByPath(keepPath);   // 取消标记后当前图会被移出「已标记」→ S.idx 复位/关大图
   mkCrumbs($("#crumbs"),                                 // 跨目录视图：自定义面包屑（V37 统一构造）
     [{label: kind==="recent" ? "最近使用" : "已标记"}],
     {back:{label:"返回目录",onclick:()=>load(S.path||"")}});
@@ -1652,8 +1651,10 @@ async function removeRecent(it){
     body:JSON.stringify({op:"remove", path:it.path})}).catch(e=>({error:e.message}));
   if(j.error || j.ok===false){ toastErr("移除失败", j.error||"写入未落盘"); return; }
   /* 幂等（removed:false）也按「不在列表里」处理：界面与现实对齐，不报错 */
-  S.items=(S.items||[]).filter(x=>x && x.path!==it.path);
-  if(libMode==="recent") applyFilter();
+  if(libMode==="recent"){
+    S.items=S.items.filter(x=>x && x.path!==it.path);
+    applyFilter();
+  }
   refreshStatsSoon();
   toast("已从最近使用中移除","ok");
 }
@@ -1746,6 +1747,7 @@ function syncCardMarkEl(el, state){
 /* 设置 / 取消标记：同步内存映射、角标、大图下拉与数量 */
 async function setMark(it, state){
   if(!it || !it.path) return;
+  const session=lbSession;
   const j=await api("/api/mark",{method:"POST",headers:{"Content-Type":"application/json"},
     body:JSON.stringify({path:it.path, state:state||"none"})}).catch(e=>({error:e.message}));
   /* P1-4：后端现在会因「没落盘」返回 ok:false —— 这里必须**先判失败再动本地状态**，
@@ -1755,11 +1757,11 @@ async function setMark(it, state){
   const st=j.state||"";
   if(st) MARK_MAP[it.path]=st; else delete MARK_MAP[it.path];
   MARK_LOCAL.set(it.path,{st, t:Date.now()});      // 记下本地写入时刻，供 loadStats 防覆盖（见那里注释）
-  it.mark=st; it.marklabel=MARK_LABELS[st]||"";
-  const sel=$("#lbMark"); if(sel) sel.value=st||"none";
+  patchMediaItem(it, {mark:st, marklabel:MARK_LABELS[st]||""});
+  const sel=$("#lbMark"); if(sel && lbItem(session)?.path===it.path) sel.value=st||"none";
   toast(st?`已标记为「${MARK_LABELS[st]}」`:"已取消标记","ok");
   refreshStatsSoon();
-  if(libMode==="marked") loadLibView("marked", it.path);    // 已标记视图：状态变化即时重排（大图保持指向同张）
+  if(libMode==="marked") loadLibView("marked");    // 状态变化即时重排，替换列表时按大图路径定位
   else syncCardMark(it.path, st);
 }
 
@@ -1866,23 +1868,26 @@ window.openLb=function(i, solo){     // ⚠️ 第二个参数必须透传：丢
   if(!lb.classList.contains("on")) toggleSide(false);
   const dim=$("#lbDim");
   if(dim) dim.textContent="";        // 先清掉上一张的尺寸：加载期间宁可空着，也别张冠李戴
-  const r=_openLbOrig(i, solo);
+  const r=_openLbOrig(i, solo), session=lbSession;
   /* 2026-11-15：#lbDim（文件名后面的分辨率位）此前**永远是空的** ——
      原代码在 `_openLbOrig()` 返回的那一刻同步去读 `S.curMeta`，而 openLb 在第一个
      `await` 之前就已把 `S.curMeta` 置成 null（viewer.js:750 的神骨架占位），
      真正赋值要等 /api/meta 回来（:754）⇒ 同步读到的必然是 null。
-     改成等 promise 落定后再填；落定后再核一次 curIdx，避免快速翻页时把 A 的尺寸贴到 B 上
+     改成等 promise 落定后再填，落定后再核一次会话，避免快速翻页时把 A 的尺寸贴到 B 上
      （与 openLb 内部丢弃迟到响应用的是同一个判据）。 */
   if(r && typeof r.then==="function"){
-    const _i=i;
     r.then(()=>{
       const d=$("#lbDim"); if(!d) return;
-      if(typeof curIdx==="function" && curIdx()!==_i) return;
+      if(!lbItem(session)) return;
       const ih=S.curMeta&&S.curMeta.meta&&S.curMeta.meta.IHDR;
       d.textContent=ih||"";
     }).catch(()=>{});
   }
-  setTimeout(()=>{ buildFilm(); if(window._renderTagPanelOnOpen) _renderTagPanelOnOpen(); },120);   // 等原逻辑填入 stage
+  setTimeout(()=>{
+    if(!lbItem(session)) return;
+    buildFilm();
+    if(!S.solo) prepCardTags();
+  },120);
   return r;
 };
 /* 关大图时清胶片 */

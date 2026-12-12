@@ -13,27 +13,38 @@ const DELETE_MAX_PATHS=20000;
    调用），用户会再点一次 —— 同一批路径被并发提交两遍，服务端重跑一轮 trash_move，
    最后同屏出现两条互相矛盾的 toast，其中「已删除 0 个」那条带的撤销点了必然失败。 */
 let BATCH_DEL_BUSY=false;
-/* 2026-11-15：**当前筛选条件下的文件全集**，由 filters.js 的 applyFilter / promptSearch
-   在每次重建视图时发布（`window.mvPublishVisible`，未分页）。
-   为什么需要它：`batchSel` 跨筛选保留是刻意的（换排序、翻页不该丢选择），但此前
-   没有任何地方区分「这张在别的页」与「这张已经被筛掉了」——
-     勾 20 张 → 左栏点「PNG」→ 屏上只剩 6 张 → 批量条仍写「已选 20」→ 点删除，
-     确认框也写「删除选中的 20 个文件」⇒ 14 张此刻屏幕上从没出现过的图被一起删掉。
-   现在按这个全集算差值，批量条与删除确认框都会如实说出「其中 N 张已被筛选隐藏」。
-   不直接裁剪 batchSel：裁剪会让用户「先筛选再切回来」时莫名其妙丢失选择，
-   而选择本身无害，有害的是**不告知就删**。 */
-let VISIBLE_PATHS=null;
-window.mvPublishVisible=function(arr){
-  const s=new Set();
-  for(const it of (arr||[])) if(it && (it.type==="image"||it.type==="video")) s.add(it.path);
-  VISIBLE_PATHS=s;
+// 全部命中用于解释隐藏数量。全选只取当前页展开的媒体，包括虚拟滚动尚未挂载的卡片。
+let batchMatches=new Set(), batchPage=new Set();
+function isBatchMedia(it){
+  return !!it?.path && (it.type==="image" || it.type==="video");
+}
+function batchPaths(items){
+  const paths=new Set();
+  for(const it of items) if(isBatchMedia(it)) paths.add(it.path);
+  return paths;
+}
+window.mvPublishVisible=function(matches){
+  batchMatches=batchPaths(matches);
+  batchPage=S.view===matches ? batchMatches : batchPaths(S.view);
   if(batchOn) updateBatchBar();          // 只重算文案/可用态，不动选择集
 };
-function batchHiddenCount(){
-  if(!VISIBLE_PATHS || !batchSel.size) return 0;
+function batchHiddenCount(visible=batchPage){
   let n=0;
-  for(const p of batchSel) if(!VISIBLE_PATHS.has(p)) n++;
+  for(const p of batchSel) if(!visible.has(p)) n++;
   return n;
+}
+function selectBatchPage(){
+  if(!batchOn || BATCH_DEL_BUSY || !batchPage.size) return;
+  for(const p of batchPage) batchSel.add(p);
+  syncBatchUI(); updateBatchBar();
+}
+// 从打开弹窗到确认可能收到新的索引结果。选中对象或其可见性改变后须重新确认。
+function batchSnapshot(){
+  const paths=[...batchSel], page=batchPage;
+  const hidden=batchHiddenCount();
+  const current=()=>batchOn && !BATCH_DEL_BUSY && batchPage.size && paths.length===batchSel.size
+    && paths.every(p=>batchSel.has(p) && batchPage.has(p)===page.has(p));
+  return {paths, hidden, current};
 }
 
 function setBatch(on){
@@ -55,17 +66,18 @@ function syncBatchUI(){
 function updateBatchBar(){
   /* 2026-11-15：「已选 N」必须把「不在当前筛选内」的那部分说出来。
      只写总数会让用户以为点删除只会删屏上这些，实际会把筛选外的也一起删。 */
-  const hidden=batchHiddenCount();
-  $("#batchN").textContent = hidden
-    ? `已选 ${batchSel.size}（${hidden} 张不在当前筛选内）`
-    : `已选 ${batchSel.size}`;
+  const hidden=batchHiddenCount(), excluded=batchHiddenCount(batchMatches);
+  const note=[excluded && `${excluded} 张已筛除`,
+    hidden>excluded && `${hidden-excluded} 张在其他页或已折叠`].filter(Boolean);
+  $("#batchN").textContent=`已选 ${batchSel.size}`+(hidden ? "（"+note.join("，")+"）" : "");
   /* F7-P1-2：执行期这三个入口一律锁死。`busy` 必须并进 disabled 判据（而不是在
      onclick 里 `disabled=true`）—— 删除过程中 `batchSel` / `updateBatchBar` 还会被
      别的路径调到，手写一次 disabled 会被下一次 updateBatchBar 直接解掉。 */
-  const n=batchSel.size, busy=BATCH_DEL_BUSY;
+  const n=batchSel.size, busy=BATCH_DEL_BUSY || !batchPage.size;
+  $("#bAll").disabled=busy;
   $("#bDel").disabled=busy||!n;
   $("#bExp").disabled=busy||!n;
-  $("#bTag").disabled=busy;      // 只跟执行期走：空闲时「没勾选也能点进去看提示」是原行为
+  $("#bTag").disabled=busy;
   $("#bCmp").disabled=busy||!(n>=2&&n<=4);   // 对比仅 2-4 张可用
 }
 grid.addEventListener("contextmenu",e=>{
@@ -82,11 +94,7 @@ grid.addEventListener("contextmenu",e=>{
     d.onclick=()=>{ m.remove(); fn(); }; m.appendChild(d); };
   mk(batchOn?"退出批量选择":"批量选择","",()=>setBatch(!batchOn), batchOn?null:"batch");
   if(batchOn){
-    mk("全选当前视图","",()=>{
-      for(const it of S.view)
-        if(it.type==="image"||it.type==="video") batchSel.add(it.path);
-      syncBatchUI(); updateBatchBar();
-    });
+    if(batchPage.size && !BATCH_DEL_BUSY) mk("全选当前视图","",selectBatchPage);
     mk("清除选择","",()=>{ batchSel.clear(); syncBatchUI(); updateBatchBar(); });
   }
   document.body.appendChild(m);
@@ -98,9 +106,7 @@ grid.addEventListener("contextmenu",e=>{
   document.addEventListener("click",closeCatMenu,{once:true});
   document.addEventListener("contextmenu",closeCatMenu,{once:true});
 });
-$("#bAll").onclick=()=>{ for(const it of S.view)
-  if(it.type==="image"||it.type==="video") batchSel.add(it.path);
-  syncBatchUI(); updateBatchBar(); };
+$("#bAll").onclick=selectBatchPage;
 $("#bNone").onclick=()=>{ batchSel.clear(); syncBatchUI(); updateBatchBar(); };
 $("#bCmp").onclick=()=>openCmp();
 $("#cmpExit").onclick=closeCmp;
@@ -113,13 +119,13 @@ $("#btnBatch").onclick=()=>setBatch(!batchOn);
 /* 「导出…」：把所选文件复制到目标文件夹（图片剥离生成元数据，其余原样复制）。
    注：此按钮此前只有 disabled 状态、没有任何点击处理，属于历史遗留的死按钮，本次补上。 */
 $("#bExp").onclick=()=>{
-  const paths=[...batchSel];
+  const {paths,hidden,current}=batchSnapshot();
+  if(!current()) return;
   if(!paths.length){ toast("先勾选要导出的文件"); return; }
   const dlg=bigDialog("导出到文件夹");
-  const hidden=batchHiddenCount();
   dlg.body.innerHTML=
     '<div class="row" style="color:var(--tx2);margin-bottom:10px">已选 '+paths.length
-    +' 个文件'+(hidden?`（其中 ${hidden} 个不在当前筛选内）`:"")
+    +' 个文件'+(hidden?`（其中 ${hidden} 个当前不可见）`:"")
     +'；图片会剥离生成元数据后复制，其余格式原样复制。目标目录不存在会自动创建。</div>'
     +'<div style="display:flex;gap:8px">'
     +'<input id="expPath" style="flex:1" placeholder="目标文件夹绝对路径，如 D:\\export" spellcheck="false">'
@@ -133,6 +139,7 @@ $("#bExp").onclick=()=>{
   let _expBusy=false;
   const go=async()=>{
     if(_expBusy) return;
+    if(!current()){ dlg.close(); toast("选择或视图已变化，请重新确认导出","warn"); return; }
     const dest=inp.value.trim();
     if(!dest){ toast("请输入目标文件夹路径","err"); return; }
     _expBusy=true;
@@ -167,18 +174,19 @@ $("#bExp").onclick=()=>{
   inp.focus();
 };
 $("#bDel").onclick=()=>{
-  const paths=[...batchSel]; if(!paths.length) return;
+  const {paths,hidden,current}=batchSnapshot();
+  if(!paths.length || !current()) return;
   const hasMore=paths.length>DELETE_MAX_PATHS;
-  const hidden=batchHiddenCount();
   confirmDialog("批量删除",
     `确定删除选中的 ${paths.length} 个文件吗？文件将移入${delTipWhere()}。`
-    + (hidden?`\n\n⚠️ 其中 ${hidden} 个已被当前筛选隐藏（屏幕上现在看不到），也会一起删除。`
+    + (hidden?`\n\n⚠️ 其中 ${hidden} 个当前不可见（已筛除、折叠或在其他页），也会一起删除。`
                + `\n如果只想删眼前这些，请先取消勾选或清除筛选后重新选择。`:"")
     + (hasMore?`\n\n⚠️ 一次最多删除 ${DELETE_MAX_PATHS} 个，超出的部分不会被删除，请删完这批再继续。`:""),
     async()=>{
     /* F7-P1-2（2026-10-17）：防重入。执行期 `#bDel` 一直被 updateBatchBar 解回可点，
        第二次确认会把同一批路径再提交一遍；这里既拦回调、也锁住入口。 */
     if(BATCH_DEL_BUSY){ toast("正在删除，请等待这一批完成","err"); return; }
+    if(!current()){ toast("选择或视图已变化，请重新确认删除","warn"); return; }
     BATCH_DEL_BUSY=true; updateBatchBar();
     try{
     /* ε-14（§6.8）：删除期间给进行中反馈 —— 此前弹窗一关界面就静默，大批量
@@ -268,7 +276,7 @@ document.addEventListener("keydown",e=>{
     return;
   }
   if(e.key==="Escape" && el===$("#q") && $("#q").value){
-    $("#q").value=""; viewGen++;   // ε-6 E6-4：统一令牌，作废在途的搜索/视图加载
+    $("#q").value="";
     applyFilter(); toast("已清空搜索");
   }
 });
@@ -319,6 +327,8 @@ function removeDeletedPaths(paths){
   const keep=it=>!dead.has(deletedPathKey(it.path));
   S.items=S.items.filter(keep);
   S.view=S.view.filter(keep);
+  if(!S.solo && lbSession) keepIdxByPath(lbSession.path);
+  for(const p of paths){ batchMatches.delete(p); batchPage.delete(p); }
   if(S.tagView) S.tagView=S.tagView.filter(keep);
   if(S.metaMap){
     for(const path of Object.keys(S.metaMap)){
@@ -329,6 +339,7 @@ function removeDeletedPaths(paths){
     if(dead.has(deletedPathKey(path))) batchSel.delete(path);
   }
   if(batchOn) updateBatchBar();
+  cancelPromptSearch();
   viewGen++;
   window.mvUpdateTrashBadge?.();
 }

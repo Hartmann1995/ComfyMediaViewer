@@ -608,6 +608,7 @@ let _loadCtl=null;                                       // F1-P1-1：在途 loa
    同一路径只提示一次 —— 否则每 30 秒弹一条，比不提示更烦。 */
 const _hidSelfTold = new Set();
 async function load(path, opts={}){
+  cancelPromptSearch();
   const tok=++viewGen;
   /* 2026-11-04：静默刷新要保住「你正在看的那张」——锚点必须在**清空网格之前**取，
      否则 applyFilter 已经把 #grid 清空，什么都没得锚。
@@ -750,7 +751,9 @@ async function load(path, opts={}){
     const sameDir = normPath(want) === normPath(prevPath || "");
     if(!sameDir){
       S.loadErr = {path: want, msg: String((e && e.message) || e)};
-      S.items = []; S.dirs = []; S.view = []; S.shown = 0;
+      cancelPromptSearch();
+      S.items = []; S.dirs = [];
+      replaceGridView([], []);
       if(typeof vObs !== "undefined" && vObs && vObs.disconnect){
         try{ vObs.disconnect(); }catch(_){}
       }

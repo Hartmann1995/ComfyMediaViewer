@@ -162,6 +162,18 @@ class RequestBoundaries(unittest.TestCase):
             self.assertEqual(server.search_index("disabled")["results"], [])
             self.assertEqual(json.loads(cache.read_text("utf-8"))["pver"], server.PARSER_VER)
 
+    def test_prompt_search_routes_category_and_rejects_unknown_scope(self):
+        with patch.object(server, "ensure_index"), patch.object(
+                server, "search_index", return_value={"results": []}) as search:
+            code, _, _ = self.request("/api/search?q=nature&scope=unknown")
+            self.assertEqual(code, 400)
+            search.assert_not_called()
+            code, _, _ = self.request("/api/search?" + urlencode({
+                "q": "nature", "scope": "fav", "cat": "其他", "base": str(self.gallery),
+            }))
+            self.assertEqual(code, 200)
+            search.assert_called_once_with("nature", "", None, scope="fav", cat="其他", state="")
+
     def test_prompt_search_matches_word_start_not_inside_words(self):
         """搜 tifa 不能把负提示词里的 `jpeg artifacts` 算成命中（2026-12-11 真实报障）。"""
         hit = server._find_word_start

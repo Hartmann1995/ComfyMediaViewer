@@ -264,6 +264,7 @@ async function refreshRoots(){
 })();
 
 function closeLb(){ lbTok++;
+  lbSession=null; lbMetaSession=null; S.curMeta=null;
   /* 2026-10-16：用户**显式**关大图 > 自动接替 —— 作废在途的「删除后打开邻居」声明。
      否则「删除 → 提示词搜索在途 → 用户按 Esc 关掉 → 搜索结果回来」会把它又翻开。 */
   if(window.mvClearPendingFocus) window.mvClearPendingFocus();
@@ -337,7 +338,7 @@ window.mvStep = step;
 
 $("#btnClose").onclick=closeLb;
 $("#navL").onclick=()=>step(-1); $("#navR").onclick=()=>step(1);
-$("#btnDl").onclick=()=>{ const it=curItem(); if(!it) return;
+$("#btnDl").onclick=()=>{ const it=lbItem(); if(!it) return;
   const preview=scramblePreviewFor(it);
   if(preview){
     const {url, reverse}=preview;
@@ -365,7 +366,7 @@ $("#btnDl").onclick=()=>{ const it=curItem(); if(!it) return;
       比直接忽略更像「删错」。 */
 let _delBusy = false;
 let _delBusyTipT = 0;
-$("#btnDel").onclick=()=>{ const it=curItem();
+$("#btnDel").onclick=()=>{ const session=lbSession, it=lbItem(session);
   // 双保险：按钮在单图模式下已被 CSS 隐藏，但 Delete 快捷键仍会点它，
   // 这一句挡住「看着别人的图，顺手删掉自己库里一个文件」
   if(!it || S.solo) return;
@@ -375,10 +376,12 @@ $("#btnDel").onclick=()=>{ const it=curItem();
     return;
   }
   confirmDialog("删除图片", `确定删除「${it.name}」吗？文件将移入${delTipWhere()}。`, async()=>{
+    if(_delBusy || S.solo || !lbItem(session)){
+      toast("当前图片已切换，已取消删除","warn"); return;
+    }
     /* 2026-10-16（自 v3.0.0 回植）：删掉后在大图里接替打开邻居，不再一律退回网格。
        邻居必须在**删除前**的列表上算 —— 删完 S.view 已变短，S.idx 那个位置已经不是它了。 */
-    const wasOn=lb.classList.contains("on");
-    const succ=wasOn ? pickSuccessorPath(curList(), curIdx(), +1) : "";
+    const succ=pickSuccessorPath(curList(), curIdx(), +1);
     const _btn=$("#btnDel");
     _delBusy=true;                                  // 从这一刻起挡住重复发起
     if(_btn){ _btn.disabled=true; _btn.dataset.tip="正在删除…"; }
@@ -387,8 +390,10 @@ $("#btnDel").onclick=()=>{ const it=curItem();
         body:JSON.stringify({path:it.path})});
       if(j.error || j.ok===false){ toast(j.error||"删除失败","err"); return; }
       noteDeleteMeta(j);                     // §6.1：文件删了、元数据没写回要说出来
+      // 删除在途时用户可能已翻页或关窗，只有原会话可以触发自动接替。
+      const wasOn=!!lbItem(session);
+      if(wasOn){ S.idx=-1; lbSession=null; lbMetaSession=null; S.curMeta=null; }
       removeDeletedPaths([it.path]);
-      S.idx=-1;                                // 先复位：视图变短后旧下标可能越界
       applyFilter();                           // 重建视图
       if(wasOn){
         /* 接替是「就地翻页」，与 step() 同一个走法 —— **不先 closeLb()**：
@@ -411,7 +416,7 @@ $("#btnDel").onclick=()=>{ const it=curItem();
       if(window.refreshLbTips) refreshLbTips();
     }
   }); };
-$("#btnOpenFolder").onclick=async()=>{ const it=curItem();
+$("#btnOpenFolder").onclick=async()=>{ const it=lbItem();
   /* F6-P2-6（2026-10-17）：同组唯一漏掉空值保护的一处。当前条目可能已经不在列表里
      （文件在资源管理器里被删掉、随后的静默 load() 重建了视图而 S.idx 没跟着复位）——
      原来 `it.path` 抛 TypeError，且发生在 async 函数里 ⇒ 无人处理的 rejection，
@@ -420,10 +425,10 @@ $("#btnOpenFolder").onclick=async()=>{ const it=curItem();
   recordRecent(it.path, "folder");
   const j=await api("/api/open?p="+encodeURIComponent(it.path),{method:"POST"}).catch(e=>({error:e.message}));
   if(j.error) toast(j.error,"err"); };
-$("#btnFav").onclick=()=>{ const it=curItem(); if(!it || S.solo) return;
+$("#btnFav").onclick=()=>{ const it=lbItem(); if(!it || S.solo) return;
   toggleFav(it, null, $("#lbCat").value==="__new__"?"默认":$("#lbCat").value); };
 $("#lbCat").onchange=async()=>{
-  const it=curItem(); if(!it || S.solo) return;
+  const session=lbSession, it=lbItem(session); if(!it || S.solo) return;
   const sel=$("#lbCat");
   if(sel.value==="__new__"){
     // 立即复位选中值，否则再次选"＋新建分类…"不触发 change
@@ -433,7 +438,7 @@ $("#lbCat").onchange=async()=>{
     catInputDialog(async name=>{
       /* ε-3b：catInputDialog 现在会在取消 / 被顶掉时以 null 了结（原来直接挂起）。
          没有这一句守卫，null 会被 push 进 extraCats 并真的创建一个名叫「null」的分类。 */
-      if(!name) return;
+      if(!name || !lbItem(session)) return;
       /* P0-10（10-15 全代码审计，两线同款）：此前是
              `api(...).catch(()=>{})` 之后**无条件** `toast("已创建分类…")`，且先 push
          内存再发请求 —— 写盘失败（数据目录只读 / 盘掉线 / 服务端 400）时，
@@ -448,6 +453,7 @@ $("#lbCat").onchange=async()=>{
       const persisted=!!(r && !r.error && (r.ok || (cats && cats.includes(name))));
       if(!persisted){
         await refreshFavCats();                      // 以后端真实分类为准，抹掉乐观态
+        if(!lbItem(session)) return;
         fillCatSelect(sel, false);
         sel.value=(opts.find(o=>o.value===want)||opts[0]||{}).value||"";
         toast("创建分类失败："+((r && (r.error || "服务端未保存，重开程序后会消失")) || "未知错误"), "err");
@@ -455,10 +461,12 @@ $("#lbCat").onchange=async()=>{
       }
       if(!S.extraCats.includes(name)) S.extraCats.push(name);
       await refreshFavCats();
+      const live=lbItem(session);
+      if(!live) return;
       fillCatSelect(sel, false);
       sel.value=name;                                // extraCats 已合并，选项必存在
       if(window.mvFitCatSelect) window.mvFitCatSelect(sel);   // 新建的分类名可能很长
-      if(it.fav) await setFavCat(it, name);          // 已收藏：直接改分类
+      if(live.fav) await setFavCat(live, name);   // 已收藏：直接改分类
       else toast(`已创建分类「${name}」，点「收藏」即可存入`, "ok");
     });
     return;
@@ -469,7 +477,7 @@ $("#lbCat").onchange=async()=>{
   if(window.mvFitCatSelect) window.mvFitCatSelect(sel);
 };
 $("#btnCopy").onclick=async()=>{
-  const it=curItem();
+  const it=lbItem(); if(!it || !S.curMeta) return;
   // 复制「正向提示词」正文 —— 取自按钮自身的 data-cp（由 renderMeta 写入），
   // 绝不能复制 meta.prompt：那是 PNG 内嵌的整份 API 格式工作流 JSON（{"1":{...}}），
   // 用户拿到的就是一堆乱码。
@@ -557,7 +565,7 @@ function warnExport(j){
 /* 回传 ComfyUI：优先送进已打开的页面（拉取模式），没有可用页面时回落独立窗口注入 */
 $("#btnOpen").onclick=async()=>{
   if(!S.curMeta) return;
-  const it=curItem(); if(!it) return;
+  const it=lbItem(); if(!it) return;
   const send=extra=>api("/api/open_in_comfy",{method:"POST",headers:{"Content-Type":"application/json"},
     body:JSON.stringify(Object.assign({path:it.path},extra))}).catch(e=>({error:e.message}));
   // 模板回退链：PNG 内嵌工作流优先，缺失时用模板 + 本图参数合成
@@ -646,7 +654,7 @@ $("#btnOpen").onclick=async()=>{
 };
 $("#btnDlWF").onclick=async()=>{
   if(!S.curMeta) return;
-  const it=curItem(); if(!it) return;
+  const it=lbItem(); if(!it) return;
   /* 导出走后端「系统另存为框 + 落盘」：桌面壳没有下载接管，旧的 <a download> 不会产生
      文件。后端写盘后回传真实路径，界面据此提示；用户取消则静默（不弹红）。 */
   const save=async tpl=>{
@@ -817,23 +825,17 @@ if($("#fit")){
 }
 $("#wfClass").onchange=()=>setWfClassFilter($("#wfClass").value);
 $("#markState").onchange=()=>setMarkStateFilter($("#markState").value);
-$("#lbMark").onchange=()=>{ const it=curItem();
+$("#lbMark").onchange=()=>{ const it=lbItem();
   if(it && !S.solo) setMark(it, $("#lbMark").value); };
 $("#rec").onchange=()=>loadCoalesced(S.path);
 $("#qmode").onchange=()=>{ $("#q").placeholder=$("#qmode").value==="prompt"
   ?"搜索提示词/模型/LoRA…（支持 tag: fav: type: 等语法）"
   :"搜索文件名…（支持 tag: model: size: 等语法）";
-  /* 2026-10-07 修复（切搜索范围会抛 ReferenceError）：
-     此处原写 `pTok++`，而 `pTok` 早在 ε-6 E6-4 就已并入 state.js 的 `viewGen`
-     （见 filters.js「提示词搜索」段上方的迁移注释）⇒ 该标识符**已不存在**，
-     于是用户一切换「提示词/文件名」就抛 `ReferenceError: pTok is not defined`，
-     **后面的 applyFilter() 根本不执行** —— 表现为「切换后界面没反应」（静默失效）。
-     ⚠️ 之所以长期没被发现：默认值原为「文件名」，大多数人从不切换；
-        2026-10-07 把默认改成「提示词」后，切回「文件名」成了必经操作才浮出来。
-     改用 `viewGen++` 保留原意：作废在途的旧搜索/旧加载，再重算视图。 */
-  viewGen++; applyFilter(); };
-let _qT=null;                                        // 搜索输入防抖，避免逐键触发请求/重排
-$("#q").oninput=()=>{ clearTimeout(_qT); _qT=setTimeout(applyFilter, 220); };
+  applyFilter(); };
+$("#q").oninput=()=>{
+  cancelPromptSearch();    // 先作废响应和轮询，再防抖下一次重排
+  _qT=setTimeout(applyFilter, 220);
+};
 document.addEventListener("keydown",e=>{
   if(!lb.classList.contains("on")) return;
   if(document.getElementById("catInputMask")||document.querySelector(".bigMask")) return;      // 弹窗优先，快捷键不穿透

@@ -118,9 +118,7 @@ function setNsfwMode(m, silent){
        （2026-11-05 用户实测反馈）。这类切换只重绘已渲染的卡片，DOM 顺序与滚动位置都不动。 */
     const setChanged = (prev === "hide" || m === "hide");
     if(setChanged){
-      const cur = (S.view && S.idx >= 0 && S.view[S.idx]) ? S.view[S.idx].path : "";
       applyFilter({keepAnchor: true});   // 结果集变了必须重排，但要回到原来那张附近
-      if(cur && !keepIdxByPath(cur) && lb && lb.classList.contains("on")) closeLb();
     }else{
       nsfwRepaintAll();
     }
@@ -314,7 +312,7 @@ function renderChips(){
     ()=>{ $("#dateRange").value="all"; applyFilter(); }]);
   if(q) chips.push(["搜索："+q, ()=>{               // 只清普通文本，保留语法条件
     $("#q").value=((QP&&QP.parts)||[]).map(p=>p.key+":"+(/[\s"]/.test(p.value)?'"'+p.value+'"':p.value)).join(" ");
-    viewGen++; applyFilter(); }]);
+    applyFilter(); }]);
   for(const p of ((QP&&QP.parts)||[]))             // 语法条件：每条单独可删
     chips.push([_condLabel(p), ()=>removeCond(p.key, p.value)]);
   if(fm) chips.push(["模型："+fm, ()=>{ $("#fModel").value=""; applyFilter(); }]);
@@ -493,7 +491,6 @@ function removeCond(key, value){
   const rest=(q.parts||[]).filter(p=>!(p.key===key && p.value===value))
     .map(p=> (p.raw != null && p.raw !== "") ? p.raw : (p.key+":"+p.value));
   $("#q").value=[q.text].concat(rest).filter(Boolean).join(" ");
-  viewGen++;
   applyFilter();
 }
 
@@ -646,6 +643,8 @@ function applyFilter(opts){
   const raw=$("#q").value.trim();
   const q=parseQuery(raw); QP=q;
   if($("#qmode").value==="prompt" && q.text){ promptSearch(q.text, opts); return; }
+  cancelPromptSearch();
+  PS_SIG=null;
   const ql=q.text.toLowerCase();
   const f=S.filters.type, s=$("#sort").value;
   const cat=S.filters.favcat;
@@ -665,7 +664,8 @@ function applyFilter(opts){
      照样渲染这些条件，用户以为筛了、其实一条没生效。
      metaReady 交给 queryFilter 自己按 ready!==false 判定，不需要元数据的条件照筛。 */
   if(favMode){                                 // 跨目录收藏视图：服务端已按分类过滤
-    v=S.items.filter(it=>it.fav && (!ql || it.name.toLowerCase().includes(ql)));
+    v=S.items.filter(it=>it.fav && (!cat || cat==="*" || (it.favcat||"默认")===cat)
+      && (!ql || it.name.toLowerCase().includes(ql)));
     v=queryFilter(v, q, metaReady);
   }else if(libMode==="recent" || libMode==="marked"){
     // 最近使用 / 已标记：服务端已过滤好，这里只叠加类型与文件名搜索
@@ -776,10 +776,7 @@ function applyFilter(opts){
   /* keepAnchor：重排前先记住「用户正在看哪一张」，重排后回到它（见 _gridAnchorBefore）。
      只有内容安全档位切换这类「条目会增减、但用户没换浏览位置」的操作才需要。 */
   const _anchor = (opts && opts.keepAnchor) ? _gridAnchorBefore() : null;
-  S.view=view; S.shown=0; vObs.disconnect(); grid.innerHTML="";
-  /* 原比例布局：视图重建 ⇒ 行边界、总高全部失效，必须在下一次 renderMore 前作废缓存。
-     （S.view 是新数组，引用比较也能发现；显式调用是为了不依赖「每次都新建数组」这个实现细节） */
-  if(window.jfInvalidate) window.jfInvalidate();
+  replaceGridView(view, v);
   /* 必须在 renderMore() **之前**归零：它按当前滚动位置决定「要不要继续补下一批」。
      静默刷新（同目录、条件未变）不走这条分支 ⇒ 滚动位置原样保留。 */
   if(posChanged && !_anchor){ const gw=document.getElementById("gridwrap");
@@ -803,12 +800,7 @@ function applyFilter(opts){
   /* 2026-11-04：视图换了（收藏 / 最近 / 已标记 / 普通浏览），新图浮窗的显隐要跟着重算 ——
      它是 left:fixed 的浮层，不跟着网格重建就不知道"现在这屏还该不该挂它"。 */
   if(typeof nfRender==="function") nfRender();
-  /* 2026-11-15：把「当前筛选条件下的文件全集」发布给批量模块（batch.js）。
-     注意是**未分页**的全集：跨页选择是合理的，只有「被筛选条件排除」才算不可见。
-     批量选择集跨筛选保留是既有设计（换排序/翻页不该丢选择），但此前没有任何地方
-     能区分「在别的页」与「被筛掉了」⇒ 批量条只写「已选 20」，其中 14 张屏幕上看不见，
-     点删除就一起删了。详见 batch.js 的 batchHiddenCount()。 */
-  if(typeof window.mvPublishVisible==="function") window.mvPublishVisible(v);
+  mvConsumePendingFocus(true);
   /* 元数据没到位时按需拉一次。注意判断要放在回调里重算：
      首次进入目录时往往是"无筛选"状态发起的加载，用户随后才输入 model: 语法或选下拉，
      若只在发起时判断，这批加载完成就不会补算，筛选会一直不生效。 */
@@ -918,11 +910,13 @@ function keepIdxByPath(keep){
   if(lb && lb.classList.contains("on")) closeLb();   // 已被筛出列表：别让删除键落在别人身上
   return false;
 }
-/* 重排并保持当前图：keep 省略时取大图当前那张 */
-function refreshKeepCur(keep){
-  const cur = (S.view && S.idx>=0 && S.view[S.idx]) ? S.view[S.idx].path : "";
-  applyFilter();
-  keepIdxByPath(keep || cur);
+// 在最后一个 await 之后读取正在展示的路径。请求发出后才打开、翻页或重开都以此刻为准。
+function replaceGridView(view, matches){
+  const path=!S.solo && lbSession?.path;
+  S.view=view; S.shown=0; vObs.disconnect(); grid.innerHTML="";
+  if(window.jfInvalidate) window.jfInvalidate();
+  if(path) keepIdxByPath(path);
+  window.mvPublishVisible(matches);
 }
 
 /* -------- 大图删除后自动接替（2026-10-16 · 自 v3.0.0 回植）--------
@@ -985,12 +979,8 @@ function _filterNeedsMeta(){
 }
 
 /* ---------------- 提示词搜索 ---------------- */
-/* ε-6 E6-4：本文件原来有个自造的 `let pTok`（只作废「上一次搜索」）。已统一到
-   state.js 的 `viewGen` —— 提示词搜索**整片换 S.view**，属权威视图加载，
-   所以它既作废在途的旧搜索，也作废在途的目录/收藏夹加载（反之亦然）。
-   见 state.js 里「权威视图世代」的用法说明。 */
 /* 按需补齐一批路径的元数据（提示词搜索结果可能不在当前目录列表里） */
-async function ensureMetaFor(paths){
+async function ensureMetaFor(paths, signal, current){
   const miss=(paths||[]).filter(p=>!S.metaMap || !(p in S.metaMap));
   if(!miss.length) return;
   /* A14（2026-11-05 审计复核）：原先 `.catch(()=>({}))` —— 请求失败时拿到一个空对象，
@@ -1004,9 +994,9 @@ async function ensureMetaFor(paths){
   let j;
   try{
     j=await api("/api/meta_batch",{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({paths:miss})});
+      signal, body:JSON.stringify({paths:miss})});
   }catch(_){ return; }
-  if(!j || typeof j!=="object" || j.error) return;
+  if(!current() || !j || typeof j!=="object" || j.error) return;
   /* 2026-11-05 P2：200 + **空对象**同样算「没就绪」。旧写法把 `{}` 赋给 S.metaMap，
      而 `metaReady = !!S.metaMap` 恒真、applyFilter 的重试条件 `!S.metaMap` 永不成立
      ⇒ 依赖 model:/sampler: 的筛选从此静默失效（与上面 A14 是同一类洞）。 */
@@ -1014,48 +1004,60 @@ async function ensureMetaFor(paths){
   S.metaMap=Object.assign({}, S.metaMap||{}, j);
 }
 let PS_SIG = null;   // F4 P2-6：提示词搜索的筛选签名（条件变化才复位页码，翻页/补算重入不重置）
-let _searchCtl = null;          // 4.2-8：在途的 /api/search 取消句柄（新搜索顶掉旧的）
+// 搜索只读当前视图的世代，不得取消尚未完成的目录/收藏等加载。
+let _searchGen=0, _searchCtl=null, _searchPoll=null, _qT=null;
+function cancelPromptSearch(){
+  _searchGen++;
+  clearTimeout(_qT); clearTimeout(_searchPoll);
+  _qT=null; _searchPoll=null;
+  _searchCtl?.abort(); _searchCtl=null;
+}
+function promptScope(){
+  return favMode ? "fav" : (libMode==="recent" || libMode==="marked") ? libMode : "dir";
+}
 async function promptSearch(q, opts){
-  const tok=++viewGen;
+  cancelPromptSearch();
+  const tok=_searchGen, view=viewGen, raw=$("#q").value.trim(), scope=promptScope();
+  const cat=S.filters.favcat, state=S.filters.markState, path=S.path;
+  const current=()=>tok===_searchGen && view===viewGen && $("#qmode").value==="prompt"
+    && raw===$("#q").value.trim() && scope===promptScope()
+    && path===S.path && cat===S.filters.favcat && state===S.filters.markState;
   /* F5-P2-6（2026-10-20）：`syncFiltersUI()` 是「所有重算路径统一推值点」的契约，
      而 promptSearch 是唯一没调的那个 —— 搜索框有文本期间改了 wfClass/markState 的话，
      DOM 不跟随状态。开销可忽略，别让这个契约留例外。 */
   syncFiltersUI();
-  /* P1（2026-10-09）：先记下大图当前这张。本函数末尾会**整片替换 S.view**，
-     需要按它把 S.idx 重算回来（见下方 keepIdxByPath 调用处的说明）。 */
-  const _keepCur = (S.view && S.idx>=0 && S.view[S.idx]) ? S.view[S.idx].path : "";
   const qp=QP || parseQuery(q);                   // 结构化条件与普通文本一起生效
   const f=S.filters.type;
   const tagSet = (tagFilterActive && S.tagView) ? new Set(S.tagView.map(x=>x.path)) : null;
-  /* 4.2-8（2026-11-05 审计）：服务端一次搜索最长 180s，旧请求原先没有任何取消手段，
-     连打两次就占着两条同源连接（慢的还会挤住后续请求）。新一次搜索先 abort 上一条；
-     令牌仍负责丢弃结果（abort 到真正停下有延迟）。 */
-  if(_searchCtl){ try{ _searchCtl.abort(); }catch(_){} }
+  const params=new URLSearchParams({q,scope});
+  if(scope==="dir") params.set("base",path||"");
+  if(scope==="fav") params.set("cat",cat||"*");
+  if(scope==="marked") params.set("state",state||"*");
   const _ctl = new AbortController();
   _searchCtl = _ctl;
   let j;
   try{
-    j=await api("/api/search?q="+encodeURIComponent(q)
-      +"&base="+encodeURIComponent(S.path||""),    // 限定当前目录（含子目录）
-      {signal:_ctl.signal});
+    j=await api("/api/search?"+params, {signal:_ctl.signal});
   }catch(e){
     if(_ctl.signal.aborted) return;                 // 被新搜索顶掉：静默退出，不弹错
     j={error:e.message};
   }
-  if(tok!==viewGen) return;                       // 已有更新的搜索，丢弃
-  if(j.error){ toast(j.error,"err"); return; }
+  if(!current()) return;
+  if(j.error){
+    if(_focusPend && !lbSession) closeLb();
+    toast(j.error,"err"); return;
+  }
   let v=j.results.filter(it=>{
     if(tagSet && !tagSet.has(it.path)) return false;      // 标签筛选生效时，搜索结果也要受限
     /* F5-P2-8：同 applyFilter —— `f==="fav"` 已是死分支，收藏夹分类由服务端过滤。 */
     if(f!=="all" && it.type!==f) return false;
     return true;
   });
-  if(qp.model || qp.sampler || qp.size || qp.wf){  // 需要元数据的条件：先补齐结果集元数据
-    await ensureMetaFor(v.map(it=>it.path));
-    if(tok!==viewGen) return;
+  if(_filterNeedsMeta()){
+    await ensureMetaFor(v.map(it=>it.path), _ctl.signal, current);
+    if(!current()) return;
   }
   v=queryFilter(v, qp);                            // tag:/model:/size:/fav:… 结构化条件
-  v=nsfwFilter(v);                                 // 与网格同口径：提示词搜索也要受限
   /* P0-8（审计第 4 级）：后段整段交给 `_applyCommonFilters` —— 与 applyFilter **同一实现**。
      此前这里是 P1-10 手抄的一份拷贝（格式 / 元数据 / 工作流类型 / 日期），
      但漏了 `markState`（已标记视图）与 `libMode==="workflow"` 的 `wfClass`（工作流库分类）：
@@ -1069,6 +1071,8 @@ async function promptSearch(q, opts){
   const _tlOn = VIEW_MODE==="time";
   const _tlB = _tlOn ? tlBuildRows(v) : null;
   TL_GROUPS = _tlB ? _tlB.meta : [];
+  TL_ROWIDX = {};
+  if(_tlB) _tlB.rows.forEach((r,i)=>{ if(r?.type==="tlhead") TL_ROWIDX[r.gi]=i; });
   /* P1#5（10-15 全代码审计）：服务端对命中集做了 `results[:500]` 的**静默截断**，
      而它的 `total` 是索引总数、不是命中数 —— 前端此前只能数「服务端给了几条」，
      于是命中 >500 时底栏那句「命中 500 项」是假话，用户完全不知道结果被阉割。
@@ -1088,21 +1092,17 @@ async function promptSearch(q, opts){
   /* P0-8：签名补齐 `markState` 与 `wfClass`（以及影响行数的 FLOW）——
      原先这两项变了、签名不变 ⇒ PAGE 不复位，换条件后仍停在第 N 页，
      和 applyFilter 的 `_sig` 口径也对不上（同名不同义）。 */
-  const _psig=[q,f,S.filters.favcat,($("#dateRange")||{}).value||"",
+  const _psig=[raw,scope,f,S.filters.favcat,($("#dateRange")||{}).value||"",
                [...FMTS].sort().join(","),WFK,VIEW_MODE,(NSFW_MODE==="hide"?"hide":"soft"),
                S.filters.wfClass,S.filters.markState,libMode,FLOW,
                TAG_FILTER.join(","),TAG_EXCLUDE.join(","),S.path||""].join("|");
   const _posChanged = (_psig!==PS_SIG);
   if(_posChanged){ PS_SIG=_psig; PAGE=1; }
-  /* 2026-11-15：与 applyFilter 同一口径 —— 发布**切片之前**的命中全集，
-     供批量条算「已选里有多少张被这次搜索筛掉了」。时间轴模式下 seq 含组头行，
-     mvPublishVisible 只收 image/video，组头会被自然滤掉。 */
-  if(typeof window.mvPublishVisible==="function") window.mvPublishVisible(seq);
   const totalV=seq.length, pages=Math.max(1, Math.ceil(totalV/PER));
   if(PAGE>pages) PAGE=pages;
   if(!FLOW){ const _s=(PAGE-1)*PER; seq=seq.slice(_s, _s+PER); }
   const _anchor = (opts && opts.keepAnchor) ? _gridAnchorBefore() : null;
-  S.view=seq; S.shown=0; vObs.disconnect(); grid.innerHTML="";
+  replaceGridView(seq, v);
   if(_posChanged && !_anchor){ const gw=document.getElementById("gridwrap");
     if(gw){ if(typeof mvScrollProg==="function") mvScrollProg(); gw.scrollTop=0; } }  // F4-P1-2：同 applyFilter
   renderMore();
@@ -1115,7 +1115,7 @@ async function promptSearch(q, opts){
      ⚠️ 必须排在 `renderMore()` **之后**：它在没结果时会 `grid.innerHTML=""` 并画
         「当前筛选条件下没有内容」——放在前面会被整段抹掉，放在后面顺手盖掉那句
         最容易误导人的文案。 */
-  if(j.building){
+  if(j.building && !seq.some(isBatchMedia)){
     grid.innerHTML="";
     grid.appendChild(emptyState(
       "索引正在重建",
@@ -1134,22 +1134,17 @@ async function promptSearch(q, opts){
         : "索引重建中 · 完成后自动刷新")
     : (_tlOn ? `${_tlB.meta.length} ${TL_UNIT[TL_GRAIN]} · 命中 ${_hitN} 项${_cutNote}`
              : `命中 ${_hitN} 项${_cutNote}`);
+  if(scope!=="dir") $("#count").textContent+=" · 仅搜索当前图库已编入索引的条目";
   renderChips();
   renderTlUI(_tlOn);
   /* P1（2026-10-09）左栏同步：见 syncSideNavs 的注释 —— 提示词搜索此前
      一个都不调，左栏高亮/勾选态整段搜索期间不跟随。 */
   syncSideNavs();
   if(typeof nfRender==="function") nfRender();     // 同上：视图换了，浮窗显隐重算
-  /* P1（2026-10-09）S.idx 重算：applyFilter 在提示词模式下只是**发起**本函数
-     （第 543 行 `promptSearch(q.text); return;`），调用方随后的 keepIdxByPath
-     是在旧 S.view 上算的，而这里整片换完列表却不重算 S.idx ⇒ 大图开着时
-     S.idx 指向新列表里的另一个文件，「屏幕上看着 A、删掉的却是 B」的旧 bug
-     会经这条路径复现。按发起时记下的路径回找（找不到则置 -1 并关掉大图）。 */
-  keepIdxByPath(_keepCur);
   /* 2026-10-16：本函数是提示词模式下 S.view 的**唯一**重建出口 ⇒ 「删除后打开邻居」
      （filters.js mvConsumePendingFocus）必须等这里重建完再兑现，
      否则按路径在旧视图里找不到 ⇒ 白关一次大图。 */
   mvConsumePendingFocus(true);
-  if(j.building) setTimeout(()=>{ if(tok===viewGen && $("#qmode").value==="prompt") promptSearch(q); }, 800);
+  if(j.building) _searchPoll=setTimeout(()=>{ if(current()) promptSearch(q); }, 800);
 }
 

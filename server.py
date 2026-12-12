@@ -8838,7 +8838,14 @@ def _clamp_search_limit(limit) -> int:
     return max(1, min(n, SEARCH_LIMIT_MAX))
 
 
-def search_index(q: str, base_dir: str = "", limit=None) -> dict:
+SEARCH_SCOPES = ("dir", "fav", "recent", "marked")
+
+
+def search_index(q: str, base_dir: str = "", limit=None, *,
+                 scope: str = "dir", cat: str = "", state: str = "") -> dict:
+    if scope not in SEARCH_SCOPES:
+        raise ValueError("未知搜索范围")
+    root = STATE.get("root")
     with IDX_LOCK:
         building = IDX["building"]
         done, total = IDX["done"], IDX["total"]
@@ -8847,17 +8854,29 @@ def search_index(q: str, base_dir: str = "", limit=None) -> dict:
         # `building:false` + 一份旧索引的结果，看不出「这是过期数据 / 建库被中止了」。
         # `/api/stats` 早就带这两个字段，搜索这条路径漏了，现在补齐。
         idx_stale, idx_stale_reason = IDX.get("stale", False), IDX.get("stale_reason", "")
-        snap = list(IDX["map"].items())
+        snap = list(IDX["map"].items()) if root and IDX["root"] == root else []
     terms = q.lower().split()              # 多关键词 AND：全部命中才算
-    prefix = ""
-    if base_dir:
-        prefix = _dir_cmp(base_dir)   # 限定当前目录（含子目录）
+    # 跨目录视图只取当前根索引与用户表的交集。先限定范围，再计算命中总数与截断。
+    prefix = _dir_cmp(base_dir if scope == "dir" and base_dir else root or "")
+    hidden = hidden_snapshot(root)
     favs = load_favs()
+    members = None
+    if scope == "fav":
+        members = {p for p, v in favs.items()
+                   if not cat or cat == "*" or (v.get("cat") or "默认") == cat}
+    elif scope == "recent":
+        members = {item["path"] for item in load_recent()}
+    elif scope == "marked":
+        marks = load_marks()
+        members = {p for p, v in marks.items()
+                   if not state or state == "*" or v["state"] == state}
     tgs = load_tags()
     _nctx = nsfw_ctx()          # 一份快照整个循环复用：每张都取锁/读盘会明显拖慢搜索
     results = []
     for path, e in snap:
-        if prefix and not _dir_cmp(path).startswith(prefix):
+        if members is not None and path not in members:
+            continue
+        if not _dir_cmp(path).startswith(prefix) or _hid_hit(hidden, path):
             continue
         # P3（2026-11-15）：小写版 `_low` 在索引条目里预算好（派生字段，不落盘）。
         #   改前每条都 `join` 4 个字段再 `lower()` —— 11942 条实测 56 ms，其中
@@ -8881,6 +8900,11 @@ def search_index(q: str, base_dir: str = "", limit=None) -> dict:
                 pos0 = i
         if not ok:
             continue
+        if members is not None:
+            # 历史记录可能属于旧图库，且增量索引尚未清掉移动或失效的条目。
+            p = Path(path)
+            if not inside_root(p) or is_solo_path(p) or not p.is_file():
+                continue
         if hay is None:
             hay = _hay_of(e["pos"], e["neg"], e["model"], e["loras"])
         i = pos0 or 0
@@ -8897,6 +8921,7 @@ def search_index(q: str, base_dir: str = "", limit=None) -> dict:
             "playable": _typ == "image" or _ext in PLAYABLE_VIDEO,
             "png": _ext == ".png", "fav": path in favs,
             "favcat": favs[path]["cat"] if path in favs else None,
+            **({"mark": marks[path]["state"]} if scope == "marked" else {}),
             "tags": sorted(tgs.get(path, [])),      # 搜索语法 tag: 需要（提示词模式同样生效）
             "snippet": snip,
             **({"w": _w, "h": _h} if (_w and _h) else {}),
@@ -14102,13 +14127,16 @@ c.focus();
             if u.path == "/api/list":
                 return self.api_list(qs)
             if u.path == "/api/search":
+                scope = qs.get("scope", ["dir"])[0]
+                if scope not in SEARCH_SCOPES:
+                    return self._json({"error": "未知搜索范围"}, 400)
                 q = qs.get("q", [""])[0].strip()
                 if not q:
                     return self._json({"building": False, "done": 0,
                                        "total": 0, "matched": 0, "truncated": False,
                                        "results": []})
                 ensure_index()
-                base = qs.get("base", [""])[0]
+                base = qs.get("base", [""])[0] if scope == "dir" else ""
                 if base:
                     bp = Path(base)
                     if not bp.is_dir() or not inside_root(bp):
@@ -14116,7 +14144,9 @@ c.focus();
                 # 2026-10-18：`limit` 可选（前端/脚本想问「最多给几条」），
                 # 一律经 _clamp_search_limit 收敛 —— 不接受任意大的数字。
                 _lv = (qs.get("limit", [""])[0] or "").strip()
-                return self._json(search_index(q, base, _lv or None))
+                return self._json(search_index(q, base, _lv or None, scope=scope,
+                                               cat=qs.get("cat", [""])[0],
+                                               state=qs.get("state", [""])[0]))
             if u.path == "/api/meta":
                 return self.api_meta(qs)
             if u.path == "/api/favs":

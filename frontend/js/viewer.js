@@ -3,6 +3,13 @@
 /* ---------------- lightbox ---------------- */
 
 let lbTok=0;                                            // 竞态令牌：快速翻页时过期元数据不回填
+// 列表下标会随搜索、排序或翻页变化。一次打开绑定文件全路径和代次，A→B→A 也会换代。
+let lbSession=null, lbMetaSession=null;
+function lbItem(session=lbSession){
+  if(!session || session!==lbSession || session.lbTok!==lbTok || !lb.classList.contains("on")) return null;
+  const it=curItem();
+  return it && it.path===session.path ? it : null;
+}
 /* V52（批次 G3）：大图相邻预取 —— 打开/翻页 600ms 后把左右邻居（仅图片）各预取一张。
    实测（uix_probe_20260927 M3）：缓存命中时翻页 50~78ms，但冷缓存 / 外接盘 / 数 MB PNG
    会放大到数百 ms；预取把这段挪到用户还在看当前张的时候。
@@ -536,7 +543,9 @@ async function openLb(i, solo){
   if(!it || (it.type!=="image" && it.type!=="video")) return;   // 文件夹占位卡不可打开
   // 图库只保留当前图的处理结果，单图批次仍可在翻页后找回结果。
   if(!S.solo) clearScramblePreviews(scrambleKey(it));
-  const tok=++lbTok;
+  const session=lbSession={path:it.path, lbTok:++lbTok};
+  S.curMeta=null; lbMetaSession=null;
+  mvClearPendingFocus();
   if(S.solo) S.solo.idx=i; else S.idx=i;
   if(!lb.classList.contains("on")){                        // 只有「第一次打开」才记触发点：
     lbFocusBack=(document.activeElement && document.activeElement!==document.body)
@@ -760,14 +769,18 @@ async function openLb(i, solo){
   nsfwApplyLb(it);                                  // 内容安全：模糊 + 提示条
   mvLbFit();                                       // 按当前按钮重新计算收纳
   prefetchLb();                                     // V52：稳定后预取左右邻居
-  meta.innerHTML='<div class="skel" style="height:14px;margin-bottom:8px"></div><div class="skel" style="height:12px;width:70%"></div>'; S.curMeta=null;
+  meta.innerHTML='<div class="skel" style="height:14px;margin-bottom:8px"></div><div class="skel" style="height:12px;width:70%"></div>';
+  renderTagPanel();
   try{
     const j=await api("/api/meta?p="+encodeURIComponent(it.path));
-    if(tok!==lbTok || curIdx()!==i) return;          // 已切到别的条目，丢弃
-    S.curMeta=j; renderMeta(j,it);
+    const live=lbItem(session);
+    if(!live) return;
+    S.curMeta=j; lbMetaSession=session;
+    renderMeta(j,live);
+    renderTagSuggestions(session);
     // 单图模式的唯一目的就是看配方，落空时必须解释原因；库内不弹（见函数注释）
     if(S.solo && !hasGenMeta(j)) soloNoMetaToast(j);
-  }catch(e){ if(tok!==lbTok) return;
+  }catch(e){ if(!lbItem(session)) return;
     meta.innerHTML='<div class="row">元数据读取失败：'+esc(e.message)+"</div>"; }
 }
 

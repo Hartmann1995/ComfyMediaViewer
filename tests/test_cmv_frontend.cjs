@@ -160,6 +160,7 @@ test("large viewer deletion invalidates tag results, metadata, selection and bad
   const selected = new Set([alternate.path, other.path]);
   const context = vm.createContext({
     S:state, $:()=>button, viewGen:7, batchSel:selected, batchOn:true, updateBatchBar:()=>{},
+    batchMatches:new Set(), batchPage:new Set(), cancelPromptSearch:()=>{},
     lb:{classList:{contains:()=>true}}, curList:()=>state.view, curIdx:()=>state.idx,
     curItem:()=>gone, pickSuccessorPath:()=>other.path, delTipWhere:()=>"",
     confirmDialog:(_title,_message,callback)=>callback(), api:async()=>({ok:true}),
@@ -168,6 +169,8 @@ test("large viewer deletion invalidates tag results, metadata, selection and bad
     window:{mvUpdateTrashBadge:()=>calls.push("badge")}, refreshStatsSoon:()=>{},
     delIsSystem:()=>false, delDoneMsg:()=>"", toastAction:()=>{}, toast:assert.fail,
   });
+  vm.runInContext(section(source("frontend/js/viewer.js"), "let lbTok=0;", "/* V52")
+    + "\nlbSession={path:curItem().path, lbTok:++lbTok};", context);
   vm.runInContext(section(source("frontend/js/batch.js"), "function deletedPathKey(", "function purgePaths("), context);
   vm.runInContext(section(source("frontend/js/nav.js"), "let _delBusy = false;", '$("#btnOpenFolder").onclick'), context);
   await button.onclick();
@@ -543,23 +546,165 @@ test("tag renames keep included and excluded filters mutually exclusive", () => 
   assert.deepEqual([...context.TAG_EXCLUDE],["other"]);
 });
 
-/* 2026-12-11 主人报障：升级到 test04 后搜 tifa 显示 0 个，过一会儿又出来了。
-   真因是解析器版本变更触发重扫，重建期 /api/search 只能回空集 —— 但界面当时
-   只把 #count 写成「索引中 N/M · 命中 0」，网格空白，读起来就是搜索坏了。
-   这条钉住：建索引期间必须给「索引正在重建」空状态，且不许说「命中 0」。 */
-test("prompt search explains an ongoing index rebuild instead of reporting zero hits", () => {
-  const text = source("frontend/js/filters.js");
-  // ① 空状态必须排在 renderMore() 之后：它在没结果时会 grid.innerHTML="" 并画
-  //    「当前筛选条件下没有内容」，放前面会被抹掉。
-  assert.match(text, /renderMore\(\);\s*\/\* 2026-12-11（主人报障/);
-  // ② 建索引分支：先清空（盖掉 renderMore 那句误导文案），再放自己的空状态。
-  assert.match(text, /if\(j\.building\)\{\s*grid\.innerHTML="";\s*grid\.appendChild\(emptyState\(\s*"索引正在重建"/);
-  // ③ #count 在建索引期间改口径，不能再出现「命中」。
-  //    只看三元表达式的 **true 分支**（到 `: (_tlOn` 为止）—— 后面的正常分支
-  //    本来就该写「命中 N 项」。
-  const at = text.indexOf('$("#count").textContent=j.building');
-  assert.ok(at > 0, "#count 的 building 分支不见了");
-  const seg = text.slice(at, text.indexOf('_tlOn', at));
-  assert.match(seg, /索引重建中/, "#count 应直说「索引重建中」");
-  assert.ok(!/命中/.test(seg), "建索引期间 #count 不得出现「命中」（那是空集，不是没匹配）");
+// Exercise the real filter, renderMore, batch and input handlers with controllable I/O and timers.
+function searchGrid(){
+  const noop=()=>{}, nodes=new Map(), timers=new Map(), requests=[];
+  const $=id=>{
+    if(!nodes.has(id)) nodes.set(id,{value:"",dataset:{},classList:{toggle:noop}});
+    return nodes.get(id);
+  };
+  $("#q").value="nature"; $("#qmode").value="prompt";
+  const grid={
+    children:[], set innerHTML(_){this.children=[];},
+    appendChild(el){this.children.push(...(el.fragment || [el]));},
+    addEventListener:noop, querySelectorAll:()=>[],
+  };
+  const photos=["one/A.png","two/A.png","C.png"].map(path=>({
+    path, name:path.split("/").pop(), type:"image", mtime:100,
+  }));
+  const S={path:"root", view:photos, items:photos, dirs:[], idx:-1,
+    filters:{type:"all",favcat:"*",markState:"*"}, metaMap:{}};
+  const context=vm.createContext({
+    $,S,grid,window:{},lb:{classList:{contains:()=>!!context.shown}}, viewGen:7,
+    document:{createElement:()=>({appendChild:noop}),getElementById:id=>$("#"+id),
+      createDocumentFragment:()=>({fragment:[],appendChild(el){this.fragment.push(el);}})},
+    api:(url,{signal})=>new Promise(resolve=>requests.push({url,signal,resolve})),
+    URLSearchParams,AbortController, clearTimeout:id=>timers.delete(id),
+    setTimeout:(fn,ms)=>{timers.set(ms,fn);return ms;},
+    curItem:()=>S.view[S.idx], closeLb:()=>{context.shown=false;run("lbSession=null");},
+    tagFilterActive:false,TAG_FILTER:[],TAG_EXCLUDE:[],favMode:false,libMode:"",
+    TL_COLLAPSED:{},TL_SHOWN:{},TL_ROWIDX:{},TL_GROUPS:[],TL_CAP:20,TL_GRAIN:"day",
+    FMTS:new Set(),WFK:"",NSFW_MODE:"show",nsfwReady:()=>false,VIEW_MODE:"grid",
+    FLOW:false,PAGE:1,PER:10,BATCH:2,innerHeight:600,POS_SIG:null,FILT_SIG:null,
+    metaLoading:false,metaErrAt:0,vObs:{disconnect:noop},closeCmp:noop,
+    sent:{getBoundingClientRect:()=>({top:5000})},gridSyncRoving:noop,mvCvMeasureSoon:noop,
+    needBackCard:()=>false, card:i=>({dataset:{p:S.view[i].path}}), EMPTY_IC:{search:noop},
+    ico:noop,esc:String,toast:noop,recountFmt:noop,announceCount:noop,renderPager:noop,renderTlUI:noop,
+  });
+  const run=code=>vm.runInContext(code,context);
+  run(section(source("frontend/js/state.js"),"function patchMediaItem(","/* ---------- 删除去向"));
+  run(source("frontend/js/filters.js"));
+  run(section(source("frontend/js/viewer.js"),"let lbTok=0;","/* V52"));
+  run(section(source("frontend/js/batch.js"),"let batchOn=false;",'$("#bExp").onclick='));
+  run(section(source("frontend/js/gallery.js"),"function emptyState(","let _cvH ="));
+  run(section(source("frontend/js/nav.js"),'$("#qmode").onchange=', 'document.addEventListener("keydown"'));
+  run("batchOn=true; syncSideNavs=renderChips=()=>{};");
+  const search=async(results,building=false)=>{
+    const pending=context.promptSearch("nature");
+    requests.at(-1).resolve({results,building,total:3,done:1});
+    await pending;
+  };
+  const open=i=>{ S.idx=i; context.shown=true; run("lbSession={path:curItem().path,lbTok:++lbTok}"); };
+  return {context,$,S,run,open,photos,search,timers,requests,grid,
+    cards:()=>grid.children.map(c=>c.dataset?.p).filter(Boolean),selected:()=>[...run("batchSel")]};
+}
+
+test("index rebuild preserves incremental cards and disables all empty-page submissions", async()=>{
+  const {search,$,photos,grid,cards,selected,context}=searchGrid();
+  await search([],true);
+  assert.match(grid.children[0].innerHTML,/索引正在重建/);
+  assert.doesNotMatch($("#count").textContent,/命中 0/);
+  $("#bAll").onclick();
+  assert.deepEqual(selected(),[]);
+  await search(photos,true);
+  assert.match($("#count").textContent,/索引重建中/);
+  assert.deepEqual(cards(),photos.map(x=>x.path));
+  $("#bAll").onclick();
+  assert.deepEqual(selected(),cards());
+  const confirmation=context.batchSnapshot();
+  await search([],true);
+  assert.equal(context.batchHiddenCount(),3);
+  assert.ok(!confirmation.current());
+  for(const id of ["#bAll","#bDel","#bTag","#bExp","#bCmp"]) assert.equal($(id).disabled,true);
+  await search(photos);
+  assert.deepEqual(selected(),cards());
+  assert.equal(context.batchHiddenCount(),0);
+  assert.match($("#count").textContent,/命中 3/);
+  assert.equal($("#bDel").disabled,false);
+});
+
+test("batch selects unfolded current page media, independent of virtual card mounting",async()=>{
+  const {context,search,$,photos,cards,selected}=searchGrid();
+  context.PER=2;
+  await search(photos);
+  $("#bAll").onclick();
+  assert.deepEqual(selected(),["one/A.png","two/A.png"]);
+  context.PAGE=2;
+  await search(photos);
+  assert.equal(context.batchHiddenCount(),2);
+  $("#bAll").onclick();
+  assert.equal(selected().length,3);
+  $("#bNone").onclick();
+  context.FLOW=true;
+  await search(photos);
+  assert.equal(cards().length,2);
+  $("#bAll").onclick();
+  assert.equal(selected().length,3);
+  context.VIEW_MODE="time";
+  await search(photos);
+  context.TL_COLLAPSED[context.TL_GROUPS[0].gkey]=true;
+  await search(photos);
+  $("#bNone").onclick(); $("#bAll").onclick();
+  assert.deepEqual(selected(),[]);
+});
+
+test("changing input rejects stale responses before debounce and cancels pending rebuild polls",async()=>{
+  const {context,$,photos,requests,timers,search,cards}=searchGrid();
+  const pending=context.promptSearch("nature");
+  $("#q").value=""; $("#q").oninput();
+  assert.equal(requests[0].signal.aborted,true);
+  requests[0].resolve({results:[photos[2]]});
+  await pending;
+  assert.deepEqual(cards(),[]);
+  timers.get(220)();
+  assert.equal(cards().length,3);
+  $("#q").value="nature";
+  await search([photos[2]],true);
+  const retry=timers.get(800);
+  $("#q").value="type:image"; $("#q").oninput();
+  assert.equal(timers.has(800),false);
+  retry(); timers.get(220)();
+  assert.equal(requests.length,2);
+  assert.equal(cards().length,3);
+  assert.equal(context.viewGen,7);
+});
+
+test("search follows the displayed full path at response time and ignores solo sessions",async()=>{
+  const {context,photos,requests,open,S,search}=searchGrid();
+  const pending=context.promptSearch("nature");
+  open(0); open(1);
+  requests[0].resolve({results:[photos[1],photos[2]]});
+  await pending;
+  assert.equal(context.lbItem().path,"two/A.png");
+  assert.equal(S.idx,0);
+  await search([photos[0]]);
+  assert.equal(context.shown,false);
+  assert.equal(S.idx,-1);
+  open(0); S.solo={idx:0,items:[photos[0]]};
+  await search([photos[2]]);
+  assert.equal(context.shown,true);
+  assert.equal(S.solo.idx,0);
+});
+
+test("reopening the same path invalidates delete confirmation and delayed tag events",async()=>{
+  const {context,run,open,$,requests,photos}=searchGrid();
+  let confirm;
+  Object.assign(context,{delTipWhere:()=>"",confirmDialog:(_title,_text,cb)=>{confirm=cb;}});
+  run(section(source("frontend/js/nav.js"),"let _delBusy = false;",'$("#btnOpenFolder").onclick'));
+  run(source("frontend/js/tags.js"));
+  const redraws=[];
+  Object.assign(context,{syncCardTags:it=>redraws.push(it.path),renderTagPanel:assert.fail,
+    refreshTagStats:()=>{},refreshStatsSoon:()=>{}});
+  open(0);
+  const old=run("lbSession");
+  $("#btnDel").onclick();
+  const pending=context.tagAdd(old,"old");
+  open(1); open(0);
+  await confirm();
+  await context.tagAdd(old,"late");
+  assert.equal(requests.length,1);
+  requests[0].resolve({tags:["old"]});
+  await pending;
+  assert.deepEqual(redraws,[photos[0].path]);
+  assert.deepEqual(photos[0].tags,["old"]);
 });
