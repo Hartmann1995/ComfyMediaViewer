@@ -978,32 +978,25 @@ function normDim(s){
   return String(s||"").replace(/\s+/g,"").replace(/[×X]/g,"x").toLowerCase();
 }
 
-/* ---------------- 出图尺寸的三种状态（2026-12-11） ----------------
-   起因：主人问「读不出工作流的尺寸时，为什么不能直接用图片本身的物理分辨率」。
-   物理分辨率其实一直都在 —— 后端对**任何**图片都会塞 IHDR（`server.py` 的 png_meta
-   与 parse_jpeg_meta 都写），索引里另有独立的 `dim` 字段，总览那格「尺寸」显示的就是它。
-   但它不能拿去填 `P.size`：`size` 是**生成参数**（下次该用多少出图），放大过的图
-   物理尺寸更大，写回 EmptyLatentImage 会让下次再放大一遍。
-   也不该填 `P.size_out`：那个字段说的是「这条链把尺寸改成了多少」，拿文件尺寸顶上去
-   等于把**结论**当成**推导** —— 解析器算错了也永远显示「正确」，是最难查的一类 bug。
-
-   折中：真解析出放大链，就画实心箭头；只有文件尺寸、没有推导过程时，照样把差异标出来，
-   但箭头置灰、右端加虚线（可悬停），明确它是「文件事实」而不是「我们算出来的」。
-   两者都没有／相等时保持原样只显示一个数（总览已显示物理尺寸，这里不重复）。
-   态：① out=算出来的成品 ② out=文件尺寸且 est ③ 无箭头 */
+/* 出图尺寸：基础尺寸供模板回写，文件像素供核对。工作流推算有分歧时两者分开标。 */
 function metaSizeState(P, dim){
   if(!P || !P.size) return null;
   const base=P.size;
-  if(P.size_out && normDim(P.size_out)!==normDim(base)){
-    return {base:base, out:P.size_out, est:false};
+  const derived=P.size_out || "";
+  const conflict=derived && dim && normDim(derived)!==normDim(dim);
+  if(conflict){
+    return {base, out:dim, est:true, label:"文件 · 推算 "+derived,
+      tip:"工作流推算尺寸与文件像素不同，箭头右侧显示文件实际尺寸"};
+  }
+  if(derived && normDim(derived)!==normDim(base)){
+    if(P.size_out_exact!==false) return {base, out:derived, est:false};
+    if(!dim) return {base, out:derived, est:true, label:"估算", tip:"工作流中的缩放比例无法完全确定"};
   }
   if(dim && normDim(dim)!==normDim(base)){
-    return {base:base, out:dim, est:true};
+    return {base, out:dim, est:true, label:"文件", tip:"右端取自文件实际像素，工作流未提供确定的成品尺寸"};
   }
-  return {base:base, out:"", est:false};
+  return {base, out:"", est:false};
 }
-
-const SZ_EST_TIP="右端取自文件的实际像素；放大倍率取决于 VAE 本体，元数据里推不出来";
 
 /* 纯文本（复制用 / 表格行用）。**不含**装饰字符 —— 复制出去要能直接用。 */
 function metaSizeText(st){
@@ -1020,15 +1013,14 @@ function metaSizeHtml(st){
   if(!st.out) return esc(st.base);
   if(!st.est) return esc(st.base)+'<span class="sz-arw">→</span>'+esc(st.out);
   return esc(st.base)
-    +'<span class="sz-arw sz-est" data-tip="'+esc(SZ_EST_TIP)+'">→</span>'
+    +'<span class="sz-arw sz-est" data-tip="'+esc(st.tip)+'">→</span>'
     +esc(st.out);
 }
 
-/* 第三态的外围标注（空串 = 不是第三态）。调用方负责决定放哪儿：
-   芯片行里作为**同级**元素，字段表里直接拼在值后面。 */
+/* 来源标注在芯片行里单独放置，字段表里直接拼在值后面。 */
 function metaSizeMark(st){
   return (st && st.est)
-    ? '<span class="sz-src" data-tip="'+esc(SZ_EST_TIP)+'">文件</span>' : "";
+    ? '<span class="sz-src" data-tip="'+esc(st.tip)+'">'+esc(st.label)+'</span>' : "";
 }
 
 /* 整块可复制单元：data-cp 存纯文本，内容可带标记。 */

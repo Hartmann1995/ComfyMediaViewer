@@ -2674,17 +2674,7 @@ def _walk_nodes(start, nodes, visit, stop_keys=None, prune=None, skip_key=None,
 
 
 # ---------------------------------------------------------------------------
-# 开关分支的静态判定（2026-12-11）
-#
-# 起因（主人 QQ 图 KreaMossMix/mix_a_moss_then_krea，98 节点 MOSS→Krea 二采）：
-# 界面把采样器读成 er_sde / 重绘 0.35，而这两个值来自一条**根本没执行**的分支；
-# `models` 列出 10 段，真实只有 4 个采样器节点。根因是「另一侧分支被当成上游」：
-# `_switch_selected_input` 只认 Impact Pack 的 `select` + `input<k>`，不认
-# ComfySwitchNode 的 `switch` + `on_true` / `on_false`。排序因此判不出唯一解，
-# 顶层参数回退到「节点字典里第一个 KSampler」—— 恰好是并行分支里那个死节点。
-#
-# 三个家族的键名各不相同（Impact `input3` / rgthree `any_03` / ComfySwitch `on_true`），
-# 下面统一成「允许的键集合」。判不出来时一律返回 None ⇒ 不替它做选择（旧行为）。
+# 开关的分支名只在开关上解释。选不出的分支可列为候选，不能当成已执行路径。
 _BRANCH_KEY_RE = re.compile(r"^(?:input|any)_?\d{1,2}$")
 _BRANCH_NAMES = ("on_true", "on_false")
 
@@ -2704,24 +2694,32 @@ def _math_eval(expr, env):
 
     绝不用 `eval`：PNG 里的表达式属于**不可信输入**，`__import__` 之类能直接执行。
     这里走 `ast.parse(mode="eval")` + 节点白名单，只放行数字、四则、比较、逻辑
-    和 9 个纯数学函数。取不到的值（链路断、含未知变量）返回 None —— 调用方据此
-    放弃判定，退回「两条分支都算」。
+    和 9 个纯数学函数。取不到的值（链路断、含未知变量）返回 None。
     """
     if not (isinstance(expr, str) and 0 < len(expr) <= _MATH_MAX_LEN):
         return None
     try:
         tree = ast.parse(expr, mode="eval")
-    except (SyntaxError, ValueError, MemoryError):
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
         return None
 
     def ev(node):
+        # 每步都限制非有限值与大整数，不能让溢出的中间值参与下一步比较或取整。
+        result = evaluate(node)
+        if isinstance(result, int) and result.bit_length() <= 256:
+            return result
+        if isinstance(result, float) and math.isfinite(result):
+            return result
+        return None
+
+    def evaluate(node):
         if isinstance(node, ast.Expression):
             return ev(node.body)
         if isinstance(node, ast.Constant):
             allowed = isinstance(node.value, (int, float, bool))
             return node.value if allowed else None
         if isinstance(node, ast.Name):
-            return env.get(node.id)
+            return env(node.id) if callable(env) else env.get(node.id)
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
             v = ev(node.operand)
             if isinstance(v, bool) or not isinstance(v, (int, float)):
@@ -2744,7 +2742,7 @@ def _math_eval(expr, env):
                     return a // b
                 if isinstance(node.op, ast.Mod):
                     return a % b
-                if isinstance(node.op, ast.Pow):
+                if isinstance(node.op, ast.Pow) and abs(b) <= 1024:
                     return a ** b
             except (ZeroDivisionError, OverflowError, ValueError):
                 return None
@@ -2800,60 +2798,15 @@ def _math_eval(expr, env):
         return None
 
 
-def _truthy(v):
-    """开关条件的真值。认不出（None / 未知字符串）返回 None，不猜。"""
-    if isinstance(v, bool):
-        return v
-    if isinstance(v, (int, float)):
-        return v != 0
-    if isinstance(v, str):
-        t = v.strip().lower()
-        if t in ("true", "1", "yes", "on"):
-            return True
-        if t in ("false", "0", "no", "off", ""):
-            return False
-    return None
-
-
 def _const_of(obj: dict, v, depth=0):
-    """把一个「可能是连线」的输入解析成常量（bool / 数值 / 字符串）；做不到返回 None。
-
-    只认**常量类**节点（Primitive*）、数学表达式、分辨率选择器和开关本身；其余一律
-    不跟 —— 跟着数据流走会把采样器名、提示词正文一类的东西解析成条件，历史上踩过。
-    """
-    if depth > _RESOLVE_MAX_DEPTH:
-        return None
-    if not (isinstance(v, list) and len(v) == 2 and isinstance(v[0], str)):
-        return v
-    node = obj.get(v[0])
-    if not isinstance(node, dict):
-        return None
-    ct = _ct_key(node)
-    i2 = _inp(node)
-    if "switch" in ct:
-        key = _switch_selected_key(node, obj, depth + 1)
-        return _const_of(obj, i2.get(key), depth + 1) if key else None
-    if "mathexpression" in ct or ("expression" in i2 and "values.a" in i2):
-        env = {}
-        for k, val in i2.items():
-            if isinstance(k, str) and k.startswith("values."):
-                env[k[7:]] = _const_of(obj, val, depth + 1)
-        return _math_eval(i2.get("expression"), env)
-    if "resolutionselector" in ct or ("aspect_ratio" in i2 and "megapixels" in i2):
-        # 输出顺序：0 = 宽、1 = 高（TT / Krea 双档选择器都是这个序）。
-        wh = _resolution_selector_size(obj, i2, depth + 1)
-        idx = v[1] if isinstance(v[1], int) else 0
-        return wh[idx] if wh and idx in (0, 1) else None
-    for k in ("value", "seed", "noise_seed", "boolean", "int", "float", "string", "text"):
-        if k in i2:
-            return _const_of(obj, i2[k], depth + 1)
-    return None
+    """单次取值入口。整张图的解析复用同一个按节点和输出槽缓存的读取器。"""
+    return _prompt_scalar_reader(obj)(v, depth)
 
 
 _ASPECT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*[:x×]\s*(\d+(?:\.\d+)?)")
 
 
-def _resolution_selector_size(obj: dict, i2: dict, depth=0):
+def _resolution_selector_size(read_scalar, i2: dict):
     """「宽高比 + 百万像素 + 对齐倍数」型分辨率选择器 → (宽, 高)。
 
     典型节点：Krea 双档 ResolutionSelector（inputs: aspect_ratio / megapixels /
@@ -2877,77 +2830,51 @@ def _resolution_selector_size(obj: dict, i2: dict, depth=0):
         rw, rh = float(m.group(1)), float(m.group(2))
     except (TypeError, ValueError):
         return None
-    if rw <= 0 or rh <= 0:
+    if not (math.isfinite(rw) and math.isfinite(rh) and rw > 0 and rh > 0):
         return None
-    mp = _const_of(obj, i2.get("megapixels"), depth + 1)
+    mp = read_scalar(i2.get("megapixels"))
     if isinstance(mp, bool) or not isinstance(mp, (int, float)) or mp <= 0:
         return None
-    mult = _const_of(obj, i2.get("multiple"), depth + 1)
+    mult = read_scalar(i2.get("multiple"))
     if isinstance(mult, bool) or not isinstance(mult, int) or mult <= 0:
         mult = 32
-    ar = rw / rh
-    total = float(mp) * 1_000_000.0
-    try:
-        w = math.sqrt(total * ar)
-        h = w / ar
-    except (ValueError, OverflowError):
-        return None
 
     def _align(x):
         return max(mult, int(round(x / mult)) * mult)
 
-    return (_align(w), _align(h))
+    try:
+        ar = rw / rh
+        w = math.sqrt(float(mp) * 1_000_000.0 * ar)
+        return _align(w), _align(w / ar)
+    except (ValueError, ArithmeticError):
+        return None
 
 
-def _switch_selected_key(node: dict, obj: dict, depth=0):
-    """开关当前选中的那一路 → 输入键名；不是开关 / 判不出来 → None。
+def _switch_selected_key(node, read_scalar):
+    """None 表示普通节点，空串表示无法判定的开关，否则返回选中的输入名。
 
-    与 `_switch_selected_input` 的分工：后者是给「把返回值当键名用」的老调用点
-    准备的（且只认 Impact 的 `select`），这里额外认 ComfySwitchNode 的布尔语义，
-    并允许条件本身是一串连线（PrimitiveBoolean / ComfyMathExpression）。
+    回溯时只走选中的边。开关另一臂的节点也可能在别处被使用，不能按节点删掉。
     """
-    ct = _ct_key(node)
-    if "switch" not in ct:
+    if "switch" not in _ct_key(node):
         return None
-    i2 = _inp(node)
-    if "on_true" in i2 or "on_false" in i2:          # ComfySwitchNode 语义
-        tv = _truthy(_const_of(obj, i2.get("switch"), depth + 1))
-        if tv is None:
-            return None
-        key = "on_true" if tv else "on_false"
-        return key if key in i2 else None
-    if i2.get("sel_mode"):                            # Impact：运行时才知道选哪路
-        return None
-    sel = i2.get("select")
-    if isinstance(sel, bool) or not isinstance(sel, int):
-        return None
-    key = "input%d" % sel
-    return key if key in i2 else None
-
-
-def _branch_selected_keys(node, obj):
-    """该节点「允许参与上游/下游」的分支键集合；None 表示不替它做选择。"""
-    key = _switch_selected_key(node, obj)
-    return {key} if key else None
-
-
-def _switch_selected_input(n):
-    """直通开关（ImpactSwitch / LatentSwitch…）当前选中的那一路 → "input<k>"。
-
-    不是开关、或 select 本身就是输入口（`sel_mode` 为真，运行时才知道）时返回 None，
-    表示「不替它做选择」。Impact Pack 的判定口径见 impact_server.onprompt_for_switch：
-    选中项就是 `input{select}`（select 为 1 起始的整数）。
-    """
-    if "switch" not in _ct_key(n):
-        return None
-    i2 = _inp(n)
-    if i2.get("sel_mode"):
-        return None
-    sel = i2.get("select")
-    if isinstance(sel, bool) or not isinstance(sel, int):
-        return None
-    key = "input%d" % sel
-    return key if key in i2 else None
+    inputs = _inp(node)
+    if any(k in inputs for k in _BRANCH_NAMES):
+        flag = _lora_switch_value(read_scalar(inputs.get("switch")))
+        if flag is None:
+            return ""
+        key = "on_true" if flag else "on_false"
+        return key if key in inputs else ""
+    if "select" in inputs:
+        if inputs.get("sel_mode"):  # Impact 的运行时选择
+            return ""
+        sel = read_scalar(inputs["select"])
+        key = f"input{sel}" if type(sel) is int else ""
+        return key if key in inputs else ""
+    # rgthree Any Switch 只有一个已接输入时可直接透传。
+    arms = [k for k, v in inputs.items() if _is_branch_key(k) and v is not None]
+    if arms:
+        return arms[0] if len(arms) == 1 else ""
+    return None
 
 
 def _strength_fmt(st):
@@ -3093,42 +3020,51 @@ def _node_id_of(nodes: dict, node) -> str:
     return ""
 
 
+def _scale_number(value, num):
+    resolved = num(value)
+    value = _strength_fmt(value) if resolved is None else resolved
+    if type(value) in (int, float) and 0 <= value <= 2**31:
+        return value
+    return None
+
+
 def _scaled_dimensions(node, size, num):
     """读取有明确宽高规则的放大节点。"""
     kind = _ct_key(node)
     if kind not in _SCALE_ABS and kind not in _SCALE_BY:
         return None
 
-    def read(value):
-        resolved = num(value)
-        return _strength_fmt(value) if resolved is None else resolved
-
     inputs = _inp(node)
     if kind in _SCALE_ABS:
-        w, h = read(inputs.get("width")), read(inputs.get("height"))
-        if isinstance(w, (int, float)) and isinstance(h, (int, float)) and w > 0 and h > 0:
-            return int(round(w)), int(round(h))
+        w, h = (_scale_number(inputs.get(key), num) for key in ("width", "height"))
+        if w is None or h is None:
+            return None
+        if w > 0 and h > 0:
+            return max(1, round(w)), max(1, round(h))
+        if kind == "imagescale" and size and min(size) > 0:
+            if not w and not h:
+                return size
+            sw, sh = size
+            return max(1, round(w or h * sw / sh)), max(1, round(h or w * sh / sw))
     elif kind in _SCALE_BY and size is not None:
-        scale = read(inputs.get("scale_by"))
-        if isinstance(scale, (int, float)) and 0 < scale <= 8:
+        scale = _scale_number(inputs.get("scale_by"), num)
+        if scale is not None and 0 < scale <= 8:
             w, h = size
             return max(1, int(round(w * scale))), max(1, int(round(h * scale)))
     return None
 
 
-def _pixel_input_ref(node, obj=None):
+def _pixel_input_ref(node, read_scalar=None):
     inputs = _inp(node)
     kind = _ct_key(node)
     if "controlnetapply" in kind or "applycontrolnet" in kind:
         return None
     if _sampler_type(kind):
         keys = ("latent_image", "latent")
-    elif obj is not None and (branch := _switch_selected_key(node, obj)):
+    elif read_scalar is not None and (branch := _switch_selected_key(node, read_scalar)) is not None:
         # ComfySwitchNode 的 on_true/on_false 也只是一次搬运：不认它，尺寸链会在
         # 开关处断掉（2026-12-11 样图：Krea 两段拿不到 w/h）。
-        keys = (branch,)
-    elif selected := _switch_selected_input(node):
-        keys = (selected,)
+        keys = (branch,) if branch else ()
     else:
         keys = ("image_target", "destination", "samples_to", "latent_image", "latent", "samples",
                 "samples1", "pixels", "image", "images", "image1")
@@ -3148,12 +3084,13 @@ def _is_resample_node(node) -> bool:
     return any(h in k for h in _RESAMPLE_HINTS)
 
 
-def _pixel_path_sizes(nodes, targets, source_size, num):
+def _pixel_path_sizes(nodes, targets, source_size, num, read_scalar=None):
     """按图像或潜变量连线回溯画布尺寸 → ({节点: (w,h)}, {尺寸已不可信的节点})。
 
     第二个返回值是「这段链路上有一处算不出的缩放/解码」——调用方据此**不写**尺寸，
     而不是把上游的数原样报出去。
     """
+    read_scalar = read_scalar or _prompt_scalar_reader(nodes)
     resolved, unclear = {}, set()
     for target in targets:
         path = {}
@@ -3167,23 +3104,22 @@ def _pixel_path_sizes(nodes, targets, source_size, num):
                 resolved[nid] = size
                 break
             path[nid] = node
-            nid = _pixel_input_ref(node, nodes)
+            nid = _pixel_input_ref(node, read_scalar)
         if nid in path:
             continue
         size = resolved.get(nid)
         dirty = nid in unclear
         for upstream_id, node in reversed(path.items()):
-            scaled = _scaled_dimensions(node, size, num) if size is not None else None
+            scaled = _scaled_dimensions(node, size, num)
             if scaled is not None:
                 size = scaled
-                if _ct_key(node) in _SCALE_ABS:
-                    # 绝对宽高节点把「上游倍率不明」这件事**抹平**了：它自己写着要
-                    # 多少像素，VAE 解码那个未知倍率已经影响不到它下游 ⇒ 清掉脏标记。
-                    # 反例（2026-12-11，tests/test_cmv_templates 的保存分支）：
-                    # 512 →(LatentUpscale 1024)→ VAE →(ImageScale 1536)→ SaveImage，
-                    # 成品就是 1536；早先因为链上跨了 VAEDecode 被标成「估算」，
-                    # 再被 0.5~2× 量级闸门整条丢掉，size_out 直接消失。
+                if (_ct_key(node) in _SCALE_ABS
+                        and all(_scale_number(_inp(node).get(k), num) for k in ("width", "height"))):
+                    # 两边均给定才消除上游的不确定性。等比补齐仍依赖输入的宽高比。
                     dirty = False
+            elif _ct_key(node) in _SCALE_ABS + _SCALE_BY:
+                # 丢失尺寸或倍率的缩放不能当作恒等变换继续连乘。
+                size, dirty = None, True
             elif size is not None and _is_resample_node(node):
                 # 认识这个节点，但不知道它把尺寸改成多少（VAE 解码倍率取决于 VAE 本体）。
                 # 值按「原样透传」估一份给需要 best-effort 的调用方，同时标记不可信 ——
@@ -3195,20 +3131,17 @@ def _pixel_path_sizes(nodes, targets, source_size, num):
     return resolved, unclear
 
 
-def _latent_scale_size(nodes, last_sampler_id, source_size, num):
+def _latent_scale_size(nodes, last_sampler_id, source_size, num, read_scalar=None):
     """优先用保存节点的尺寸。没有保存节点时，查看最后一个采样器的图像输出链。
 
-    返回 `(size, exact)`。`exact=False` 表示这条链跨过了「认识、但算不出倍率」的
-    节点（典型是 VAE 解码 —— 倍率取决于 VAE 本体，PNG 里看不出来），此时 size
-    只是「把 scale_by 连乘了一遍」的估算，需要调用方再按量级把关；
-    `exact=True` 是逐段精确算出来的，**不该**再卡量级（768 起手固定放大到
-    1920 是 2.5 倍，两段 1.5×2 是 3 倍，都是正常用法）。
+    返回 (尺寸, 是否确定)。解码倍率未知时保留推算值，界面单独对照文件像素。
     """
+    read_scalar = read_scalar or _prompt_scalar_reader(nodes)
     downstream, outputs = {}, []
     for nid, node in nodes.items():
         if not isinstance(node, dict) or not _node_executes(node):
             continue
-        parent = _pixel_input_ref(node, nodes)
+        parent = _pixel_input_ref(node, read_scalar)
         if parent is None:
             continue
         downstream.setdefault(parent, []).append(nid)
@@ -3229,12 +3162,9 @@ def _latent_scale_size(nodes, last_sampler_id, source_size, num):
             else:
                 outputs.append(nid)
 
-    # 这里**不用** unclear 过滤：成品尺寸常跨过 VAE 解码（倍率取决于 VAE 本体，
-    # PNG 里看不出来），一刀切会把原本正确的 1.5× 结果也丢掉。改成把 unclear
-    # 作为 `exact` 标记交回调用方：只有估算值才按量级把关，精确值原样采用。
-    sizes, unclear = _pixel_path_sizes(nodes, outputs, source_size, num)
+    sizes, unclear = _pixel_path_sizes(nodes, outputs, source_size, num, read_scalar)
     known = {sizes.get(nid) for nid in outputs}
-    if len(known) != 1:
+    if len(known) != 1 or None in known:
         return None, False
     return next(iter(known)), not any(nid in unclear for nid in outputs)
 
@@ -3969,11 +3899,6 @@ _TEXT_PASS_KEYS = ("conditioning", "conditioning_1", "conditioning_2",
 # 只用于界面上的说明文字，不是正文。
 _TEXT_SOURCE_HINT_FIELDS = ("prompt_file",)
 
-# 直通型开关节点的输入名：ImpactSwitch（input1..inputN）、rgthree Any Switch（any_01…）。
-# 2026-11-08 实测（5B9C944A….png）：CLIPTextEncode.text 接的是 Any Switch (rgthree)，
-# 只认 input\d 时这条路走不过去，生成方被误报成开关本身。
-_SWITCH_INPUT_RE = re.compile(r"(?:input|any)_?\d{1,2}")
-
 
 def _text_source_tail(obj: dict, entry):
     """从条件入口往上游追，返回运行时产出节点 {"node","file"}；没有返回 None。
@@ -3995,6 +3920,7 @@ def _text_source_tail(obj: dict, entry):
         return None
     # via: 0=入口（条件侧进来）/ 1=由文本键进来 / 2=由条件透传键进来
     seen, stack, hits = set(), [(str(entry), 0)], []
+    read_scalar = _prompt_scalar_reader(obj)
     while stack:
         nid, via = stack.pop()
         if nid in seen or nid not in obj:
@@ -4007,8 +3933,12 @@ def _text_source_tail(obj: dict, entry):
         if "zeroout" in _ct_key(n):
             continue                     # 条件被清零：这一侧确实是空的
         literal, tlinks, plinks = False, [], []
-        is_switch = "switch" in _ct_key(n)
+        arm = _switch_selected_key(n, read_scalar)
+        if arm == "":
+            continue
         for k, v in i2.items():
+            if arm and arm != k:
+                continue
             is_text = _TEXT_EDGE_RE.fullmatch(k) is not None
             if is_text and not _slot_enabled(i2, k):
                 continue                 # 关掉的文本槽不参与拼接，别顺它上溯
@@ -4019,9 +3949,7 @@ def _text_source_tail(obj: dict, entry):
             if isinstance(v, list) and len(v) == 2 and isinstance(v[0], str):
                 if is_text:
                     tlinks.append(v[0])
-                elif k in _TEXT_PASS_KEYS or (
-                        is_switch and _SWITCH_INPUT_RE.fullmatch(k)
-                        and (_switch_selected_input(n) or k) == k):
+                elif k in _TEXT_PASS_KEYS or k == arm:
                     plinks.append(v[0])
         if literal:
             # 2026-11-08（E639D3B6….png）：拼装型节点可能**一半槽位是字面量、一半是连线**
@@ -4040,7 +3968,7 @@ def _text_source_tail(obj: dict, entry):
             # 2026-11-08 实测（5B9C944A….png）：CLIPTextEncode ← Any Switch (rgthree)
             # ← ImageCaptionNode，旧逻辑在开关处按「条件透传」降级成 via=2 ⇒ 真正的
             # 产出节点不被记录，面板把生成方写成「Any Switch (rgthree)」（张冠李戴）。
-            stack.append((x, 1 if (is_switch and via <= 1) else 2))
+            stack.append((x, 1 if (arm and via <= 1) else 2))
         # 有文本上游的节点是**拼装者**，不是产出者 —— 否则 ZML_SelectTextV2 会顶替
         # 真正在生成时算文本的那个节点（这正是本次 E639D3B6 报错的形态）。
         if via == 1 and not plinks and not tlinks:
@@ -4222,70 +4150,92 @@ def _prompt_link(value):
 
 
 def _prompt_math(expression, lookup):
-    """按名字回调取值的表达式入口（PR #9 的形状）。
-
-    ⚠️ 合并时出现过两套 AST 求值器（这套 + `_math_eval`），别让它再长回来：
-    这里只做**适配**，实算全交给 `_math_eval`（它的算子集是超集 —— 多 `// % **`
-    与逻辑组合，且长度上限 4096 而这里原本只给 256）。
-    价值仍然一样：绝不 `eval`，PNG 里的表达式属于不可信输入。
-    """
-    if not isinstance(expression, str) or not (0 < len(expression) <= _MATH_MAX_LEN):
-        return None
-    try:
-        tree = ast.parse(expression, mode="eval")
-    except (SyntaxError, ValueError, MemoryError):
-        return None
-    # 只把「值位置的变量」交给 lookup；`min(...)` 里的 min 是函数名，别去查它
-    called = {n.func.id for n in ast.walk(tree)
-              if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
-    env = {n.id: lookup(n.id) for n in ast.walk(tree)
-           if isinstance(n, ast.Name) and n.id not in called}
-    value = _math_eval(expression, env)
-    if isinstance(value, bool):
-        return value
+    """表达式变量按需取值，求值和算子限制统一由 _math_eval 处理。"""
+    value = _math_eval(expression, lookup)
     if isinstance(value, (int, float)) and abs(value) <= 2 ** 64:
         return value
     return None
 
 
-def _comfy_switch_arm(value):
-    selected = _lora_switch_value(value)
-    if selected is not None:
-        return "on_true" if selected else "on_false"
-    return None
+def _expression_node(kind, inputs):
+    return "mathexpression" in kind or ("expression" in inputs and "values.a" in inputs)
+
+
+def _resolution_node(kind, inputs):
+    return "resolutionselector" in kind or ("aspect_ratio" in inputs and "megapixels" in inputs)
+
+
+_BOOLEAN_NODES = ("primitiveboolean", "boolconstant", "easyboolean")
+_PRIMITIVE_NODES = ("primitivefloat", "primitiveint", "primitivestring", "primitivestringmultiline")
 
 
 def _prompt_scalar_reader(nodes):
-    """求出已知常量节点及其连线的值，不调用任何 ComfyUI 或自定义节点代码。"""
-    cache = {}
+    """按 (节点, 输出槽) 求已知常量。不执行插件，未知值与 False、0 分开处理。"""
+    cache, visiting = {}, set()
+
+    def evaluate(node, slot, read):
+        kind, inputs = _ct_key(node), _inp(node)
+        if kind in _BOOLEAN_NODES:
+            if slot == 0:
+                flag = next((inputs[k] for k in ("value", "boolean", "bool") if k in inputs), None)
+                return _lora_switch_value(read(flag))
+        elif kind in _PRIMITIVE_NODES:
+            if slot == 0:
+                # 旧版 PrimitiveInt 的零值常写在 Number，不能用 or 取兜底。
+                names = ("value", "Number", "number", "int", "float", "string", "text")
+                return read(next((inputs[k] for k in names if k in inputs), None))
+        elif _expression_node(kind, inputs):
+            # 只有 ComfyMathExpression 定义了这三种输出。第三方表达式沿用原求值结果。
+            if kind == "comfymathexpression" and slot > 2:
+                return None
+            number = _prompt_math(inputs.get("expression"),
+                                  lambda name: read(inputs.get("values." + name)))
+            if number is not None and kind == "comfymathexpression":
+                return (float, int, bool)[slot](number)
+            return number
+        elif _resolution_node(kind, inputs):
+            wh = _resolution_selector_size(read, inputs)
+            return wh[slot] if wh and slot in (0, 1) else None
+        elif slot == 0 and (arm := _switch_selected_key(node, read)):
+            return read(inputs[arm])
+        return None
+
+    def resolve(value, depth):
+        if not _prompt_link(value):
+            if type(value) in (int, str, bool) or (type(value) is float and math.isfinite(value)):
+                return value, 0
+            return None, 0
+        key = tuple(value)
+        if depth >= _RESOLVE_MAX_DEPTH or key in visiting:
+            return None, _RESOLVE_MAX_DEPTH + 1
+        if key in cache:
+            result, height = cache[key]
+            return (result if depth + height <= _RESOLVE_MAX_DEPTH else None), height
+        node = nodes.get(value[0])
+        if not isinstance(node, dict) or not _node_executes(node):
+            return None, 0
+
+        # 缓存命中也要计入连线深度。深路径超限不能污染同一节点的浅路径。
+        height = 1
+
+        def read_child(link):
+            nonlocal height
+            result, used = resolve(link, depth + 1)
+            height = max(height, 1 + used)
+            return result
+
+        visiting.add(key)
+        try:
+            result = evaluate(node, value[1], read_child)
+        finally:
+            visiting.remove(key)
+        if depth + height > _RESOLVE_MAX_DEPTH:
+            return None, height
+        cache[key] = result, height
+        return result, height
 
     def read(value, depth=0):
-        if not _prompt_link(value):
-            return value if type(value) in (int, float, str, bool) else None
-        if depth >= _RESOLVE_MAX_DEPTH:
-            return None
-        node_id, slot = value
-        key = (node_id, slot, depth)
-        if key in cache:
-            return cache[key]
-        node = nodes.get(node_id)
-        if not isinstance(node, dict) or not _node_executes(node):
-            return None
-        kind, inputs = _ct_key(node), _inp(node)
-        result = None
-        if kind in ("primitiveboolean", "primitivefloat", "primitiveint") and slot == 0:
-            result = read(inputs.get("value"), depth + 1)
-        elif kind == "comfyswitchnode" and slot == 0:
-            arm = _comfy_switch_arm(read(inputs.get("switch"), depth + 1))
-            if arm:
-                result = read(inputs.get(arm), depth + 1)
-        elif kind == "comfymathexpression" and slot < 3:
-            number = _prompt_math(inputs.get("expression"),
-                                  lambda name: read(inputs.get("values." + name), depth + 1))
-            if number is not None:
-                result = (float, int, bool)[slot](number)
-        cache[key] = result
-        return result
+        return resolve(value, depth)[0]
 
     return read
 
@@ -4303,19 +4253,14 @@ def _prompt_sampling_paths(nodes, sampler_ids, read_scalar):
         if kind in ("saveimage", "saveanimatedpng", "saveanimatedwebp", "josiamediasave",
                     "savevideo", "vhsvideocombine"):
             outputs[node_id] = links.get("video") or links.get("latents") or _pixel_input_ref(node)
-        if kind == "comfyswitchnode":
-            arm = _comfy_switch_arm(read_scalar(inputs.get("switch")))
-            if arm:
-                links.pop("on_false" if arm == "on_true" else "on_true", None)
-            else:
-                unresolved[node_id] = (links.get("on_false"), links.get("on_true"))
-        elif (arm := _switch_selected_input(node)) is not None:
+        arm = _switch_selected_key(node, read_scalar)
+        if arm:
             links = {name: ref for name, ref in links.items()
-                     if name == arm or not name.startswith("input")}
-        elif "switch" in kind:
-            arms = tuple(links.get(name) for name in inputs if re.fullmatch(r"input\d+", name))
-            if len(arms) > 1:
-                unresolved[node_id] = arms
+                     if name == arm or not _is_branch_key(name)}
+        elif arm == "":
+            # 未知开关两边只作为候选采样链保留。字段回溯会拒绝任何未确认的连线。
+            arms = _BRANCH_NAMES if any(k in inputs for k in _BRANCH_NAMES) else inputs
+            unresolved[node_id] = tuple(links.get(k) for k in arms if _is_branch_key(k))
         upstream[node_id] = tuple(links.values())
 
     def reachable(start):
@@ -4391,6 +4336,7 @@ def parse_comfy_prompt(obj: dict) -> dict:
     # 只有运行时才知道」时标成 uncertain（界面显示「候选采样节点」），而不是硬选一个。
     read_scalar = _prompt_scalar_reader(obj)
     available, upstream, uncertain = _prompt_sampling_paths(obj, sampler_ids, read_scalar)
+    unresolved_fields = set()
     obj = {nid: node for nid, node in obj.items() if nid in available}
     active = list(obj.values())
     # ⚠️ `_live` 必须保留：下面 ks 的兜底（B05 回归的修法）要用它。PR#9 那套没有兜底，
@@ -4452,6 +4398,12 @@ def parse_comfy_prompt(obj: dict) -> dict:
     if ks is None:
         return s
 
+    def selected_edge(node, key, *fields):
+        arm = _switch_selected_key(node, read_scalar)
+        if arm == "":
+            unresolved_fields.update(fields)
+        return arm is None or arm == key
+
     def resolve_str(v, key="", depth=0):
         """名称类输入（sampler_name/scheduler）可能是连线引用，沿连线取真实字符串。
 
@@ -4472,7 +4424,10 @@ def parse_comfy_prompt(obj: dict) -> dict:
         if not isinstance(up, dict):
             return None
         uinp = _inp(up)
-        _sk = _switch_selected_key(up, obj)
+        _sk = _switch_selected_key(up, read_scalar)
+        if _sk == "" or (_ct_key(up) == "comfyswitchnode" and not (_prompt_link(v) and v[1] == 0)):
+            unresolved_fields.add("sampler" if key == "sampler_name" else key)
+            return None
         if _sk:
             # 开关是语义直通（不是数据流兜底），沿选中那一路继续取名字 ——
             # sampler_name / scheduler 挂在两档开关后面的工作流不少。
@@ -4519,26 +4474,23 @@ def parse_comfy_prompt(obj: dict) -> dict:
         up = obj.get(v[0])
         if not isinstance(up, dict):
             return None
-        _ukt = _ct_key(up)
-        _uinp = _inp(up)
-        if ("mathexpression" in _ukt or "resolutionselector" in _ukt
-                or ("expression" in _uinp and "values.a" in _uinp)):
-            # 数值不是字面量，而是运行时算出来的（Krea 的尺寸链、拆步数窗口）。
-            # 只对这两类语义明确的节点求值；求不出来就当没读到，不再往下兜底 ——
-            # 兜底会跟到源节点把「步数」读成别的数字。
-            _c = _const_of(obj, v, depth + 1)
-            if isinstance(_c, (int, float)) and not isinstance(_c, bool):
-                return int(_c) if float(_c).is_integer() else _c
+        kind, uinp = _ct_key(up), _inp(up)
+        if (_expression_node(kind, uinp) or _resolution_node(kind, uinp)
+                or kind in _BOOLEAN_NODES or kind in _PRIMITIVE_NODES):
+            number = read_scalar(v, depth)
+            if type(number) in (int, float):
+                return resolve_num(number, keys, depth + 1)
+            if keys[0] in _SAMPLER_FIELDS:
+                unresolved_fields.add(keys[0])
             return None
-        _sk = _switch_selected_key(up, obj)
+        _sk = _switch_selected_key(up, read_scalar)
+        if _sk == "" or (kind == "comfyswitchnode" and not (_prompt_link(v) and v[1] == 0)):
+            unresolved_fields.add(keys[0])
+            return None
         if _sk:
             # 直通开关对数值也只是一次搬运（steps ← 开关 ← 快速/质量两档 PrimitiveInt）。
             # 旧逻辑只看 keys，遇到开关就断链 ⇒ steps / cfg 静默丢失（2026-12-11 样图）。
-            return resolve_num(_inp(up).get(_sk), keys, depth + 1)
-        uinp = _inp(up)
-        if _ct_key(up) in ("comfyswitchnode", "comfymathexpression"):
-            number = read_scalar(v)
-            return resolve_num(number, keys, depth + 1)
+            return resolve_num(uinp.get(_sk), keys, depth + 1)
         if len(v) == 2 and type(v[1]) is int and (
                 "ksamplerconfig" in _ct_key(up) or {"steps_total", "refiner_step"} <= uinp.keys()):
             outputs = ("steps_total", "refiner_step", "cfg")
@@ -4704,7 +4656,7 @@ def parse_comfy_prompt(obj: dict) -> dict:
         return [k for k in _inp(n)
                 if k.startswith("negative") or k == "neg_prompt"]
 
-    def cond_entry(side):
+    def cond_source(side):
         """该侧条件链路的起点节点 id。
 
         标准 KSampler：inputs.positive / inputs.negative；
@@ -4732,6 +4684,23 @@ def parse_comfy_prompt(obj: dict) -> dict:
                 return c[0]
         return None
 
+    def cond_entry(side):
+        # 开关后面可能是同一编码器的正负两个输出。取最后一条已选的边，
+        # 让后面的 negative_prompt 专属字段规则仍然适用。
+        nid = cond_source(side)
+        seen = set()
+        while nid in obj and nid not in seen:
+            seen.add(nid)
+            arm = _switch_selected_key(obj[nid], read_scalar)
+            link = _inp(obj[nid]).get(arm) if arm else None
+            if not _prompt_link(link):
+                break
+            nid = link[0]
+            if nid in seen or nid not in obj:
+                unresolved_fields.add(side)
+                return None
+        return nid
+
     def collect_texts(start_key):
         side = start_key                 # "positive" / "negative"
         other = "negative" if side == "positive" else "positive"
@@ -4755,8 +4724,7 @@ def parse_comfy_prompt(obj: dict) -> dict:
         def _ref_selected(n, k):
             # 直通开关只走 select 指向的那一路：同时接着 A/B 两条提示词分支时，
             # 全走会把 A+B 拼成本侧正文（本侧其实只用了其中一条）。
-            sel = _switch_selected_input(n)
-            if sel is not None and sel != k:
+            if not selected_edge(n, k, side):
                 return False
             # 中文编号文本槽的 `启用N=False` ⇒ 这一路没参与拼接，别顺着它收文本
             # （ZML_SelectTextV2 的 文本4/文本5 常留着旧连线但被关掉）。
@@ -4767,7 +4735,7 @@ def parse_comfy_prompt(obj: dict) -> dict:
             for k, v in _inp(n).items():
                 if k in ("model", "clip", other):
                     continue
-                if _is_non_prompt_key(k):
+                if _is_non_prompt_key(k) or not _ref_selected(n, k):
                     continue
                 if isinstance(v, list) and len(v) == 2 and isinstance(v[0], str):
                     return True
@@ -4775,6 +4743,18 @@ def parse_comfy_prompt(obj: dict) -> dict:
         def visit(n):
             ct = _ct_key(n)
             i2 = _inp(n)
+            arm = _switch_selected_key(n, read_scalar)
+            if arm == "":
+                unresolved_fields.add(side)
+                return
+            if arm:
+                value = i2[arm]
+                if isinstance(value, str) and value.strip():
+                    txt, tags = _split_lora_tags(value.strip())
+                    tag_loras.extend(tags)
+                    if txt:
+                        texts.append(txt)
+                return
             if _is_gen_node(n):
                 # 反推 / 打标 / 图像理解节点：整体不收。
                 # `_prune_node` 只挡住「继续向上回溯」，而 `_walk_nodes` 是**先 visit 再
@@ -4977,9 +4957,9 @@ def parse_comfy_prompt(obj: dict) -> dict:
     # 标签），比连线能凑出来的那半截权威；为空则完全不动（不覆盖更准的连线结果）。
     # 先算「条件链路上能走到的节点」，只在那批节点里找快照 —— 工作流里留着没接线的旧
     # 采样节点是常态，不设这道闸就会把废图的提示词贴到当前图上。
-    _reach = set()
-    _pos_reach = set()                     # 正向侧单留一份：base_prompt 只认正侧（见下方兜底）
+    _pos_reach, _neg_reach = set(), set()
     for _side in ("positive", "negative"):
+        _reach = _pos_reach if _side == "positive" else _neg_reach
         _e = cond_entry(_side)
         if _e is None:
             continue
@@ -4989,17 +4969,18 @@ def parse_comfy_prompt(obj: dict) -> dict:
             if not _nid or _nid in _reach or _nid not in obj:
                 continue
             _reach.add(_nid)
-            if _side == "positive":
-                _pos_reach.add(_nid)
             _nn = obj[_nid]
             if not isinstance(_nn, dict):
                 continue
+            arm = _switch_selected_key(_nn, read_scalar)
             for _k2, _v2 in _inp(_nn).items():
-                if _k2 in ("model", "clip"):
+                if (_k2 in ("model", "clip", "negative" if _side == "positive" else "positive")
+                        or (arm is not None and _k2 != arm)
+                        or not _slot_enabled(_inp(_nn), _k2)):
                     continue
                 if isinstance(_v2, list) and len(_v2) == 2 and isinstance(_v2[0], str):
                     _stack.append(_v2[0])
-    _snap = _prompt_snapshot(obj, _reach)
+    _snap = _prompt_snapshot(obj, _pos_reach)
     if _snap:
         _p = _snap.get("positive_full") or _snap.get("positive") or ""
         if isinstance(_p, str) and _p.strip():
@@ -5021,7 +5002,9 @@ def parse_comfy_prompt(obj: dict) -> dict:
                 s["positive"] = "\n".join(_keep + [_p]) if _keep else _p
                 if "positive" in _empty_sides:
                     _empty_sides.remove("positive")
-        _n2 = _snap.get("negative")
+    _neg_snap = _prompt_snapshot(obj, _neg_reach)
+    if _neg_snap or (_snap and not _neg_reach):
+        _n2 = (_neg_snap or _snap).get("negative")
         if isinstance(_n2, str) and _n2.strip():
             s["negative"] = _n2.strip()
             if "negative" in _empty_sides:
@@ -5104,57 +5087,8 @@ def parse_comfy_prompt(obj: dict) -> dict:
                 # 界面据此把「正向提示词」的头衔从断言改成「这只是文件里那一段」
                 s["positive_partial"] = True
 
-    def _switch_pick(n):
-        """`on_true` / `on_false` 型开关当前**静态**选中的那一路 → 'on_true'/'on_false'。
-
-        ComfySwitchNode 这类节点（KJNodes 等）用一个布尔输入 `switch` 决定走哪一路，
-        取值常常也是一条连线（指向 PrimitiveBoolean）。能静态解出来就只走那一路 ——
-        否则两条分支会被一起走：实测 414456A5… 有四处这样的开关，两条臂上各挂着一份
-        模型与 LoRA（基础/微调、快速模式、原版配方/官方加速），不剪枝就会读到
-        「这张图没用过的 LoRA」和「没用过的底模」。
-        解不出来（运行时才知道 / 没有这两个输入口）返回 None，表示不替它做选择。
-        """
-        i2 = _inp(n)
-        if "on_true" not in i2 or "on_false" not in i2:
-            return None
-        if _ct_key(n) == "comfyswitchnode":
-            return _comfy_switch_arm(read_scalar(i2.get("switch")))
-        v = i2.get("switch")
-        for _ in range(8):                    # 沿连线取字面量，带防环上限
-            if isinstance(v, bool):
-                return "on_true" if v else "on_false"
-            if isinstance(v, (int, float)):
-                return "on_true" if v else "on_false"
-            if isinstance(v, str):
-                low = v.strip().lower()
-                if low in ("true", "1", "yes", "on"):
-                    return "on_true"
-                if low in ("false", "0", "no", "off"):
-                    return "on_false"
-                return None
-            if isinstance(v, list) and v and isinstance(v[0], str):
-                up = obj.get(v[0])
-                if not isinstance(up, dict):
-                    return None
-                ui = _inp(up)
-                nxt = None
-                for _nk in ("value", "boolean", "bool"):
-                    if ui.get(_nk) is not None:
-                        nxt = ui[_nk]
-                        break
-                if nxt is None or nxt is v:
-                    return None
-                v = nxt
-                continue
-            return None
-        return None
-
     def _model_ref_filter(n, k):
-        """model 链回溯时，开关只走静态选中的那一臂。"""
-        pick = _switch_pick(n)
-        if pick is None:
-            return True
-        return k == pick
+        return selected_edge(n, k, "model", "loras")
 
     def _sampler_model_ref(node):
         inputs = _inp(node)
@@ -5372,7 +5306,9 @@ def parse_comfy_prompt(obj: dict) -> dict:
             return None
         w = resolve_num(inputs.get("width"), ("width", "value"))
         h = resolve_num(inputs.get("height"), ("height", "value"))
-        return (w, h) if isinstance(w, int) and isinstance(h, int) else resolution
+        if type(w) is int and type(h) is int and 0 < w <= 2**31 and 0 < h <= 2**31:
+            return w, h
+        return resolution
 
     def resize_number(value):
         return resolve_num(value, ("scale_by", "value", "float", "int"))
@@ -5386,20 +5322,16 @@ def parse_comfy_prompt(obj: dict) -> dict:
             if size is not None:
                 sizes.append(size)
 
-        _walk_nodes(_lat_ref, obj, visit_l)
+        _walk_nodes(_lat_ref, obj, visit_l,
+                    ref_filter=lambda n, k: selected_edge(n, k, "size"))
         if sizes:
             _w0, _h0 = sizes[0]
             s["size"] = f"{_w0} x {_h0}"
             last_sampler = (ordered_ids[-1] if ordered_ids else _node_id_of(obj, ks)) if unique_order else None
             _out, _exact = _latent_scale_size(obj, last_sampler, latent_source_size,
-                                             resize_number)
-            # 跨过算不出的解码节点时，结果可能只是「把 scale_by 连乘了一遍」
-            # （实测 1888×1056 的链算成 623×348，而成品是 2488×1392）。
-            # 只有这种**估算**才需要量级把关；精确算出来的不卡 —— 固定宽高的
-            # 放大（768 → 1920，2.5×）和多段累乘（1.5×2 = 3×）都是正常用法，
-            # 一刀切会把它们全误杀（output_size_check B5 / B6）。
-            if _out and _w0 and not _exact and not (0.5 <= _out[0] / max(1, _w0) <= 2.0):
-                _out = None
+                                             resize_number, read_scalar)
+            s["size_out_exact"] = _exact
+            # 显式指定单边尺寸时也可能放大数倍，不能用固定的倍率区间判定真伪。
             if _out and _out != (_w0, _h0):
                 s["size_out"] = f"{_out[0]} x {_out[1]}"
     if not s.get("size"):                        # 兜底：节点直接给了宽高（可能是连线引用）
@@ -5410,7 +5342,8 @@ def parse_comfy_prompt(obj: dict) -> dict:
     if s.get("models"):
         stage_ids = [_node_id_of(obj, node) for _, node in _seq]
         try:
-            _st_sz, _st_bad = _pixel_path_sizes(obj, stage_ids, latent_source_size, resize_number)
+            _st_sz, _st_bad = _pixel_path_sizes(obj, stage_ids, latent_source_size, resize_number,
+                                               read_scalar)
         except Exception:
             _st_sz, _st_bad = {}, set()          # 尺寸是附加信息，读不到不能拖垮整条解析
         for _e, stage_id in zip(s["models"], stage_ids):
@@ -5432,7 +5365,7 @@ def parse_comfy_prompt(obj: dict) -> dict:
                 if isinstance(_x, (int, float)) and not isinstance(_x, bool):
                     _gv["guidance"] = round(float(_x), 4)
 
-        _walk_nodes(_cp_pos, obj, _visit_g)
+        _walk_nodes(_cp_pos, obj, _visit_g, ref_filter=selected_edge)
         if "guidance" in _gv:
             s["guidance"] = _gv["guidance"]
     # clip_skip 全图扫一遍就够：CLIPSetLastLayer 是专用节点，一张图通常只有一个，
@@ -5464,6 +5397,18 @@ def parse_comfy_prompt(obj: dict) -> dict:
                 _miss.append(_n)
         if _miss:
             s["_warn"] = ["部分参数经多层连线传递，未能读取：" + "、".join(_miss)]
+    if uncertain:
+        # 候选采样器仍列在 models 中；模板与索引不能把恰好排第一的候选当成执行结果。
+        unresolved_fields.update(k for k in ("model", "loras", "positive", "negative", "size")
+                                 if k in s or k in _empty_sides)
+    if unresolved_fields:
+        for key in unresolved_fields:
+            s.pop(key, None)
+        if "size" in unresolved_fields:
+            s.pop("size_out", None)
+            s.pop("size_out_exact", None)
+        _empty_sides = [side for side in _empty_sides if side not in unresolved_fields]
+        s["_unresolved"] = sorted(unresolved_fields)
     if _empty_sides:
         s["_empty"] = _empty_sides
     # 收尾护栏（2026-11-27）：采样器 / 调度器与正文撞成同一段文本，必是取错。
@@ -6538,6 +6483,11 @@ def _apply_parsed(tpl: dict, parsed: dict) -> dict:
 
     def recorded(name):
         return name in rep["applied"] or any(s["name"] == name for s in rep["skipped"])
+
+    labels = {**_SAMPLER_FIELDS, "model": "模型", "loras": "LoRA", "size": "出图尺寸",
+              "positive": "正向提示词", "negative": "负向提示词", "guidance": "Guidance"}
+    for key in parsed.get("_unresolved", ()):
+        skip(labels.get(key, key), "图片中的分支或参数值无法确定，已保留模板原值")
 
     nodes = _template_nodes(tpl)
     if nodes is None:
@@ -8173,7 +8123,7 @@ def thumb_for(p: Path, size: int = 320):
 
 IDX_FILE = DATA_DIR / "prompt_index.json"
 IDX_IMG_EXTS = (".png", ".jpg", ".jpeg", ".webp")   # 参与提示词索引的格式
-PARSER_VER = 33         # 同名 LoRA 取生效强度 + 绝对宽高重置「未知倍率」：重建旧索引。
+PARSER_VER = 34         # 开关选路、表达式输出槽与等比缩放修正，重建旧索引。
 # 33（2026-12-11）：合并后两处解析语义修正，都必须重建索引。
 #   ① LoRA 按文件名去重时，冲击碰撞留下**在生效**的强度 —— 同一个文件挂在两个
 #      加载器上（0.6 与 0）时，早先留下先撞到的 0，界面把生效的 LoRA 显示成已关掉。

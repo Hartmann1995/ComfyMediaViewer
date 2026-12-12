@@ -24,13 +24,29 @@ function metaViewer() {
     "function esc(s)", "/* ---------------- 缩放"), context);
   return {
     needSplit:context.metaNeedStageSplit,
-    render:(name, parsed)=>{
+    render:(name, parsed, IHDR)=>{
       skin = name;
-      context.renderMeta({parsed}, {type:"image", size:10, mtime:0});
+      context.renderMeta({parsed, meta:{IHDR}}, {type:"image", size:10, mtime:0});
       return meta.innerHTML;
     },
   };
 }
+
+test("both skins distinguish workflow estimates, pixel dimensions and conflicts", () => {
+  const {render} = metaViewer();
+  const estimated = {size:"512 x 512", size_out:"256 x 256", size_out_exact:false};
+  for (const skin of ["darkroom","classic"]) {
+    assert.match(render(skin, estimated), />估算<\/span>/);
+    assert.match(render(skin, estimated, "256×256"), />文件<\/span>/);
+    for (const size_out_exact of [true,false]) {
+      const html = render(skin, {...estimated, size_out_exact}, "1024×1024");
+      assert.match(html, /data-cp="512 x 512 → 1024×1024"/);
+      assert.match(html, />文件 · 推算 256 x 256<\/span>/);
+    }
+    const exact = render(skin, {...estimated, size_out_exact:true}, "256x256");
+    assert.doesNotMatch(exact, /sz-est|sz-src/);
+  }
+});
 
 test("sampling panel splits distinct windows, sizes and partially missing stage data", () => {
   const {needSplit, render} = metaViewer();

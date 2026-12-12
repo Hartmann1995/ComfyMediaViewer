@@ -73,6 +73,14 @@ tests/*
 !tests/test_cmv_templates.py
 !tests/test_cmv_security_and_parsers.py
 !tests/test_cmv_frontend.cjs
+!tests/test_cmv_search.py
+!tests/test_cmv_parser_regression.py
+!tests/acceptance/
+tests/acceptance/*
+!tests/acceptance/verify.py
+!tests/acceptance/checks/
+tests/acceptance/checks/*
+!tests/acceptance/checks/*.py
 tools/
 _review/
 
