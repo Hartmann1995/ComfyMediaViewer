@@ -8,13 +8,15 @@ async function loadFavView(){
      不加这一句的实际后果：用户在「切目录」后立刻点收藏夹，慢的 /api/fav_view
      后到 ⇒ 刚切到的目录被收藏夹列表盖掉，而面包屑与路径框仍显示目录态
      （界面自相矛盾，看起来像「点了没反应」或「目录里显示了别的图」）。 */
+  cancelPromptSearch();
   const tok=++viewGen;
   const cat=S.filters.favcat||"*";       // H2（2026-10-07）：状态来自 S.filters（原 `#favcat` 已删）
   const j=await api("/api/fav_view?cat="+encodeURIComponent(cat==="*"?"":cat))
     .catch(e=>({error:e.message}));
   if(tok!==viewGen) return;                  // 期间已切到别的视图 ⇒ 本次结果作废
   if(j.error){ toast(j.error,"err"); return; }
-  favMode=true; S.metaMap=null; resetMetaFilters();
+  favMode=true; libMode=""; S.metaMap=null; resetMetaFilters();
+  $("#wfClass").style.display="none"; $("#markState").style.display="none";
   if(tagFilterActive || TAG_FILTER.length || TAG_EXCLUDE.length){   // 收藏夹视图与标签筛选不叠加
     TAG_FILTER=[]; TAG_EXCLUDE=[]; tagFilterActive=false; S.tagView=null;
     renderTagNav();
@@ -42,7 +44,8 @@ $("#btnDupes").onclick=()=>{
      内容一长就随 .bbd 滚出视口 —— 用户正滚在组列表中间时，想全局删除只能先滚回顶部。
      底栏只把这两个入口摘出来；筛选（含子文件夹 / 扫描范围）与保留策略仍留在顶部操作行，
      它们本来就只在扫描时需要。 */
-  const dlg=bigDialog("重复图片检测",{foot:true});
+  let expiryTimer;
+  const dlg=bigDialog("重复图片检测",{foot:true,onClose:()=>clearTimeout(expiryTimer)});
   /* 2026-11-15：扫描范围改成可选。此前后端把预算写死 3000 张，而这个库有 1.2 万张 ——
      「没有重复图」其实是「前 3000 张里没有」。全库模式靠后端 8 线程 + 哈希缓存支撑，
      首次约一两分钟、之后只对新图重算。选择记进偏好，免得每次都要重选。 */
@@ -62,26 +65,29 @@ $("#btnDupes").onclick=()=>{
     +'<button id="dKeepNew" data-tip="每组完全重复图只保留最新的一张">保留最新</button>'
     +'<button id="dKeepBig" data-tip="每组完全重复图只保留最大的一张">保留最大</button></div>'
     +'<div id="dBody"><div style="color:var(--tx2)">完全重复的文件默认保留最新一张，'
-    +`相似图片默认全部保留。点缩略图可调整保留项，删除的图片移入${delShort()}。</div></div>`;
+    +'相似图片默认全部保留。点缩略图可调整保留项。查重清理仅移入应用内回收站。</div></div>';
   /* 底栏：左说明 + 右危险操作。按钮文案与禁用态由 paintDel() 按当前待删数实时改写 ——
      原来固定写「删除全部组的未勾选项」，要删几张得等确认弹窗才知道。 */
   dlg.foot.innerHTML='<span class="bfs" id="dStat"></span>'
     +'<button class="danger-solid bfx" id="dDelAll" hidden disabled></button>';
   const body=dlg.body.querySelector("#dBody");
   const stat=dlg.foot.querySelector("#dStat"), delBtn=dlg.foot.querySelector("#dDelAll");
-  let groups=[];
-  /* 待删数**只统计「完全重复」组**：近似组里可能挂着不同曝光 / 不同裁剪的不同图，
-     一键删除从不碰它们（见 #dDelAll 的 B6-5 注释）。数字若把近似组算进去，
-     就会出现「按钮写着删 12 张、实际只删 8 张」的对不上。 */
+  let groups=[], scanId="", scanRoot="", scanPath="", busy=false, expires=0;
+  const go=dlg.body.querySelector("#dGo");
+  const current=()=>scanId && !busy && Date.now()<expires && S.root===scanRoot
+    && (S.path||S.root)===scanPath && dlg.mask.isConnected;
+  const usable=g=>!g.stale && g.group_id && g.items.every(it=>it.item_id);
+  const missingKeeper=g=>g.exact && !g.items.some(it=>it.keep);
+  /* 相似组只能逐组确认，底栏计数只统计仍可提交的完全重复组。 */
   const pendingN=()=>{
     let n=0;
-    for(const g of groups) if(g.exact) for(const it of g.items) if(!it.keep) n++;
+    for(const g of groups) if(g.exact && usable(g)) for(const it of g.items) if(!it.keep) n++;
     return n;
   };
   const paintDel=()=>{
     const n=pendingN(), nearN=groups.length-groups.filter(g=>g.exact).length;
     delBtn.hidden=!groups.length;
-    delBtn.disabled=!n;
+    delBtn.disabled=!current() || !n || groups.some(g=>usable(g) && missingKeeper(g));
     /* 全是近似组时不能只写「没有可删除的项」—— 那看起来像「没什么可删」，
        实际是「有组但必须逐组确认」。两种情况分开说。 */
     delBtn.textContent=n ? `删除 ${n} 张未勾选`
@@ -104,17 +110,23 @@ $("#btnDupes").onclick=()=>{
         +`<button class="dDel danger-solid" style="margin-left:auto;font-size:calc(12px*var(--fsx));padding:3px 10px">删除未勾选</button>`;
       gd.appendChild(hd);
       const groupDelete=hd.querySelector(".dDel");
-      const paintGroupDelete=()=>{ groupDelete.disabled=g.items.every(it=>it.keep); };
+      const paintGroupDelete=()=>{
+        groupDelete.disabled=!current() || !usable(g) || missingKeeper(g) || g.items.every(it=>it.keep);
+        groupDelete.textContent=(!current() || !usable(g)) ? "请重新扫描" :
+          missingKeeper(g) ? "至少保留一张" : "删除未勾选";
+      };
       paintGroupDelete();
       const imgs=document.createElement("div"); imgs.className="dupImgs";
       for(const it of g.items){
         const d=document.createElement("div"); d.className="dupItem"+(it.keep?" keep":"");
-        d.innerHTML=`<img src="${thumbURL(it)}" `
+        const preview=thumbURL(it)+(scanId?"&dupe="+encodeURIComponent(scanId):"");
+        d.innerHTML=`<img src="${preview}" `
           +`onerror="this.onerror=null;this.style.visibility='hidden';this.style.background='var(--sunken)'">`
           +`<div class="dn" data-tip="${esc(it.name)}">${esc(it.name)}</div>`
           +`<div class="dc">${it.keep?ico("check")+" 保留":"点击保留"}</div>`;
         /* 点缩略图只翻转 keep，不走 render（重建 DOM 会让缩略图重新加载）；
            但底栏的待删数必须跟着变，否则「删 N 张」会停在点击前的数字。 */
+        d.inert=!current() || !usable(g);
         d.onclick=()=>{ it.keep=!it.keep; d.classList.toggle("keep",it.keep);
           const dc=d.querySelector(".dc");
           if(dc) dc.innerHTML=it.keep ? ico("check")+" 保留" : "点击保留";
@@ -122,50 +134,71 @@ $("#btnDupes").onclick=()=>{
         imgs.appendChild(d);
       }
       gd.appendChild(imgs);
-      /* P1-7：这是**删除入口**，此前是全弹窗里唯一不二次确认的一个 ——
-         误点一次就把这一组未勾选的图全删了（同文件的「删除全部组的未勾选项」
-         「彻底删除」「全部还原」「清空回收站」都问了）。补上，文案与它们同口径。 */
-      groupDelete.onclick=()=>{
-        const paths=g.items.filter(x=>!x.keep).map(x=>x.path);
-        if(!paths.length){ toast("该组没有未勾选的项","err"); return; }
-        confirmDialog("删除未勾选的图片",
-          `将删除本组 ${paths.length} 张未勾选的图（移入${delTipWhere()}）。`, ()=>delPaths(paths));
-      };
+      groupDelete.onclick=()=>confirmGroups([g], !g.exact);
       body.appendChild(gd);
     }
     paintDel();
   };
-  const delPaths=async paths=>{
-    if(!paths.length) return;
-    let ok=0, fb=0; const failed=new Set();
+  const selection=use=>use.map(g=>({group_id:g.group_id,
+    keep:g.items.filter(it=>it.keep).map(it=>it.item_id),
+    remove:g.items.filter(it=>!it.keep).map(it=>it.item_id)}));
+  const confirmGroups=(use,similar)=>{
+    if(!current() || use.some(g=>!usable(g) || missingKeeper(g))){
+      toast("查重结果已失效或没有保留项，请检查并重新扫描","err"); return;
+    }
+    const id=scanId, selected=selection(use);
+    const n=selected.reduce((sum,g)=>sum+g.remove.length,0);
+    if(!n) return;
+    if(n>DELETE_MAX_PATHS){ toast("超过单次删除上限，请分组清理","err"); return; }
+    const text=similar ? "这些文件仅相似，内容不同。请逐张核对。"
+      : `仅处理 ${use.length} 组完全重复图，跳过相似组。`;
+    confirmDialog(similar?"确认清理相似图片":"确认清理完全重复图",
+      text+`将把未勾选的 ${n} 张移入应用内回收站，即使首选项为系统回收站。`,()=>{
+        if(!current() || id!==scanId || JSON.stringify(selected)!==JSON.stringify(selection(use))){
+          toast("查重选择已变化，请重新扫描","err"); return;
+        }
+        delPaths({scan_id:id, request_id:crypto.randomUUID(),
+          kind:similar?"reviewed_similar":"exact",groups:selected});
+      });
+  };
+  const delPaths=async request=>{
+    if(!current()) return;
+    busy=true; go.disabled=true; body.inert=true; paintDel();
+    body.querySelectorAll(".dDel").forEach(button=>{ button.disabled=true; });
+    stat.textContent="正在逐组核实文件并移入应用内回收站…";
     try{
-      const j=await api("/api/delete",{method:"POST",headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({paths})});        // 单请求批量，失败文件保留不假删
-      ok=j.deleted||0;
-      fb=j.fallback||0;                        // 系统回收站不可用、退回应用内回收站的个数
-      for(const p of (j.failed||[])) failed.add(normPath(p));   // 归一化后再比对
-      noteDeleteMeta(j);                     // §6.1：元数据没写回要说出来
-    }catch(e){ for(const p of paths) failed.add(normPath(p)); }
-    const dead=paths.filter(p=>!failed.has(normPath(p))).slice(0, ok);
-    const removed=new Set(dead.map(normPath));
-    purgePaths(dead);
-    // 同一路径可能是相似组的代表，也出现在完全重复组中。
-    for(const g of groups){
-      const lostKeeper=g.exact && g.items.some(it=>it.keep && removed.has(normPath(it.path)));
-      g.items=g.items.filter(it=>!removed.has(normPath(it.path)));
-      for(const it of g.items) if(failed.has(normPath(it.path))) it.keep=true;
-      if(lostKeeper && g.items.length && g.items.every(it=>!it.keep)) g.items[0].keep=true;
+      const j=await api("/api/dupes/delete",{method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify(request)});
+      if(!j.ok || !Array.isArray(j.deleted_paths)) throw new Error("未收到完整清理回执");
+      const dead=j.deleted_paths, removed=new Set(dead.map(normPath));
+      const submitted=new Set(request.groups.map(g=>g.group_id));
+      // 同一路径可能是相似组的代表，也出现在完全重复组中。组成员有变化就不能再用旧凭据。
+      for(const g of groups){
+        if(submitted.has(g.group_id) || g.items.some(it=>removed.has(normPath(it.path)))) g.stale=true;
+        g.items=g.items.filter(it=>!removed.has(normPath(it.path)));
+      }
+      groups=groups.filter(g=>g.items.length>=2);
+      const notes=[];
+      if(j.skipped?.length) notes.push(`${j.skipped.length} 组文件已变化或被占用，整组未删除，请重新扫描`);
+      if(j.failed?.length) notes.push(`${j.failed.length} 组清理失败：${j.failed[0].error}`);
+      if(j.recovery_required?.length){
+        scanId="";
+        notes.push("需要手动核实恢复位置："+j.recovery_required.map(r=>r.path).join("、"));
+      }
+      if(dead.length){
+        purgePaths(dead);
+        toastAction(`已移入应用内回收站 ${dead.length} 张`, "撤销", ()=>undoDelete(dead),"ok");
+      }
+      noteDeleteMeta(j);
+      stat.textContent=[`已移入应用内回收站 ${dead.length} 张`,...notes].join("。");
+      if(notes.length) toastErr("部分查重结果需要核实",notes.join("。"));
+    }catch(e){
+      scanId="";
+      stat.textContent="清理结果待核实，请刷新图库并检查回收站后重新扫描。"+e.message;
+      toast(stat.textContent,"err");
+    }finally{
+      busy=false; go.disabled=false; body.inert=false; render();
     }
-    groups=groups.filter(g=>g.items.length>=2);
-    render();
-    const msg = failed.size ? `已删除 ${ok} 张，失败 ${failed.size} 张`
-                            : `已删除 ${ok} 张（${delDoneMsg()}）`;
-    if(dead.length){
-      // 进了系统回收站的文件没法在应用内还原 → 不给「撤销」按钮，免得点了必然失败
-      if(delIsSystem() && !fb) toast(msg, failed.size?"err":"ok");
-      else toastAction(msg, "撤销", ()=>undoDelete(dead), failed.size?"err":"ok");
-    }
-    else if(failed.size) toast(`删除失败 ${failed.size} 张`,"err");
   };
   /* F7-P1-4（2026-10-17）：扫描防重入 + 世代令牌。此前按钮点完不 disabled、也没有令牌，
      连点 3 次就是 3 个全库感知哈希扫描（9700 张量级每次几十秒，CPU / IO 全打满），
@@ -173,11 +206,22 @@ $("#btnDupes").onclick=()=>{
      界面上的分组与 `#dStat` 的「扫描 N 张」对不上。
      两道令牌各管一件事：`dupTok` 管同弹窗内的新旧顺序，`gv` 快照管「期间切过目录」。 */
   let dupTok=0;
-  dlg.body.querySelector("#dGo").onclick=async()=>{
-    const go=dlg.body.querySelector("#dGo");
+  const invalidate=()=>{
+    scanId="";
+    if(!busy && groups.length){
+      stat.textContent="查重结果已失效，请重新扫描";
+      render();
+    }
+  };
+  const inputs=dlg.body.querySelectorAll("#dScope,#dRec");
+  inputs.forEach(input=>{ input.onchange=invalidate; });
+  go.onclick=async()=>{
     if(go.disabled) return;
     const tok=++dupTok, gv=viewGen;
-    go.disabled=true;
+    clearTimeout(expiryTimer);
+    inputs.forEach(input=>{ input.disabled=true; });
+    go.disabled=true; scanId=""; groups=[]; body.innerHTML=""; paintDel();
+    scanRoot=S.root; scanPath=S.path||S.root;
     const scope=dlg.body.querySelector("#dScope").value;
     const recursive=dlg.body.querySelector("#dRec").checked;
     try{ savePref("mv.dupeScope", scope); }catch(_){}
@@ -186,10 +230,16 @@ $("#btnDupes").onclick=()=>{
       const j=await api("/api/dupes?path="+encodeURIComponent(S.path||S.root)
         +"&rec="+(recursive?"1":"0")
         +"&limit="+encodeURIComponent(scope));
-      if(tok!==dupTok || gv!==viewGen) return;   // 已有更新的一次扫描 / 目录早换了 ⇒ 本次作废
+      if(!dlg.mask.isConnected) return;
+      if(tok!==dupTok || gv!==viewGen){ stat.textContent="目录已变化，请重新扫描"; return; }
+      scanId=j.scan_id||""; expires=Date.now()+(j.expires_in||0)*1000;
+      if(scanId) expiryTimer=setTimeout(invalidate,Math.max(0,expires-Date.now()));
       groups=j.groups.map(g=>({items:g.items.map((it,i)=>({...it,keep:g.exact!==true || i===0})),
-                              exact:g.exact===true, maxdist:g.maxdist}));
+                              group_id:g.group_id, exact:g.exact===true, maxdist:g.maxdist}));
       const notes=[];
+      if(j.preview_only) notes.push("结果过多，仅供预览，请缩小目录后重新扫描");
+      else if(!scanId) notes.push("仅供预览，请在本机更新服务、刷新页面后重新扫描");
+      else if(groups.some(g=>!usable(g))) notes.push("身份无法核实的组仅供预览");
       if(j.scan_limited) notes.push("已达图片扫描上限");
       if(j.groups_limited) notes.push("仅显示前 100 组");
       if(j.skipped_dirs) notes.push(`跳过 ${j.skipped_dirs} 个目录`
@@ -203,15 +253,20 @@ $("#btnDupes").onclick=()=>{
       /* 显隐 / 禁用 / 文案统一由 render → paintDel 负责（同一次重绘里一起更新） */
       render();
     }catch(e){
-      if(tok!==dupTok || gv!==viewGen) return;
-      stat.textContent=""; toast("查重失败："+e.message,"err");
+      if(tok!==dupTok || !dlg.mask.isConnected) return;
+      scanId="";
+      stat.textContent="查重失败，请重新扫描"; toast("查重失败："+e.message,"err");
     }finally{
-      if(tok===dupTok) go.disabled=false;       // 被更新的一次接管时，按钮状态归它管
+      if(tok===dupTok){
+        go.disabled=false;
+        inputs.forEach(input=>{ input.disabled=false; });
+      }
     }
   };
   /* 保留策略仅应用于完全重复的文件。 */
   const keepBy=(key,label)=>{
-    const exactGroups=groups.filter(g=>g.exact);
+    if(!current()) return;
+    const exactGroups=groups.filter(g=>g.exact && usable(g));
     if(!exactGroups.length){ toast("没有完全重复的组","err"); return; }
     for(const g of exactGroups){
       let best=g.items[0];
@@ -223,22 +278,7 @@ $("#btnDupes").onclick=()=>{
   };
   dlg.body.querySelector("#dKeepNew").onclick=()=>keepBy("mtime","保留最新");
   dlg.body.querySelector("#dKeepBig").onclick=()=>keepBy("size","保留最大");
-  delBtn.onclick=()=>{
-    const use=groups.filter(g=>g.exact && g.items.some(it=>!it.keep));
-    const nearN=groups.filter(g=>!g.exact).length;
-    const paths=[];
-    for(const g of use) for(const it of g.items) if(!it.keep) paths.push(it.path);
-    if(!paths.length){
-      toast(nearN ? `只有 ${nearN} 组「相似」需要逐组确认，没有可一键删除的完全重复项`
-                  : "没有未勾选的项","err");
-      return;
-    }
-    const extra=nearN ? `；另有 ${nearN} 组只是「相似」（不保证同一张图），不会一起删，请逐组确认`
-                      : "";
-    confirmDialog("批量删除重复图",
-      `将删除 ${use.length} 组「完全重复」中未勾选的 ${paths.length} 张（移入${delTipWhere()}）`
-      + extra + "。", ()=>delPaths(paths));
-  };
+  delBtn.onclick=()=>confirmGroups(groups.filter(g=>g.exact && usable(g) && g.items.some(it=>!it.keep)),false);
 };
 
 /* ---------------- 元数据筛选面板 ---------------- */
@@ -334,7 +374,7 @@ $("#btnTrash").onclick=async()=>{
       if(box){ box.remove(); }
       const sys=delIsSystem();
       const es=emptyState("回收站是空的",
-        sys ? "当前删除去向是 Windows 回收站，新删除的文件不会出现在这里 —— 要还原请到资源管理器的回收站。"
+        sys ? "普通删除移入 Windows 回收站，请到资源管理器还原。查重清理和系统回收站不可用时的删除仍会出现在这里。"
             : "删除的文件会在这里保留 30 天，可随时还原或彻底删除。",
         ico("trash"));
       es.classList.add("trash-empty");
@@ -577,18 +617,14 @@ $("#btnAR").onclick=()=>{
   else toast("自动刷新已关闭");
 };
 
-/* 静默重载 + **按 path 复位当前项**。
-   复位不是可选项：列表按时间倒序，新图插在最前，而 load() 只换 S.items 不动 S.idx ——
-   S.idx 会原地不动地指向**别人**（大图开着时后果最重：Delete 删掉的是另一张，史上有过此坑）。 */
+/* 静默重载后，统一由 filters.js 在替换列表时按正在展示的路径定位大图。 */
 async function silentReload(msg){
-  const keep=(S.view && S.idx>=0 && S.view[S.idx]) ? S.view[S.idx].path : "";
   /* 位置保持（锚点 + 补齐渲染量）已下沉到 load() 的 silent 分支 ——
      R 键刷新 / 批量后刷新 / 回收站还原都走同一个入口，只在这里修等于只修了一条路。 */
   /* A15（2026-11-05）：**透传 load() 的成败**。load 的 catch 自己吞异常（它负责把
      失败态画进网格），所以「没抛」不等于「成功了」；下游（新图浮窗 join）必须能
      分辨这两者，否则会对着没刷新的列表报「已并入」。 */
   const ok = await load(S.path||S.root, {silent:true});
-  if(!S.solo && keep) keepIdxByPath(keep);
   /* 失败时不再报「已刷新」—— 那是第二条谎报（网格里已经是失败态，底栏却写 done）。 */
   if(msg && ok !== false){ toast(msg); setBotState("done", msg, null, false); }    // V3：底栏状态中枢
   return ok !== false;
@@ -662,9 +698,7 @@ async function mvForceRefresh(opts={}){
       return null;
     }
     lastSig=j.sig; _pollAt=Date.now();          // 前端指纹一并对齐，免得轮询紧接着再刷一遍
-    const keep=(S.view && S.idx>=0 && S.view[S.idx]) ? S.view[S.idx].path : "";
     await load(S.path||S.root, {silent:true});
-    if(keep) keepIdxByPath(keep);
     const n=(typeof j.files==="number") ? j.files : (S.items||[]).length;
     if(typeof loadStats==="function") loadStats();      // 节流位已归零，统计会触发一次增量校验
     /* F3-P2-6（2026-10-19）：这里原来写 `typeof syncSysinfo==="function"` —— 而

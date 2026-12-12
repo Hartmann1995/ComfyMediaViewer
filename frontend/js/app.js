@@ -548,6 +548,7 @@ const API_TIMEOUT_LONG={
   "/api/export_save":180000, "/api/export_copy":180000,
   "/api/cache_clear":300000, "/api/datadir":1800000, "/api/datadir_status":60000,
   "/api/search":180000, "/api/fav_view":180000, "/api/dupes":300000,
+  "/api/dupes/delete":300000,
   "/api/trash_purge":180000, "/api/trash_restore":180000, "/api/nsfw/label":300000
 };
 function _apiTimeoutMs(url){

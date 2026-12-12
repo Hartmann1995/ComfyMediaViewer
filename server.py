@@ -66,6 +66,7 @@ import nsfw as NSFW_ENGINE
 import lora_links
 import root_migration
 import portable_data
+import dupe_files
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 VIDEO_EXTS = {".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi"}
@@ -8068,14 +8069,14 @@ def frontend_file(rel: str):
 _THUMB_WARNED = set()          # §6.1：同一张图只记一次，滚屏/批量时别把日志刷满
 
 
-def thumb_for(p: Path, size: int = 320):
+def thumb_for(p: Path, size: int = 320, *, refresh=False):
     """生成/命中磁盘缓存缩略图，失败返回 None（前端回退到原图）。"""
     if not HAS_PIL or p.suffix.lower() not in IMAGE_EXTS:
         return None
     try:
         key = hashlib.sha1(f"{p}|{p.stat().st_mtime_ns}|{size}".encode("utf-8")).hexdigest()[:20] + ".jpg"
         out = THUMB_DIR / key
-        if out.exists():
+        if not refresh and out.exists():
             return out
         from PIL import ImageOps
         with Image.open(p) as im:
@@ -8440,6 +8441,13 @@ def _idx_entry_fresh(e, st: os.stat_result) -> bool:
     return bool(e) and e.get("mtime_ns") == st.st_mtime_ns and e.get("size") == st.st_size
 
 
+def _forget_index_paths(paths):
+    with IDX_LOCK:
+        for path in paths:
+            IDX["map"].pop(path, None)
+            IDX.setdefault("removed", set()).add(path)
+
+
 def _index_builder(root: str, mygen: int):
     """后台构建/增量校验索引；根目录切换或重建时自行中止。
 
@@ -8472,6 +8480,10 @@ def _index_builder(root: str, mygen: int):
             if IDX_GEN[0] != mygen:              # 读盘期间被重建/换根取代
                 return
             old.update(cached)
+            # 删除发生在读旧缓存之前时，增量扫描也不能把这些路径重新显示出来。
+            removed = IDX.pop("removed", set())
+            for path in removed:
+                old.pop(path, None)
             # 增量校验期间继续沿用旧索引（新表建好再整体替换）：
             # 否则每 30 秒一次的增量校验会短暂清空索引，期间提示词搜索返回 0 条、
             # 左栏「工作流」数量也会掉到 0。
@@ -8612,11 +8624,14 @@ def _index_builder(root: str, mygen: int):
         with IDX_LOCK:
             if IDX_GEN[0] != mygen:
                 return
-        if changed or len(newmap) != len(old):
+        if changed or removed or len(newmap) != len(old):
             _save_idx_cache(newmap, myroot, mygen)
         with IDX_LOCK:
             if IDX_GEN[0] != mygen:              # P1-15：收工前最后一道闸 —— 旧代结果禁止覆盖新索引
                 return
+            # 若删除发生在扫描中，再过滤一次。下轮会在读取缓存时同步排除并重写缓存。
+            for path in IDX.get("removed", ()):
+                newmap.pop(path, None)
             IDX["map"] = newmap                  # 整体替换：期间旧索引一直可用
             IDX["building"] = False
             IDX["built_at"] = time.time()
@@ -10687,15 +10702,24 @@ def load_trash(*, strict: bool = False) -> dict:
 
 
 def save_trash(idx: dict):
+    tmp = None
     try:
         TRASH_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = TRASH_DIR / f"index.{_tmp_tag()}.tmp"
-        tmp.write_text(json.dumps(idx, ensure_ascii=False), "utf-8")
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=TRASH_DIR,
+                                         prefix="index.", suffix=".tmp", delete=False) as out:
+            tmp = Path(out.name)
+            json.dump(idx, out, ensure_ascii=False)
+            out.flush()
+            os.fsync(out.fileno())
         tmp.replace(TRASH_DIR / "index.json")
         return True
     except OSError as ex:
         log(f"[warn] 回收站索引写入失败: {ex}")
         return False
+    finally:
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
 
 
 def _move_trash_file(src: Path, dest: Path):
@@ -10746,7 +10770,7 @@ def _move_trash_file(src: Path, dest: Path):
         raise
 
 
-def _rollback_move(moved: Path, p: Path) -> Path:
+def _rollback_move(moved: Path, p: Path, *, move=None) -> Path:
     """把文件退回原位置，重名时另存并返回实际落点。"""
     p.parent.mkdir(parents=True, exist_ok=True)
     stem, suf = os.path.splitext(p.name)
@@ -10757,7 +10781,7 @@ def _rollback_move(moved: Path, p: Path) -> Path:
             tail = " (恢复)" if i == 1 else f" (恢复{i})"
             dest = p.with_name(stem + tail + suf)
         try:
-            _move_trash_file(moved, dest)
+            (move or _move_trash_file)(moved, dest)
             return dest
         except FileExistsError:
             continue
@@ -10845,6 +10869,43 @@ def _trash_move_chunk(paths, out):
     return batch_error
 
 
+def _commit_trash_meta(keys, entries=None):
+    """普通删除补写快照。查重一次登记整组及快照，失败交给调用方回滚。"""
+    failures = []
+    with _store_lock(TRASH_LOCK, "删除清理"), FAV_LOCK, TAGS_LOCK, MARKS_LOCK:
+        favs, tags, marks = load_favs(), load_tags(), load_marks()
+        tables = (("收藏", favs, save_favs), ("标签", tags, save_tags),
+                  ("标记", marks, lambda m: _save_json(MARKS_FILE, m)))
+        dirty = [row for row in tables if any(path in row[1] for path in keys)]
+        if not dirty and not entries:
+            return failures
+        idx = load_trash(strict=True)
+        if entries:
+            if any(k in idx for k in entries):
+                raise TrashIndexError("回收站编号重复")
+            idx.update(entries)
+        for path, key in keys.items():
+            if not isinstance(idx.get(key), dict) or idx[key].get("orig") != path:
+                raise TrashIndexError("回收站条目已变化，原标注保留")
+            if path in favs:
+                idx[key]["fav"] = favs.pop(path)["cat"]
+            if path in tags:
+                idx[key]["tags"] = tags.pop(path)
+            if path in marks:
+                idx[key]["mark"] = marks.pop(path)["state"]
+        if not save_trash(idx):
+            raise TrashIndexError("回收站索引写入失败，原标注保留")
+        # 此处之后索引已提交，表写入失败必须保留可还原的快照，不能再回滚文件。
+        for name, table, save in dirty:
+            try:
+                if not save(table):
+                    failures.append(name)
+            except Exception as ex:
+                log(f"[trash] {name}清理失败：{ex}")
+                failures.append(name)
+    return failures
+
+
 def _trash_stored_path(key: str, entry: dict = None):
     """按 key 找到回收站里真正落盘的那个文件；找不到返回 None（B6-3）。
 
@@ -10897,7 +10958,7 @@ def _trash_operation_lock():
 
 
 def trash_restore(key: str) -> dict:
-    with _trash_operation_lock():
+    with _MUTATION_LOCK, _trash_operation_lock():
         return _restore_trash_entry(key)
 
 
@@ -12194,8 +12255,149 @@ def _dupe_group(entries, *, exact, maxdist):
     return {"items": items, "exact": exact, "maxdist": maxdist}
 
 
+_DUPE_LOCK = threading.Lock()
+_DUPE_SCANS = {}
+_DUPE_TTL = 15 * 60
+
+
+def _dupe_publish(root, groups, got, hashes, bad):
+    """仅为本机展示的组签发删除凭据。相似图也必须先有可复核的内容摘要。"""
+    saved = {}
+    protected = DATA_DIR.resolve(), SOLO_DIR.resolve()
+    for group in groups:
+        members = {}
+        for item in group["items"]:
+            fp = item["path"]
+            st = got[fp][1]
+            try:
+                path = Path(fp)
+                if (not st.st_ino or st.st_nlink != 1 or path.resolve(strict=True) != path
+                        or not path.is_relative_to(Path(root[0]))
+                        or any(path.is_relative_to(d) for d in protected)):
+                    raise OSError("文件身份不明确或路径不可清理")
+                if fp not in hashes:
+                    hashes[fp] = _dupe_content_hash(fp, st)
+                iid = item["item_id"] = secrets.token_hex(12)
+                members[iid] = path, dupe_files.signature(st), hashes[fp]
+            except (OSError, RuntimeError):
+                bad.add(fp)
+        if len(members) == len(group["items"]):
+            gid = group["group_id"] = secrets.token_hex(12)
+            saved[gid] = group["exact"], members
+
+    with _DUPE_LOCK:
+        if _root_snapshot() != root:
+            return {"error": "图库已变化，请重新扫描"}
+        now = time.monotonic()
+        for sid in list(_DUPE_SCANS):
+            if _DUPE_SCANS[sid]["until"] <= now:
+                del _DUPE_SCANS[sid]
+        # 限制驻留扫描数量与单次凭据体积，超大扫描仍允许查看、缩小目录后重扫。
+        if sum(len(m) for _, m in saved.values()) > 50000:
+            return {"preview_only": True}
+        if len(_DUPE_SCANS) >= 8:
+            del _DUPE_SCANS[next(iter(_DUPE_SCANS))]
+        sid = secrets.token_hex(16)
+        _DUPE_SCANS[sid] = {"root": root, "until": now + _DUPE_TTL,
+                            "groups": saved, "requests": {}}
+        return {"scan_id": sid, "expires_in": _DUPE_TTL}
+
+
+def _dupe_selection(scan, kind, groups):
+    """先验证整份请求，任何一项不合法时不消费凭据、不移动文件。"""
+    if (not isinstance(groups, list) or not 1 <= len(groups) <= 100
+            or kind not in ("exact", "reviewed_similar")
+            or (kind == "reviewed_similar" and len(groups) != 1)):
+        raise ValueError
+    result, paths, identities = [], set(), set()
+    count = 0
+    for group in groups:
+        if not isinstance(group, dict) or set(group) != {"group_id", "keep", "remove"}:
+            raise ValueError
+        gid, keep, remove = group["group_id"], group["keep"], group["remove"]
+        if not isinstance(gid, str) or gid not in scan["groups"]:
+            raise ValueError
+        exact, members = scan["groups"][gid]
+        if (exact != (kind == "exact") or not isinstance(keep, list)
+                or not isinstance(remove, list) or not remove or (exact and not keep)
+                or len(keep) + len(remove) != len(members)
+                or not all(isinstance(i, str) for i in keep + remove)
+                or set(keep + remove) != set(members)
+                or (exact and len({digest for _, _, digest in members.values()}) != 1)):
+            raise ValueError
+        count += len(remove)
+        if count > DELETE_MAX_PATHS:
+            raise ValueError
+        for path, sig, _ in members.values():
+            if path in paths or sig[:2] in identities:
+                raise ValueError
+            paths.add(path)
+            identities.add(sig[:2])
+        result.append((gid, members, remove))
+    return result
+
+
+def _dupe_delete(data):
+    if (not isinstance(data, dict) or set(data) != {"scan_id", "request_id", "kind", "groups"}
+            or not all(isinstance(data[k], str) and 0 < len(data[k]) <= 100
+                       for k in ("scan_id", "request_id", "kind"))):
+        return {"error": "查重请求不完整，请重新扫描"}, 400
+    sid, rid = data["scan_id"], data["request_id"]
+    fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).digest()
+    stale = {"error": "查重结果已失效，请重新扫描"}, 409
+    with _DUPE_LOCK:
+        scan = _DUPE_SCANS.get(sid)
+        if not scan or scan["until"] <= time.monotonic() or scan["root"] != _root_snapshot():
+            return stale
+        if rid in scan["requests"]:
+            prior, response = scan["requests"][rid]
+            if prior != fingerprint:
+                return stale
+            return response or ({"error": "该请求正在处理，结果待核实，请刷新"}, 409)
+        try:
+            selected = _dupe_selection(scan, data["kind"], data["groups"])
+        except ValueError:
+            return {"error": "查重选择无效、已提交或超出上限，请重新扫描"}, 400
+        for gid, _, _ in selected:
+            del scan["groups"][gid]
+        scan["requests"][rid] = fingerprint, None
+
+    result = {"ok": True, "mode": "app", "deleted_paths": [], "skipped": [],
+              "failed": [], "meta_failed": [], "recovery_required": []}
+    try:
+        with _MUTATION_LOCK, _trash_operation_lock():
+            if scan["root"] != _root_snapshot() or scan["until"] <= time.monotonic():
+                return stale
+            for gid, members, remove in selected:
+                recovery = []
+                try:
+                    with dupe_files.stage(members, remove, TRASH_DIR, _rollback_move, recovery) as entries:
+                        keys = {entry["orig"]: key for key, entry in entries.items()}
+                        result["meta_failed"].extend(_commit_trash_meta(keys, entries))
+                    result["deleted_paths"].extend(keys)
+                    _forget_index_paths(keys)
+                except dupe_files.Changed:
+                    if not recovery:
+                        result["skipped"].append({"group_id": gid, "reason": "file_changed"})
+                except (OSError, ValueError, DataLockTimeout) as ex:
+                    result["failed"].append({"group_id": gid, "error": str(ex)})
+                if recovery:
+                    result["recovery_required"].extend(recovery)
+                    log(f"[dupes] 暂停后续清理，需核实恢复位置：{recovery}")
+                    break
+            if result["deleted_paths"]:
+                census_invalidate()
+        result["deleted"] = len(result["deleted_paths"])
+        response = result, 200
+    except DataLockTimeout as ex:
+        response = {"error": str(ex)}, 409
+    with _DUPE_LOCK:
+        scan["requests"][rid] = fingerprint, response
+    return response
+
+
 def find_dupes(path: Path, recursive: bool, limit: int = 3000,
-               near: int = 6) -> dict:
+               near: int = 6, *, snapshot=None) -> dict:
     """用感知哈希筛选候选，用整个文件的 SHA-256 确认完全重复。"""
     cap = limit if limit and limit > 0 else None      # None = 不设上限
     files = []
@@ -12210,6 +12412,7 @@ def find_dupes(path: Path, recursive: bool, limit: int = 3000,
     # 此前只有深度上限 —— junction/符号链接自环会让同一目录反复入栈，
     # limit=3000 的扫描预算被环目录吃满，真正的图反而一张都扫不到。
     visited = {os.path.realpath(str(path))}
+    protected_dirs = {DATA_DIR.resolve(), SOLO_DIR.resolve()}
     while stack and not scan_limited:
         d, lvl = stack.pop()
         try:
@@ -12219,9 +12422,18 @@ def find_dupes(path: Path, recursive: bool, limit: int = 3000,
                 # 排序后再取，至少让「先扫到哪些」是确定的。
                 for e in sorted(it, key=lambda x: (x.name.lower(), x.name)):
                     try:
+                        if e.is_symlink() or (hasattr(e, "is_junction") and e.is_junction()):
+                            if e.is_dir():
+                                skipped_dirs[e.path] = e.path
+                            elif os.path.splitext(e.name)[1].lower() in IMAGE_EXTS:
+                                bad.add(e.path)
+                            continue
                         if e.is_dir():
                             if recursive and not _hid_hit(hid, e.path):
                                 rp = os.path.realpath(e.path)
+                                if Path(rp) in protected_dirs or not Path(rp).is_relative_to(path):
+                                    skipped_dirs[rp] = e.path
+                                    continue
                                 if rp not in visited:
                                     if lvl >= 10:
                                         skipped_dirs.setdefault(rp, e.path)
@@ -12274,6 +12486,7 @@ def find_dupes(path: Path, recursive: bool, limit: int = 3000,
 
     out = []
     similar = {}
+    content_hashes = {}
     for h, entries in buckets.items():
         sizes = {}
         for fp, st in entries:
@@ -12286,6 +12499,7 @@ def find_dupes(path: Path, recursive: bool, limit: int = 3000,
             for fp, st in same_size:
                 try:
                     digest = _dupe_content_hash(fp, st)
+                    content_hashes[fp] = digest
                 except OSError:
                     bad.add(fp)
                     continue
@@ -12312,10 +12526,11 @@ def find_dupes(path: Path, recursive: bool, limit: int = 3000,
         if len(entries) > 1:
             out.append(_dupe_group(entries, exact=False, maxdist=maxdist))
 
+    out.sort(key=lambda g: -len(g["items"]))
+    preview = _dupe_publish(snapshot, out[:100], got, content_hashes, bad) if snapshot else {}
     failed = sorted(os.path.basename(fp) for fp in bad)
     for nm in failed[:5]:
         log(f"[dupes] 无法比对 {nm}")
-    out.sort(key=lambda g: -len(g["items"]))
     groups_limited = len(out) > 100
     truncated = scan_limited or groups_limited or bool(skipped_dirs)
     # 只有「没被截断」的扫描才有资格 prune：截断时没扫到的部分不代表文件没了。
@@ -12325,7 +12540,7 @@ def find_dupes(path: Path, recursive: bool, limit: int = 3000,
     _cacheable = bool(_root) and _dir_cmp(str(path)).startswith(_dir_cmp(_root))
     if _cacheable:
         _dh_save(str(path), prune=not (scan_limited or skipped_dirs or bad))
-    return {"groups": out[:100], "scanned": len(files),
+    return {**preview, "groups": out[:100], "scanned": len(files),
             "truncated": truncated,
             "scan_limited": scan_limited, "groups_limited": groups_limited,
             "skipped_dirs": len(skipped_dirs),
@@ -13958,7 +14173,7 @@ c.focus();
             stt = fp.stat()
         except OSError:
             return self._json({"error": "not found"}, 404)
-        etag = f'"{stt.st_mtime_ns}-{stt.st_size}"'
+        etag = f'"{APP_VERSION}-{stt.st_mtime_ns}-{stt.st_size}"'
         last_mod = self.date_time_string(stt.st_mtime)
         inm = (self.headers.get("If-None-Match") or "").strip()
         fresh = False
@@ -14267,7 +14482,9 @@ c.focus();
                 rp = Path(qs.get("p", [""])[0])
                 if not rp or not inside_root(rp):      # 越权路径一律拒绝
                     return self._json({"error": "forbidden"}, 403)
-                t = thumb_for(rp, size=size)
+                # 查重重扫不能沿用保留原 mtime 的旧图预览，尤其是手工确认的相似组。
+                rescan = self._local_direct() and bool(qs.get("dupe"))
+                t = thumb_for(rp, size=size, refresh=rescan)
                 if t:
                     # 带 v= 才敢长缓存：那是前端给的「内容指纹」（mtime-size），
                     # 源图一改 URL 就变，缓存自然失效。老书签/外部调用不带 v 的
@@ -14317,8 +14534,10 @@ c.focus();
                 if not HAS_PIL:                     # 需要 Pillow 做 dHash，缺库时给提示而不是 500
                     return self._json({"error": "查重需要 Pillow（pip install pillow）",
                                        "need_pil": True}, 503)
-                p = Path(qs.get("path", [""])[0] or STATE["root"])
-                if not p.is_dir() or not inside_root(p):
+                root = _root_snapshot()
+                p = Path(qs.get("path", [""])[0] or root[0]).resolve()
+                if (not p.is_dir() or not inside_root(p) or is_solo_path(p)
+                        or p.is_relative_to(DATA_DIR.resolve())):
                     return self._json({"error": "目录不存在或在根目录之外"}, 400)
                 # 2026-11-15：扫描预算与相似阈值改成调用方可选（原先写死 3000 / 6，
                 # 11942 张的库永远只覆盖 25%，而界面只写一句「已达扫描上限」）。
@@ -14331,8 +14550,11 @@ c.focus();
                     return self._json({"error": "limit / near 需要是整数"}, 400)
                 limit = 0 if limit <= 0 else min(limit, 200000)
                 near = max(0, min(near, 16))
-                return self._json(find_dupes(
-                    p, qs.get("rec", ["0"])[0] == "1", limit=limit, near=near))
+                result = find_dupes(p, qs.get("rec", ["0"])[0] == "1", limit=limit, near=near,
+                                    snapshot=root if self._local_direct() else None)
+                if "error" in result or _root_snapshot() != root:
+                    return self._json({"error": "图库已变化，请重新扫描"}, 409)
+                return self._json(result)
             if u.path == "/api/fav_view":           # 跨目录收藏视图
                 return self._json({"items": fav_view(qs.get("cat", [""])[0])})
             if u.path == "/api/stats":
@@ -14781,6 +15003,104 @@ c.focus();
         # ④ 三个头全缺：**只有这里**存在「放行还是拒绝」的分歧 ⇒ 交给浏览器指纹。
         return self._browser_fetch()
 
+    def _ordinary_delete(self):
+        body = self._post_body
+        try:
+            d = json.loads(body.decode("utf-8"))
+            if isinstance(d.get("paths"), list):       # 批量
+                raw = [str(Path(x).resolve()) for x in d["paths"] if x]
+            else:                                      # 单个（兼容旧调用）
+                raw = [str(Path(d["path"]).resolve())]
+            # 去重：同一路径传两次时第二次会因「文件不存在」被计入 failed，
+            # 前端会把已成功删除的文件误标成失败
+            targets = list(dict.fromkeys(raw))
+            # ⚠️ P1-1：这里原本是 [:500] 静默截断，踩过一个坑 —— 服务端只删前 500 条
+            #   却照常回 deleted=500/failed=[]，而前端按「全部路径 − failed」计算已删集合，
+            #   于是第 501 条以后的文件**磁盘还在、界面已消失**（实测 620 条残留 120 个）。
+            #   现在改为：不截断（本机回环请求，几千条也只多几秒）；确实超上限时
+            #   把被丢弃的路径并入 failed 如实上报，前端就不会把它们当成已删。
+            dropped = []
+            if len(targets) > DELETE_MAX_PATHS:
+                dropped = targets[DELETE_MAX_PATHS:]
+                targets = targets[:DELETE_MAX_PATHS]
+        except Exception:
+            return self._json({"error": "bad request"}, 400)
+        if not targets:
+            return self._json({"error": "bad request"}, 400)
+        if any(is_solo_path(Path(path)) for path in targets):
+            return self._json({"error": _SOLO_WRITE_ERROR}, 400)
+        # 删除去向：请求可显式指定（批量脚本 / 桥接），缺省用设置面板里的偏好
+        # B9-P2-5（2026-10-18）：非法 mode 原先静默回落到默认值 —— 用户填
+        # `systemm`（拼错）本意「进系统回收站」，实际进了应用内回收站，
+        # 之后「去资源管理器还原」自然找不到。只有**缺省**才回落，写错就 400。
+        mode = str(d.get("mode") or "").strip().lower()
+        if mode and mode not in DELETE_MODES:
+            return self._json({"error": "mode 只能是 app 或 system"}, 400)
+        if not mode:
+            mode = load_delete_mode()
+        deleted, failed = 0, []
+        failed_details = []
+        keys = {}              # 应用内回收站 key（写快照 / 供撤销还原）
+        fellback = []          # 系统回收站不可用、退回应用内回收站的路径
+        # O3（2026-10-28）：走应用内回收站的路径先攒起来，最后**一次**批量搬。
+        # 原来每条都调 trash_move ⇒ 每条都要整份 index.json 的 load + save
+        # （回收站 1 万条时单次 15ms，删 500 个 = 7.5s，还全程占着 TRASH_LOCK）。
+        to_trash = []          # [(路径字符串, 是否系统回收站退回)]
+        for t in targets:
+            p = Path(t)
+            # ε-14（§6.8）：路由层此前不做 inside_root —— 本机回环之外，
+            # DNS rebinding / 恶意页面（若同源校验被绕过）可借 POST 删任意盘文件。
+            # 逐条校验：根外的路径进 failed 如实回报，不静默吞。
+            if not inside_root(p):
+                failed.append(t)
+                continue
+            if mode == "system":
+                err = recycle_bin_delete(p)
+                if err is None:
+                    # 进了系统回收站：不动收藏/标签/标记 —— 用户从资源管理器
+                    # 还原后路径没变，元数据照样有效，清了反而丢数据
+                    deleted += 1
+                    _forget_index_paths([t])
+                    continue
+                # 目标卷没有回收站（exFAT / 网络盘）或路径超长 → 退回应用内回收站。
+                # 让「删除」这个意图达成，比点了没反应好；响应里回报数量告知用户
+                to_trash.append((t, True))
+            else:
+                to_trash.append((t, False))
+        if to_trash:
+            moved = trash_move_many([t for t, _fb in to_trash])
+            for t, is_fb in to_trash:
+                err, _key = moved.get(t, ("移入回收站失败", None))
+                if err:
+                    failed.append(t)
+                    failed_details.append({"path": t, "error": err})
+                    continue
+                keys[t] = _key
+                if is_fb:
+                    fellback.append(t)
+                deleted += 1
+                _forget_index_paths([t])
+        try:
+            meta_failed = _commit_trash_meta(keys) if keys else []
+        except (DataLockTimeout, OSError, ValueError) as ex:
+            meta_failed = [f"回收站元数据快照（{ex}）"]
+        if deleted:
+            census_invalidate()                  # 目录数量变了，下次统计重扫
+        failed = failed + dropped                # P1-1：被截断的路径如实计入未删除
+        if len(targets) == 1 and failed and not dropped:  # 单删失败：保持旧响应语义
+            return self._json({"ok": False, "error": failed_details[0]["error"]
+                               if failed_details else failed[0]})
+        resp = {"ok": True, "deleted": deleted, "failed": failed,
+                "mode": mode, "fallback": len(fellback),
+                "dropped": len(dropped)}
+        if failed_details:
+            resp["failed_details"] = failed_details
+        if meta_failed:                      # §6.1：文件删了、元数据没跟上 ⇒ 如实带回
+            resp["meta_failed"] = meta_failed
+            resp["warning"] = ("文件已删除，但 " + "、".join(meta_failed)
+                               + " 未能写回（磁盘可能已满或被占用）")
+        return self._json(resp)
+
     def do_POST(self):
         if not self._host_ok():
             self.close_connection = True
@@ -15129,171 +15449,17 @@ c.focus();
                     return self._json(r)
                 # 扩展名不在白名单 ⇒ 400（调用方传错）；拉不起来（无关联程序）⇒ 500
                 return self._json(r, 400 if r.get("error", "").startswith("只能用") else 500)
-            if u.path == "/api/delete":
-                body = self._post_body
+            if u.path == "/api/dupes/delete":
+                if not self._local_direct():
+                    return self._json({"error": "请在本机操作"}, 403)
                 try:
-                    d = json.loads(body.decode("utf-8"))
-                    if isinstance(d.get("paths"), list):       # 批量
-                        raw = [str(Path(x).resolve()) for x in d["paths"] if x]
-                    else:                                      # 单个（兼容旧调用）
-                        raw = [str(Path(d["path"]).resolve())]
-                    # 去重：同一路径传两次时第二次会因「文件不存在」被计入 failed，
-                    # 前端会把已成功删除的文件误标成失败
-                    targets = list(dict.fromkeys(raw))
-                    # ⚠️ P1-1：这里原本是 [:500] 静默截断，踩过一个坑 —— 服务端只删前 500 条
-                    #   却照常回 deleted=500/failed=[]，而前端按「全部路径 − failed」计算已删集合，
-                    #   于是第 501 条以后的文件**磁盘还在、界面已消失**（实测 620 条残留 120 个）。
-                    #   现在改为：不截断（本机回环请求，几千条也只多几秒）；确实超上限时
-                    #   把被丢弃的路径并入 failed 如实上报，前端就不会把它们当成已删。
-                    dropped = []
-                    if len(targets) > DELETE_MAX_PATHS:
-                        dropped = targets[DELETE_MAX_PATHS:]
-                        targets = targets[:DELETE_MAX_PATHS]
-                except Exception:
-                    return self._json({"error": "bad request"}, 400)
-                if not targets:
-                    return self._json({"error": "bad request"}, 400)
-                if any(is_solo_path(Path(path)) for path in targets):
-                    return self._json({"error": _SOLO_WRITE_ERROR}, 400)
-                # 删除去向：请求可显式指定（批量脚本 / 桥接），缺省用设置面板里的偏好
-                # B9-P2-5（2026-10-18）：非法 mode 原先静默回落到默认值 —— 用户填
-                # `systemm`（拼错）本意「进系统回收站」，实际进了应用内回收站，
-                # 之后「去资源管理器还原」自然找不到。只有**缺省**才回落，写错就 400。
-                mode = str(d.get("mode") or "").strip().lower()
-                if mode and mode not in DELETE_MODES:
-                    return self._json({"error": "mode 只能是 app 或 system"}, 400)
-                if not mode:
-                    mode = load_delete_mode()
-                deleted, failed = 0, []
-                failed_details = []
-                dead = []              # 删除成功的全部路径（计数 + 目录统计失效用）
-                purge_meta = []        # 需要清掉收藏/标签/标记的路径
-                keys = {}              # 应用内回收站 key（写快照 / 供撤销还原）
-                fellback = []          # 系统回收站不可用、退回应用内回收站的路径
-                # O3（2026-10-28）：走应用内回收站的路径先攒起来，最后**一次**批量搬。
-                # 原来每条都调 trash_move ⇒ 每条都要整份 index.json 的 load + save
-                # （回收站 1 万条时单次 15ms，删 500 个 = 7.5s，还全程占着 TRASH_LOCK）。
-                to_trash = []          # [(路径字符串, 是否系统回收站退回)]
-                for t in targets:
-                    p = Path(t)
-                    # ε-14（§6.8）：路由层此前不做 inside_root —— 本机回环之外，
-                    # DNS rebinding / 恶意页面（若同源校验被绕过）可借 POST 删任意盘文件。
-                    # 逐条校验：根外的路径进 failed 如实回报，不静默吞。
-                    if not inside_root(p):
-                        failed.append(t)
-                        continue
-                    if mode == "system":
-                        err = recycle_bin_delete(p)
-                        if err is None:
-                            # 进了系统回收站：不动收藏/标签/标记 —— 用户从资源管理器
-                            # 还原后路径没变，元数据照样有效，清了反而丢数据
-                            deleted += 1
-                            dead.append(t)
-                            with IDX_LOCK:               # 同步清理搜索索引
-                                IDX["map"].pop(t, None)
-                            continue
-                        # 目标卷没有回收站（exFAT / 网络盘）或路径超长 → 退回应用内回收站。
-                        # 让「删除」这个意图达成，比点了没反应好；响应里回报数量告知用户
-                        to_trash.append((t, True))
-                    else:
-                        to_trash.append((t, False))
-                if to_trash:
-                    moved = trash_move_many([t for t, _fb in to_trash])
-                    for t, is_fb in to_trash:
-                        err, _key = moved.get(t, ("移入回收站失败", None))
-                        if err:
-                            failed.append(t)
-                            failed_details.append({"path": t, "error": err})
-                            continue
-                        keys[t] = _key
-                        purge_meta.append(t)
-                        if is_fb:
-                            fellback.append(t)
-                        deleted += 1
-                        dead.append(t)
-                        with IDX_LOCK:                   # 同步清理搜索索引
-                            IDX["map"].pop(t, None)
-                meta_failed = []                         # §6.1：元数据清理失败要带回去，别让「已删除」独占说法
-                if purge_meta:                           # 收藏/标签/标记一次性批量清理，避免每文件全量读写
-                    try:
-                        # ① 只取快照，不动原表（2026-09-24 外审 P1-1：原顺序是「先清表、后写快照」，
-                        #    快照写盘失败时原表已清、回收站又没有快照 ⇒ 收藏/标签/标记真丢。
-                        #    现改为先把快照持久化进回收站条目，成功才清原表；快照写失败则原表原地保留）
-                        fav_snap, tag_snap, mark_snap = {}, {}, {}
-                        with _store_lock(FAV_LOCK, "删除清理"):
-                            favs = load_favs()
-                            for t in purge_meta:
-                                if t in favs:
-                                    fav_snap[t] = favs[t].get("cat") or "默认"
-                        with _store_lock(TAGS_LOCK, "删除清理"):
-                            tgs = load_tags()
-                            for t in purge_meta:
-                                if t in tgs:
-                                    tag_snap[t] = list(tgs[t])
-                        with _store_lock(MARKS_LOCK, "删除清理"):
-                            mk = load_marks()
-                            for t in purge_meta:
-                                if t in mk:
-                                    mark_snap[t] = mk[t].get("state")
-                        snap_ok = True
-                        if fav_snap or tag_snap or mark_snap:  # ② 快照先落盘，供还原时恢复
-                            with _store_lock(TRASH_LOCK, "删除清理"):
-                                idx = load_trash(strict=True)
-                                for t in purge_meta:
-                                    k = keys.get(t)
-                                    if not k or k not in idx:
-                                        continue
-                                    if t in fav_snap:
-                                        idx[k]["fav"] = fav_snap[t]
-                                    if t in tag_snap:
-                                        idx[k]["tags"] = tag_snap[t]
-                                    if t in mark_snap:
-                                        idx[k]["mark"] = mark_snap[t]
-                                if not save_trash(idx):      # 快照没落盘 ⇒ 不清原表，元数据原地保留
-                                    snap_ok = False
-                                    meta_failed.append("回收站元数据快照")
-                        if snap_ok:                          # ③ 快照已持久化才清原表
-                            with _store_lock(FAV_LOCK, "删除清理"):
-                                if fav_snap:
-                                    favs = load_favs()
-                                    for t in fav_snap:
-                                        favs.pop(t, None)
-                                    if not save_favs(favs):  # §6.1：文件已删、收藏没清干净 ⇒ 必须说出来
-                                        meta_failed.append("收藏")
-                            with _store_lock(TAGS_LOCK, "删除清理"):
-                                if tag_snap:
-                                    tgs = load_tags()
-                                    for t in tag_snap:
-                                        tgs.pop(t, None)
-                                    if not save_tags(tgs):
-                                        meta_failed.append("标签")
-                            with _store_lock(MARKS_LOCK, "删除清理"):
-                                if mark_snap:
-                                    mk = load_marks()
-                                    for t in mark_snap:
-                                        mk.pop(t, None)
-                                    if not _save_json(MARKS_FILE, mk):
-                                        meta_failed.append("标记")
-                    except DataLockTimeout:
-                        meta_failed.append("收藏、标签或标记（数据目录正被占用）")
-                    except TrashIndexError as ex:
-                        meta_failed.append(f"回收站元数据快照（{ex}）")
-                if deleted:
-                    census_invalidate()                  # 目录数量变了，下次统计重扫
-                failed = failed + dropped                # P1-1：被截断的路径如实计入未删除
-                if len(targets) == 1 and failed and not dropped:  # 单删失败：保持旧响应语义
-                    return self._json({"ok": False, "error": failed_details[0]["error"]
-                                       if failed_details else failed[0]})
-                resp = {"ok": True, "deleted": deleted, "failed": failed,
-                        "mode": mode, "fallback": len(fellback),
-                        "dropped": len(dropped)}
-                if failed_details:
-                    resp["failed_details"] = failed_details
-                if meta_failed:                      # §6.1：文件删了、元数据没跟上 ⇒ 如实带回
-                    resp["meta_failed"] = meta_failed
-                    resp["warning"] = ("文件已删除，但 " + "、".join(meta_failed)
-                                       + " 未能写回（磁盘可能已满或被占用）")
-                return self._json(resp)
+                    data = json.loads(self._post_body)
+                except (ValueError, RecursionError):
+                    return self._json({"error": "请求格式不正确"}, 400)
+                return self._json(*_dupe_delete(data))
+            if u.path == "/api/delete":
+                with _MUTATION_LOCK, _trash_operation_lock():
+                    return self._ordinary_delete()
             if u.path == "/api/trash_restore":
                 body = self._post_body
                 try:

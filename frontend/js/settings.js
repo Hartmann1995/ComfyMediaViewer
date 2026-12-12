@@ -671,7 +671,7 @@ function applyReadonly(value){
     if(bdel) bdel.dataset.tip=tip;
     const tb=$("#btnTrash");
     if(tb) tb.dataset.tip = sys
-      ? "应用内回收站（当前删除去向是 Windows 回收站，这里不会有新条目）"
+      ? "应用内回收站（查重清理的文件可在这里还原，普通删除使用 Windows 回收站）"
       : "应用内回收站：还原或彻底删除";
   };
   /* P1（2026-10-09）：「先落盘、成功后再改本地」。
