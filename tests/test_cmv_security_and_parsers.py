@@ -747,9 +747,7 @@ class Parsers(unittest.TestCase):
                                          join=ntpath.join, isabs=ntpath.isabs,
                                          splitdrive=ntpath.splitdrive, isfile=lambda path: True), sep="\\")):
                 source, dest = ntpath.join(old, "sub", "first.png"), ntpath.join(new, "sub", "first.png")
-                self.assertEqual(server._migrate_key_prefix({source: "v"}, old, new), ({dest: "v"}, 1, 0))
-                self.assertEqual(server._migrate_recent_prefix([{"path": source}], old, new),
-                                 ([{"path": dest}], 1, 0))
+                self.assertEqual(server._migrate_target(source, server._dir_cmp(old), new), dest)
 
     def test_jpeg_header_accepts_repeated_marker_prefix(self):
         jpeg = b"\xff\xd8\xff\xff\xff\xc0\x00\x11\x08\x00\x10\x00\x20" + bytes(12)

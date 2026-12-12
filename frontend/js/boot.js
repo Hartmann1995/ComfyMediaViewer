@@ -51,7 +51,3 @@ $("#bTag").onclick=openBatchTag;
   try{ last=localStorage.getItem("mv.lastPath")||""; }catch(_){ last=""; }
   load(last, last ? {boot:true} : undefined);
 })();
-/* 换根迁移报告：自动迁移在后台跑（stats 轮询触发），启动几秒后大概率已完成。
-   只在启动时和切根后各查一次 —— /api/migrate_report 取走即清，这里只是补上
-   「迁移完成时用户可能不在场」的提示时机。 */
-setTimeout(()=>{ try{ mvMigrateReport(); }catch(e){} }, 4000);

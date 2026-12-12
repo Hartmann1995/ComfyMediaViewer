@@ -373,8 +373,22 @@ except ValueError:
 # 那里是权威；这里只做一次「提前暴露」——启动早期就把非法值挡掉并记一条日志。
 TRASH_KEEP_DAYS_ENV = os.environ.get("CMV_TRASH_KEEP_DAYS")
 
-STATE = {"root": None}
+STATE = {"root": None, "root_generation": 0}
 STATE_LOCK = threading.Lock()
+# 根目录、数据目录与可恢复的文件操作先取此锁，再取数据锁与表锁。
+_MUTATION_LOCK = threading.RLock()
+
+
+def _root_snapshot():
+    with STATE_LOCK:
+        return STATE.get("root") or "", STATE.get("root_generation", 0)
+
+
+def _set_root_locked(root):
+    """由持有 STATE_LOCK 的调用方使用，A → B → A 也使旧凭据失效。"""
+    STATE.update(root=root, root_generation=STATE.get("root_generation", 0) + 1)
+
+
 FAV_LOCK = threading.Lock()
 TAGS_LOCK = threading.Lock()
 
@@ -8988,19 +9002,6 @@ _NSFW_MANUAL_LOCK = threading.Lock()
 # 写路径用这把独立锁整体串行；它不与 `_NSFW_MANUAL_LOCK` 嵌套（读缓存仍在更里层取锁）。
 _NSFW_MANUAL_WLOCK = threading.Lock()
 
-# ---- 根目录变更迁移（V2.12.0）----
-# 换根（移动/改名/换盘符）后，所有按绝对路径存的东西集体失配：NSFW 缓存文件名是
-# md5(根)（_nsfw_cache_path），map 键与人工纠正/收藏/标签/标记/最近的键全是绝对路径。
-# 数据其实都还在盘上，只是键对不上了 —— 这里做一次「指纹验证 + 前缀重写」把它们接回家。
-NSFW_MIGRATE_RATIO = 0.60     # 指纹命中率门槛（实测定的默认值）
-NSFW_MIGRATE_MIN_HITS = 10    # 命中数下限：防「碰巧相似」的库被误迁；小库按比例放宽
-NSFW_MIGRATE_SAMPLE = 500     # 指纹抽样上限：打分只看这么多张，大库不必全比
-_MIGRATE_LOCK = threading.Lock()
-_MIGRATE_STATE = {"running": False, "done": None, "last_try": 0.0}
-# done   : 最近一次迁移的报告 dict（前端经 /api/migrate_report 取走即清，一次迁移只提示一次）
-# last_try: 自动检测的节流戳 —— stats 是秒级轮询，没有它「索引没建好等下一拍」会变成
-#           每秒一次的全目录扫描
-
 # 把「数据目录下的模型目录」也纳入查找（设置页下载的精确档落在这里）。
 # 随包分发的 models/nsfw 由 nsfw.py 自己按程序目录 / PyInstaller 解包目录去找 ——
 # 这个项目要给别人用，模型必须跟着包走，不能依赖联网下载。
@@ -9695,14 +9696,6 @@ def nsfw_clear_cache() -> int:
     return n
 
 
-# ---- 根目录变更迁移（V2.12.0）----
-# 场景：D:\图库 被移动/改名/换了盘符。此时缓存文件名（md5(根)）变了、map 键和
-# 人工纠正/收藏/标签/标记/最近的键全对不上 —— 数据都在盘上，只是找不回来。
-# 思路：拿新根下的文件清单拼回旧路径查旧表，size 一致算指纹命中；命中够多就
-# 认定「只是搬了家」，把六张表的键整体重写到新根。目录结构变过（命中率低）
-# 不自动迁，走设置页手动兜底（用户指定旧根，跳过门槛、保留逐条验证）。
-
-
 def _dir_cmp(p: str) -> str:
     """前缀比较用的规范化形式：末尾补一个分隔符。
     补了才等价于「整段目录名相等」—— 否则 `D:\\lib` 会命中 `D:\\library`；
@@ -9720,412 +9713,6 @@ def _migrate_target(key, old_prefix, new_root):
     if _IS_WIN and ":" in relative:
         return None
     return os.path.normpath(os.path.join(new_root, relative))
-
-
-def _migrate_key_prefix(table: dict, old_root: str, new_root: str):
-    """dict 形态路径表（manual/favs/tags/marks 共用）的前缀重写。
-    逐条 isfile 验证：验证不过的条目**原样保留**而不是丢弃 —— 键迁错比键失配
-    更糟（失配顶多显示不出来，迁错会张冠李戴）。返回 (新表, 迁移条数, 冲突条数)。"""
-    old_n, new_n = os.path.normpath(old_root), os.path.normpath(new_root)
-    pre_old = _dir_cmp(old_n)
-    out, n, conflicts = {}, 0, 0
-    for k, v in table.items():
-        nk = _migrate_target(k, pre_old, new_n)
-        if nk:
-            if os.path.isfile(nk):
-                # B5-P2-3（2026-10-17）：目标键已经在表里 ⇒ **保留新根下的现值**。
-                # 原先 `out[nk] = v` 直接覆盖，谁赢取决于 dict 遍历顺序，现值可能
-                # 无声消失、报告还说「成功 N 条」。源键也不写回（它指向已被搬走的
-                # 旧路径，留着只是一条永远显示不出来的死键）。
-                if nk in out:
-                    conflicts += 1
-                    continue
-                out[nk] = v
-                n += 1
-                continue
-        key_s = str(k)
-        if key_s in out:
-            # 反过来的遍历顺序：先迁过来的值已占了这位，现在是**现值**后到。
-            # 同样「现值优先」—— 换成现值，并记一次冲突（否则结果对但不说）。
-            conflicts += 1
-        out[key_s] = v
-    return out, n, conflicts
-
-
-def _migrate_recent_prefix(items: list, old_root: str, new_root: str):
-    """recent 表是 list（[{path,...}]），键在 value 里，单独一份重写。
-    返回 (新表, 迁移条数, 冲突条数)；冲突语义同 `_migrate_key_prefix`。"""
-    old_n, new_n = os.path.normpath(old_root), os.path.normpath(new_root)
-    pre_old = _dir_cmp(old_n)
-    # 现值集合：表里本来就有的 path，迁移结果撞上它就是冲突（保留现值那一条）。
-    # 反向遍历（现值的条目后到）会留下两条同路径记录 —— recent 是易失的使用记录，
-    # 重复一条只多一次画面，不影响任何功能，故不为它做二次去重（有意取舍）。
-    live = {os.path.normcase(os.path.normpath(str((e or {}).get("path") or "")))
-            for e in items if isinstance(e, dict) and (e or {}).get("path")}
-    out, n, conflicts = [], 0, 0
-    for e in items:
-        p = str(e.get("path") or "") if isinstance(e, dict) else ""
-        nk = _migrate_target(p, pre_old, new_n) if p else None
-        if nk:
-            if os.path.isfile(nk):
-                cnk = os.path.normcase(os.path.normpath(nk))
-                if cnk in live:
-                    conflicts += 1
-                    continue
-                live.add(cnk)
-                e2 = dict(e)
-                e2["path"] = nk
-                out.append(e2)
-                n += 1
-                continue
-        out.append(e)
-    return out, n, conflicts
-
-
-def _migrate_write_json(path: Path, obj) -> bool:
-    """迁移专用落盘：先把现文件留一份 .mig-bak 再原子覆盖。
-    这些表全是用户资产（收藏/标签没有任何重建途径），bak 是最后的保险；
-    bak 写不出来不拦迁移 —— 此刻原文件一个字节都还没动，失败可重跑（幂等）。
-
-    返回 True = 有一份**迁移前**的备份可用（或本来就没有文件可备份）；
-    False = 备份没写成，调用方据此在报告里带 `bak_failed`，前端能提示。
-
-    B5-P2-4（2026-10-17）：两处修正 ——
-    ① 备份只在 .mig-bak **不存在时**写。原先每次迁移都重写 bak，而手动迁移可
-       无限次触发 ⇒ 第二次备份的是「已经迁过一次」的表，迁移前的原始状态再也
-       找不回来，恰好废掉了 bak 作为「最后保险」的唯一价值。
-    ② 备份失败不再 `except OSError: pass` 吞掉：写一条 warn 日志，并把 False
-       带回去。静默失败比没有备份更糟 —— 用户以为有退路。
-    """
-    bak_ok = True
-    if path.is_file():
-        bak = path.with_suffix(path.suffix + ".mig-bak")
-        if bak.exists():
-            bak_ok = True          # 更早那份才是原始状态，保留它，别覆盖
-        else:
-            try:
-                bak.write_bytes(path.read_bytes())
-            except OSError as ex:
-                bak_ok = False
-                log(f"[warn] 迁移备份写入失败（{path.name}）：{ex} —— 本次迁移没有可回退的备份")
-    if not _save_json(path, obj):
-        raise WriteError(f"{path.name}写入失败（磁盘不可写或文件被占用）")
-    return bak_ok
-
-
-def _migrate_save(path: Path, obj, report: dict) -> None:
-    """落盘并把「没有备份」记进报告（report["bak_failed"] 是文件名列表）。"""
-    if not _migrate_write_json(path, obj):
-        report["bak_failed"].append(path.name)
-
-
-def _migrate_sample(new_root: str) -> list:
-    """新根的指纹样本 [(相对路径, mtime, size)]。直接走文件系统而不是等提示词
-    索引建好：索引比它慢一个数量级，迁移要赶在用户反应过来之前完成，等不起。"""
-    out = []
-    base = os.path.normpath(new_root)
-    try:
-        for cur, dirs, files in os.walk(base):
-            dirs[:] = dirs[:64]          # 变态深的树抽样够用了，别为一两个环白烧时间
-            for name in files:
-                if os.path.splitext(name)[1].lower() in NSFW_IMG_EXTS:
-                    p = os.path.join(cur, name)
-                    try:
-                        st = os.stat(p)
-                    except OSError:
-                        continue
-                    out.append((os.path.relpath(p, base), int(st.st_mtime), st.st_size))
-                    if len(out) >= NSFW_MIGRATE_SAMPLE:
-                        return out
-    except OSError:
-        pass
-    return out
-
-
-def _migrate_read_cache(root: str):
-    """读某根的缓存文件，不管档位。迁移是搬运不是判定 —— 档位匹配是读端
-    （_load_nsfw_cache）的职责，这里过滤会把「换根+换档」的用户挡在门外。"""
-    try:
-        d = json.loads(_nsfw_cache_path(root).read_text("utf-8"))
-    except (OSError, ValueError):
-        return {}, ""
-    if not isinstance(d, dict) or d.get("v") != 1:
-        return {}, ""
-    m = d.get("map")
-    return (m if isinstance(m, dict) else {}), str(d.get("model") or "")
-
-
-def _migrate_score(sample: list, old_root: str, old_map: dict) -> int:
-    """按「拼回旧路径后 size 一致」计命中。mtime 不参与计分：复制、网盘回迁都
-    可能动 mtime，把它卡死会把最需要救援的用户挡在门外（迁移时会用 stat 对齐）。"""
-    base = os.path.normpath(old_root)
-    idx = {}
-    for k in old_map:
-        idx[os.path.normcase(os.path.normpath(str(k)))] = k
-    hits = 0
-    for rel, _mt, size in sample:
-        e = old_map.get(idx.get(os.path.normcase(os.path.normpath(
-            base + os.sep + str(rel))), ""))
-        try:
-            if isinstance(e, dict) and e.get("s") is not None and int(e["s"]) == size:
-                hits += 1
-        except (TypeError, ValueError):
-            continue
-    return hits
-
-
-def _migrate_candidates(new_root: str):
-    """候选旧根 = 数据目录里每个 NSFW 缓存文件的 root 字段（map 顺手带回：
-    打分和迁移用同一份材料，不用读两遍）。当前根自己的文件不算候选。"""
-    want = os.path.normcase(os.path.normpath(new_root))
-    try:
-        files = sorted(NSFW_DIR.glob("*.json"))
-    except OSError:
-        return
-    for f in files:
-        try:
-            d = json.loads(f.read_text("utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(d, dict) or d.get("v") != 1:
-            continue
-        r = str(d.get("root") or "")
-        if not r or os.path.normcase(os.path.normpath(r)) == want:
-            continue
-        m = d.get("map")
-        if isinstance(m, dict) and m:
-            yield r, m, str(d.get("model") or "")
-
-
-def _migrate_run(new_root: str, old_root: str = None, manual: bool = False) -> dict:
-    """执行一次迁移。old_root 缺省时自动选候选（打分最高且过门槛）；
-    manual=True 由设置页显式指定旧根 —— 跳过门槛（用户说迁就迁），验证照做。
-
-    全程 copy 语义：所有旧文件一律不动，迁错了把目录改回去就复原。
-    落盘顺序是刻意的：用户数据表先写，NSFW 缓存文件**最后**写 —— 它存在
-    就代表迁移完整走完，自动检测靠这个判断「要不要再试」。
-    """
-    report = {"ok": False, "migrated": False, "new_root": new_root,
-              "old_root": old_root or "", "cache": 0, "manual": 0,
-              "favs": 0, "tags": 0, "marks": 0, "recent": 0,
-              # B5（2026-10-17）：conflicts = 新旧目录下同一张图各有记录、保留了
-              # 现值（旧值没并进来）的条数；bak_failed = 迁移前没备份成的表名。
-              # 两个都是「办成了但有损失」，必须回传，不能只留在日志里。
-              "conflicts": 0, "bak_failed": []}
-    try:
-        # ---- 自动模式：选候选 + 门槛（old_root 在这里才确定，路径规范化必须放在它后面）----
-        old_map, old_model = {}, ""
-        if not manual:
-            sample = _migrate_sample(new_root)
-            if not sample:
-                report["error"] = "新目录里没有可核对的图片"
-                return report
-            best = None
-            for cand_root, cand_map, cand_model in _migrate_candidates(new_root):
-                h = _migrate_score(sample, cand_root, cand_map)
-                if best is None or h > best[0]:
-                    best = (h, cand_root, cand_map, cand_model)
-            if best is None:
-                report["error"] = "没有可用的旧缓存"
-                return report
-            h, cand_root, cand_map, cand_model = best
-            # 小库按比例放宽下限：总共 8 张的库不可能凑够 10 个命中
-            need = max(1, min(NSFW_MIGRATE_MIN_HITS,
-                              int(len(sample) * NSFW_MIGRATE_RATIO)))
-            if h < need or h / len(sample) < NSFW_MIGRATE_RATIO:
-                # 明确告诉调用方「不是搬家」——自动入口据此记住不再重试
-                report["reason"] = f"指纹命中率不足（{h}/{len(sample)}，需 {need}）"
-                report["ok"] = True
-                return report
-            old_root, old_map, old_model = cand_root, cand_map, cand_model
-        else:
-            old_map, old_model = _migrate_read_cache(old_root)
-        report["old_root"] = old_root
-
-        old_n, new_n = os.path.normpath(old_root), os.path.normpath(new_root)
-        old_c, new_c = _dir_cmp(old_n), _dir_cmp(new_n)
-        if old_c == new_c:
-            report["error"] = "新旧路径相同，无需迁移"
-            return report
-        # B5-P2-2（2026-10-17）：两者是包含关系时**必须拒绝**。旧根是新根的父目录
-        # 时（旧填 D:/lib、当前根 D:/lib/2026），`旧根 + 后缀` 会同时匹配到新根
-        # 自己的条目，把它们再拼一层前缀 —— 收藏/标签整批指向不存在的路径，用户
-        # 看到的是「收藏全空了」，而报告还是一片成功。反过来（旧根在新根里面）
-        # 同理，且还会把新根外的条目卷进来。这种迁移没有正确结果，只能不做。
-        if old_c.startswith(new_c) or new_c.startswith(old_c):
-            report["error"] = ("新旧目录存在包含关系（一个在另一个里面），迁移会把路径越拼越深，已拒绝。"
-                               "请换一个与当前目录互不包含的旧目录。")
-            return report
-
-        # ---- P2（V2.12.1）检查点①：切根即中止。用户切走 = 放弃这个根，别再动
-        # 他的表。检查点必须压在任何写盘之前；这里过了之后到写缓存之间还有检查点②
-        # 兜底。中止不记 skip（用户可能切回来，30s 后轮询会再试）。----
-        if STATE.get("root") != new_root:
-            report["aborted"] = True
-            report["reason"] = "根目录已切换，迁移中止"
-            report["ok"] = True
-            return report
-
-        # ---- ① 用户数据表：前缀重写（验证不过的条目原样保留）----
-        # P1（V2.12.1）：快照→重写→落盘必须整段在同一把表锁里。旧写法快照在锁外、
-        # 只给写盘上锁，3000 键的 isfile 循环把窗口拉到数百毫秒 —— 审计探针实测
-        # 窗口内 40 次收藏 toggle 被 40/40 整表覆盖。锁内化后与 toggle_fav（同锁
-        # 读写）串行，谁也不吞谁；load_* 本身不拿锁，锁内调用不会死锁。
-        with _store_lock(_NSFW_MANUAL_WLOCK, "人工纠正迁移"):
-            man = load_nsfw_manual()
-            man2, report["manual"], c_man = _migrate_key_prefix(man, old_root, new_root)
-            report["conflicts"] += c_man
-            if report["manual"]:
-                with _NSFW_MANUAL_LOCK:
-                    _migrate_save(NSFW_MANUAL_FILE, man2, report)
-                    _NSFW_MANUAL["at"] = -1.0
-
-        with _store_lock(FAV_LOCK, "数据目录迁移"):
-            favs2, report["favs"], c_fav = _migrate_key_prefix(load_favs(), old_root, new_root)
-            report["conflicts"] += c_fav
-            if report["favs"]:
-                _migrate_save(FAV_FILE, favs2, report)
-
-        with _store_lock(TAGS_LOCK, "数据目录迁移"):
-            tags2, report["tags"], c_tag = _migrate_key_prefix(load_tags(), old_root, new_root)
-            report["conflicts"] += c_tag
-            if report["tags"]:
-                _migrate_save(TAGS_FILE, tags2, report)
-
-        with _store_lock(MARKS_LOCK, "数据目录迁移"):
-            marks2, report["marks"], c_mark = _migrate_key_prefix(load_marks(), old_root, new_root)
-            report["conflicts"] += c_mark
-            if report["marks"]:
-                _migrate_save(MARKS_FILE, marks2, report)
-
-        # recent 是易失性的使用记录（丢了无感），不为它上锁 —— 重写窗口内并发的
-        # recent_add 可能被覆盖，可接受（V2.12.1 审计定级：不修）。
-        rec, report["recent"], c_rec = _migrate_recent_prefix(load_recent(), old_root, new_root)
-        report["conflicts"] += c_rec
-        if report["recent"]:
-            _migrate_save(RECENT_FILE, rec, report)
-
-        # ---- ② NSFW 派生缓存：键重写 + mtime 对齐（读端 nsfw_fields 卡 mtime）----
-        # P2 检查点②：用户表已动、缓存还没写 —— 这中途切根就收手（已写的表不回滚，
-        # copy 语义 + 30s 重试自愈）。P16：builder 正在扫就让路，它收尾会落一份
-        # 全新的完整缓存，迁移半路插一份旧分数只会跟新结果打架。
-        with NSFW_LOCK:
-            _building = bool(NSFW["building"])
-            generation = NSFW_GEN[0]
-        if _building or STATE.get("root") != new_root:
-            report["aborted"] = True
-            report["reason"] = ("检测进行中，迁移只迁了用户数据表" if _building
-                                else "根目录已切换，迁移中止")
-            report["ok"] = True
-            return report
-        if old_map:
-            pre_old = _dir_cmp(old_n)
-            new_map = {}
-            for k, e in old_map.items():
-                if not isinstance(e, dict):
-                    continue
-                nk = _migrate_target(k, pre_old, new_n)
-                if not nk:
-                    continue
-                try:
-                    st = os.stat(nk)               # isfile + 新 mtime 一次拿到
-                except OSError:
-                    continue                       # 新根下没这文件：留在旧文件里
-                if nk in new_map:                  # B5-P2-3：同一目标只留先到的那条
-                    report["conflicts"] += 1
-                    continue
-                e2 = dict(e)
-                e2["m"] = int(st.st_mtime)         # 复制/回迁会动 mtime：对齐新值，
-                new_map[nk] = e2                   # 否则全表会被打成 unknown 白迁一趟
-                report["cache"] += 1
-            if report["cache"]:
-                # model 沿用旧文件的档位：行为等同「同一份缓存换了个根」，
-                # 之后换档作废走既有逻辑，迁移不掺和档位的事
-                _model = old_model or load_nsfw_model()
-                # 4.1-5（2026-11-05 审计）：**不能整份覆盖新根已有的缓存**。
-                # 新根可能此前已经扫过一份（先扫后迁 / 手工迁移），那份分数是针对
-                # 新根文件实测出来的，比「旧根分数 + 对齐 mtime」更可信；直接
-                # replace 会把它一起抹掉，用户只能再全库重扫一遍。
-                # 合并原则：新根已有条目优先，迁移表只补缺位（update 顺序即优先级）。
-                _cur, _ = _load_nsfw_cache(new_root, _model)
-                if _cur:
-                    _merged = dict(new_map)
-                    _merged.update(_cur)
-                    new_map = _merged
-                if not _save_nsfw_cache(new_map, new_root, _model, generation=generation):
-                    report["cache"] = 0
-                    report["aborted"] = True
-                    report["reason"] = "检测缓存未写入，图库状态可能已变化"
-
-        if not any(report[k] for k in ("cache", "manual", "favs", "tags", "marks", "recent")):
-            report["reason"] = "没有可迁移的条目"
-            report["ok"] = True
-            return report
-        report["ok"] = True
-        report["migrated"] = True
-        return report
-    except Exception as ex:                        # 迁移失败不能 500：报告里如实带回
-        report["error"] = f"{type(ex).__name__}: {ex}"
-        return report
-
-
-def _migrate_auto_worker(new_root: str):
-    with _MIGRATE_LOCK:
-        if _MIGRATE_STATE["running"]:
-            return
-        _MIGRATE_STATE["running"] = True
-    try:
-        r = _migrate_run(new_root, manual=False)
-        if r.get("migrated"):
-            with _MIGRATE_LOCK:
-                _MIGRATE_STATE["done"] = r
-            log(f"[migrate] 已从旧目录找回数据: {r}")
-            # P13（V2.12.1）：迁移只写盘不刷内存 —— 内存那份是切根时 prime 的，
-            # 那时候缓存文件还不存在，读到的必然是空表。不在这里补 prime，找回的
-            # 分数要等用户再切一次根（或重启）才上屏。扫描进行中不刷：builder 收尾
-            # 有自己的落盘节奏，prime 半路改 building/map 会打架（prime 与用户点
-            # 扫描的极小竞态窗口最多导致重扫一遍，可接受）。
-            with NSFW_LOCK:
-                _building = bool(NSFW["building"])
-            if not _building and STATE.get("root") == new_root:
-                nsfw_prime(new_root)
-        elif r.get("error"):
-            log(f"[warn] 根目录迁移失败: {r.get('error')}")
-        elif r.get("reason"):
-            if r.get("aborted"):
-                # 切根/检测中是暂态：不记 skip，用户切回来（或扫完）后下一拍就会再试
-                log(f"[migrate] 迁移中止: {r.get('reason')}")
-            else:
-                # 命中率不足 = 真的是个新目录，不是搬家。记住这个根不再重试，
-                # 否则 stats 每隔 30 秒就会白扫一遍文件系统。
-                _MIGRATE_STATE["skip"] = os.path.normcase(os.path.normpath(new_root))
-                log(f"[migrate] 跳过迁移: {r.get('reason')}")
-    finally:
-        with _MIGRATE_LOCK:
-            _MIGRATE_STATE["running"] = False
-
-
-def root_migrate_maybe():
-    """stats 轮询每拍都调。发现「当前根没有缓存文件」才考虑迁移 —— 有缓存说明
-    这个根路径没变过（或上次迁移已完整做完），一分钟节流防止把轮询变成扫描器。"""
-    root = STATE.get("root")
-    if not root or not NSFW_DIR.is_dir():
-        return
-    try:
-        if _nsfw_cache_path(root).is_file():
-            return
-    except OSError:
-        return
-    if _MIGRATE_STATE.get("skip") == os.path.normcase(os.path.normpath(root)):
-        return
-    now = time.time()
-    with _MIGRATE_LOCK:
-        if _MIGRATE_STATE["running"]:
-            return
-        if now - _MIGRATE_STATE["last_try"] < 30.0:
-            return
-        _MIGRATE_STATE["last_try"] = now
-    threading.Thread(target=_migrate_auto_worker, args=(root,), daemon=True).start()
 
 
 def nsfw_status() -> dict:
@@ -14277,8 +13864,7 @@ c.focus();
         ⚠️ 4.3-1（2026-11-05 审计）：**写副作用必须挡在 do_GET 之前**。
         这些端点全挂在 GET 上（历史设计），HEAD 直接复用 do_GET 等于「只看头就
         把事干了」：`/api/pull` 会真的摘走队列里的件并挂 in-flight（回执永远不来
-        ⇒ 120s 后重投）、`/api/migrate_report` 取走即清（用户唯一一次换根提示被
-        吞掉）、`/api/stats` / `/api/search` 会起全量索引、`/api/thumb` 会写缓存。
+        ⇒ 120s 后重投）、`/api/stats` / `/api/search` 会起全量索引、`/api/thumb` 会写缓存。
         HEAD 对这些路径只回「这条路存在」，状态一点不碰。
         """
         real = self.wfile
@@ -14608,22 +14194,9 @@ c.focus();
                 # auto_only=True 保证「从没扫过」时什么都不做 —— 首次打开软件
                 # 不会因为看了眼统计就把 CPU 打满；用户点过「开始检测」之后才自动跟上新图。
                 ensure_nsfw(auto_only=True)
-                # 同款思路挂上换根迁移检测：前端每秒都在调这里，迁移检测自己有
-                # 「新根无缓存文件才动手」+ 30 秒节流，空转成本接近零。
-                root_migrate_maybe()
                 j = stats_view()
                 j["nav"] = nav_stats()      # 左栏导航统一口径（全部/图片/视频/收藏/工作流/标签）
-                # P4（V2.12.1）：迁移完成待领取时随 stats 捎个信 —— 前端只在
-                # boot+4s / 切根+4s 各查一次报告，大库迁移超 4s 提示就永远丢了；
-                # 挂在 stats 上等于每次统计刷新都有一次领取机会（报告取走即清）。
-                with _MIGRATE_LOCK:
-                    j["mig"] = _MIGRATE_STATE["done"] is not None
                 return self._json(j)
-            if u.path == "/api/migrate_report":  # 换根迁移报告（取走即清：一次迁移只提示一次）
-                with _MIGRATE_LOCK:
-                    r = _MIGRATE_STATE["done"]
-                    _MIGRATE_STATE["done"] = None
-                return self._json({"report": r})
             if u.path == "/api/recent_view":        # 最近使用视图
                 return self._json({"items": recent_view()})
             if u.path == "/api/marks_view":         # 已标记视图（可按状态过滤）
@@ -14954,8 +14527,7 @@ c.focus();
                        # 没有它们 ⇒ 任意网页一张 <img> 就能让后端起全量索引 / 换根迁移线程、
                        # 逼它写缩略图缓存，还能把「取走即清」的迁移报告吞掉 —— 用户唯一
                        # 一次换根提示被吃掉，界面上看起来什么都没发生。
-                       "/api/stats",           # ensure_index / ensure_nsfw / root_migrate_maybe
-                       "/api/migrate_report",  # 取走即清（破坏性读）
+                       "/api/stats",           # ensure_index / ensure_nsfw
                        "/api/search",          # ensure_index（冷启动会起索引线程）
                        "/api/thumb",           # 写缩略图缓存
                        "/api/trash_thumb",     # 写回收站缩略图缓存
@@ -15235,9 +14807,9 @@ c.focus();
                 if _is_volume_root(Path(new)):
                     return self._json({"error": "不能把磁盘根目录（如 C:\\）或网络共享根设为媒体根目录，"
                                                 "请选择一个具体的文件夹"}, 400)
-                with STATE_LOCK, IDX_LOCK, NSFW_LOCK:
+                with _MUTATION_LOCK, STATE_LOCK, IDX_LOCK, NSFW_LOCK:
                     if STATE.get("root") != new:
-                        STATE["root"] = new
+                        _set_root_locked(new)
                         IDX_GEN[0] += 1
                         IDX_THREAD[0] = None
                         NSFW_GEN[0] += 1
@@ -15249,10 +14821,9 @@ c.focus();
                     # B1-3：换根本身是内存态、一定成功；但「记住它」要写盘。
                     # 写不进去必须说出来 —— 否则用户以为记住了、重启回到旧目录。
                     remembered = add_root(new)
-                pruned = prune_favs(new)          # 清理该 root 下的悬空收藏
-                prune_tags(new)                   # 同步清理悬空标签
+                # 切根不清理失联条目，保留手动清理入口。
                 nsfw_prime(new)                   # NSFW 缓存是按根目录走的，换目录要换表
-                resp = {"ok": True, "root": new, "pruned": pruned}
+                resp = {"ok": True, "root": new, "pruned": 0}
                 if not remembered:
                     _ws = data_write_state()
                     resp["warning"] = ("目录已切换，但「常用目录 / 上次目录」未能写入数据"
@@ -16255,48 +15826,8 @@ c.focus();
                 return self._json(_res)
             if u.path == "/api/bridge/install":     # 把桥接脚本装进 ComfyUI custom_nodes
                 return self._json(bridge_install())
-            if u.path == "/api/root/migrate":       # 换根迁移：设置页手动兜底（同步执行）
-                # 自动迁移靠指纹命中率判断「是不是搬家」，目录结构变过的场景它不敢动；
-                # 这里用户显式指定旧根 —— 人说迁就迁，跳过门槛，逐条验证照做。
-                body = self._post_body
-                try:
-                    d = json.loads(body.decode("utf-8"))
-                    old_root = str((d or {}).get("old_root") or "").strip()
-                except Exception:
-                    return self._json({"error": "bad request"}, 400)
-                if not Path(old_root).is_absolute() or not os.path.isdir(old_root):
-                    return self._json({"error": "旧目录必须是存在且可读的绝对路径"}, 400)
-                try:
-                    old_root = str(Path(old_root).resolve())
-                except (OSError, RuntimeError, ValueError):
-                    return self._json({"error": "旧目录路径无效"}, 400)
-                root = STATE.get("root")
-                if not root:
-                    return self._json({"error": "尚未设置根目录"}, 400)
-                # P3（V2.12.1）：新旧同路径是请求本身的问题，路由层直接 400，
-                # 不必进 _migrate_run 兜一圈再拿 500 表达（审计探针 S4 记录在案）。
-                if os.path.normcase(os.path.normpath(old_root)) == \
-                        os.path.normcase(os.path.normpath(root)):
-                    return self._json({"error": "新旧路径相同，无需迁移"}, 400)
-                # P29（V2.12.1）：手动迁移与自动迁移共用 running 守卫 —— 两路并发
-                # 改同一批表，后写赢前写，谁落盘的都可能是半成品。
-                with _MIGRATE_LOCK:
-                    if _MIGRATE_STATE["running"]:
-                        return self._json({"error": "迁移正在进行中，请稍后再试"}, 409)
-                    _MIGRATE_STATE["running"] = True
-                try:
-                    r = _migrate_run(root, old_root=old_root, manual=True)
-                finally:
-                    with _MIGRATE_LOCK:
-                        _MIGRATE_STATE["running"] = False
-                if r.get("ok") and r.get("migrated"):
-                    log(f"[migrate] 手动迁移完成: {r}")
-                    # P13 同款：设置页同步等到了结果，列表也得立刻见到分数
-                    with NSFW_LOCK:
-                        _building = bool(NSFW["building"])
-                    if not _building:
-                        nsfw_prime(root)
-                return self._json(r, 200 if r.get("ok") else 500)
+            if u.path == "/api/root/migrate":
+                return self._json({"error": "迁移已暂停，原记录仍保留"}, 409)
             if u.path == "/api/nsfw/scan":          # 内容安全：开始检测 / 重新检测
                 # force=1 → 先丢派生缓存重扫（人工纠正表不动）；缺省做增量，秒级完成。
                 # 参数走查询串而不是 body：这个按钮不该因为一个 Content-Type 就被 403 掉。
@@ -18258,7 +17789,7 @@ def main():
         while time.time() < _dl and _port_listening(args.port):
             time.sleep(0.05)
     with STATE_LOCK:
-        STATE["root"] = str(Path(root).resolve())
+        _set_root_locked(str(Path(root).resolve()))
         if _lan_on:
             STATE["lan"] = True
             STATE["token"] = _lan_tok

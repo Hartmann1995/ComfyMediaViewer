@@ -208,9 +208,7 @@ async function pickRoot(v){
   if(!r) return;
   toast("已切换到 "+(r.root||v),"ok");
   loadCoalesced("");
-  /* 若这个根是「旧目录搬了家」，后端此刻正在后台做指纹迁移 —— 稍等一拍取报告，
-     好让用户知道数据找回来了（取走即清，没有迁移时这个请求安静地返回 null）。 */
-  setTimeout(()=>{ try{ mvMigrateReport(); }catch(e){} }, 4000);
+
 }
 
 /* 从「常用目录」移除一条（2026-11-11）。

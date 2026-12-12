@@ -1442,7 +1442,7 @@ async function loadStats(){
   }
   if(tok!==statsTok) return;                       // 已有更新的请求，丢弃
   loadStats._fails=0;                              // 成功即清零连续失败计数
-  if(j.mig) mvMigrateReport();                     // 迁移完成待领取：随 stats 捎信，取走即清（P4，V2.12.1）
+
   S.stats=j.nav||null;
   /* B7-P1-1（2026-10-17）：根目录读不到时左栏显示「—」，但只有一个破折号容易被当成
      界面坏了 —— 首次出现时把原因说清楚（同一条错误只提示一次；盘/权限恢复后复位，
@@ -3135,32 +3135,6 @@ window.closeLb=function(){
       }else toast((r && r.error) || "清空失败", "err");
     }catch(e){ toast("清空失败：" + (e.message || e), "err"); }
   }, {okText:"清空"});
-
-  /* ---- 找回旧目录数据（换根迁移手动兜底）----
-     自动迁移靠指纹命中率判断「是不是搬家」，目录结构变过的场景它不敢动；
-     这里用户显式指定旧根，后端跳过门槛但保留逐条验证。 */
-  const mb = $("#migRun");
-  if(mb) mb.onclick = async ()=>{
-    const inp = $("#migOldRoot");
-    const old = (inp && inp.value || "").trim();
-    if(!old){ toast("请先填旧的根目录完整路径", "err"); return; }
-    confirmDialog("迁移旧目录数据",
-      "把旧目录「" + old + "」的检测结果、人工纠正、收藏、标签、标记迁移到当前根目录？\n\n迁移只改路径，原数据会保留。", async()=>{
-      mb.disabled = true;
-      try{
-        const r = await api("/api/root/migrate", {method:"POST",
-          headers:{"Content-Type":"application/json"}, body:JSON.stringify({old_root:old})});
-        if(r && r.ok && r.migrated){
-          mvToastMigrate(r);
-          if(inp) inp.value = "";
-          nsfwLoadStatus(true); nsfwRefreshList();
-        }else if(r && r.ok){
-          toast((r.reason || "没有可迁移的条目"), "err");
-        }else toast((r && r.error) || "恢复失败", "err");
-      }catch(e){ toast("恢复失败：" + (e.message || e), "err"); }
-      mb.disabled = false;
-    }, {okText:"迁移", okClass:""});
-  };
 
   /* ---- 快捷键 N：循环三态（与 T 切时间轴同款）----
      捕获阶段注册，避免和输入框抢键。 */
