@@ -65,6 +65,7 @@ except ImportError:
 import nsfw as NSFW_ENGINE
 import lora_links
 import root_migration
+import portable_data
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 VIDEO_EXTS = {".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi"}
@@ -172,10 +173,26 @@ def _portable_flag_dir() -> Path:
     return None
 
 
+def _startup_error(message):
+    if os.name == "nt":
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None, message, APP_TITLE, 0x10)
+    else:
+        print(message, file=sys.stderr)
+
+
 def _resolve_data_dir():
     """返回 (数据目录, 模式)。标记文件里可以写 {"dir": "..."} 覆盖落点（相对路径按程序目录算）。"""
     if PORTABLE_FLAG.is_file():
-        target = _portable_flag_dir() or (_exe_dir() / PORTABLE_DATA_NAME)
+        default = _exe_dir() / PORTABLE_DATA_NAME
+        target = _portable_flag_dir() or default
+        # 在日志、自检、数据锁创建任何目录前完成选择。导入模块本身不弹窗、不写盘。
+        if __name__ == "__main__":
+            try:
+                target = portable_data.select(PORTABLE_FLAG, target, default)
+            except (OSError, ValueError, RuntimeError) as ex:
+                _startup_error(f"无法选择便携目录，已停止启动。{ex}")
+                raise SystemExit(1) from ex
         return target, "portable"
     return _user_data_dir(), "user"
 
@@ -16159,97 +16176,19 @@ def datadir_for(mode: str) -> Path:
 
 
 def _migrate_data(src: Path, dst: Path, conflict_backup: bool = True) -> dict:
-    """把源数据目录里 CMV 的条目复制到目标。逐条捕异常。
-
-    `conflict_backup=False`（2026-11-05，A07 补同步专用）：目标端同名但内容不同时
-    **直接覆盖，不生成 `.cmv-conflict-*` 备份**。理由：补同步写的是本轮迁移在
-    收尾时追上的最新版本，目标端那份是本轮自己刚拷过去的中间态、不是「用户既有数据」；
-    再备份一遍只会让新目录里堆一串 `favorites.json.cmv-conflict-<ts>` 垃圾，
-    而真正需要保住的旧数据在**第一次**迁移时已经备份过了。
-
-    ε-11（§6.4）：同名文件分两种情形，不再一律静默跳过 ——
-      · 大小 + mtime 都一致 ⇒ 视为同一份，跳过（来回切换幂等、不产生垃圾文件）；
-      · 内容不同 ⇒ 目标端旧文件先改名备份为 `<名>.cmv-conflict-<ts>` 再写入源端这份。
-        「不覆盖用户数据」的底线不变（P0-2）：旧数据改名保留、可见可恢复，
-        而不是像以前那样原地跳过 —— 来回切换后新目录里跑的还是旧数据，观感等同丢数据。
-    逐条捕异常的理由同批量删除 —— 一个文件坏掉不该让整次迁移失败。
-
-    ⚠️ P0-2：失败**必须上报**。「逐条捕异常」+「返回值里没有失败数」这个组合踩过一个坑：
-      exFAT/满盘/被占用导致 copy2 失败时，后端只 log 一句（无控制台 exe 下这句直接丢弃），
-      返回值只有 {files, skipped} ⇒ 前端看到 files>0 就弹「已切换…复制 N 个文件」。
-      重启后发现 favorites.json / settings.json 没过去，表现就是「数据全丢了」，
-      而真身还躺在旧目录 —— 用户不会回去找。所以这里显式累计 failed 与失败清单。
-    """
-    n_f = n_skip = n_b = n_conf = 0
-    failed = []
-    _ts = str(int(time.time()))
-
-    def _one(s: Path, d: Path):
-        nonlocal n_f, n_skip, n_b, n_conf
-        if d.exists():
-            try:
-                ss, ds = s.stat(), d.stat()
-                if ds.st_size == ss.st_size:
-                    # 小文件与人工纠正数据直接比内容，避免同秒改写被误判为相同。
-                    if ss.st_size <= (1 << 20) or s.name == "nsfw_manual.json":
-                        with open(str(s), "rb") as _a, open(str(d), "rb") as _b:
-                            same = all(chunk == _b.read(len(chunk))
-                                       for chunk in iter(lambda: _a.read(1 << 20), b""))
-                    else:
-                        same = int(ds.st_mtime) == int(ss.st_mtime)
-                    if same:
-                        n_skip += 1                    # 同一份内容：跳过（幂等）
-                        return
-            except OSError:
-                pass
-            if conflict_backup:
-                bak = d.with_name(d.name + ".cmv-conflict-" + _ts)
-                try:
-                    d.rename(bak)                  # 备份目标端旧文件，绝不覆盖
-                    n_conf += 1
-                except OSError as ex:
-                    failed.append({"name": d.name,
-                                   "error": f"同名旧文件备份失败 {type(ex).__name__}: {ex}"})
-                    log(f"[warn] 迁移备份 {d} 失败: {ex}")
-                    return
-        try:
-            d.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(str(s), str(d))
-            n_f += 1
-            n_b += d.stat().st_size
-        except OSError as ex:
-            failed.append({"name": d.name,
-                           "error": f"{type(ex).__name__}: {ex}"})
-            log(f"[warn] 迁移 {s} 失败: {ex}")
-
-    for name in DATA_FILES:
-        s = src / name
-        if s.is_file():
-            _one(s, dst / name)
-    for name in DATA_SUBDIRS:
-        s = src / name
-        if not s.is_dir():
-            continue
-        try:
-            for f in s.iterdir():
-                if f.is_file():
-                    _one(f, dst / name / f.name)
-        except OSError as ex:
-            failed.append({"name": name, "error": f"{type(ex).__name__}: {ex}"})
-            log(f"[warn] 遍历 {s} 失败: {ex}")
-    return {"files": n_f, "skipped": n_skip, "bytes": n_b,
-            "conflicts": n_conf,
-            "failed": len(failed), "failed_items": failed[:20],
-            "dirs": len([x for x in DATA_SUBDIRS if (dst / x).is_dir()])}
+    return portable_data.copy_data(src, dst, DATA_FILES, DATA_SUBDIRS, conflict_backup)
 
 
 def datadir_switch(mode: str, migrate: bool) -> dict:
-    """切换数据目录并落盘标记（F28）。返回给前端的摘要。
+    with _MUTATION_LOCK:
+        if datadir_status()["state"] == "running":
+            return {"error": "已有数据目录迁移正在进行", "busy": True, "restart_required": False}
+        if _DATADIR_PENDING:
+            return {"error": "数据目录已切换，请先重启", "restart_required": True}
+        return _datadir_switch_locked(mode, migrate)
 
-    只写标记、不改内存里的 DATA_DIR —— 那 8 个常量在启动时算好，运行中改不了，
-    所以如实返回 restart_required，由前端引导重启。宁可明说，也不要让用户
-    「切了但当前会话还是老目录」却毫无提示。
-    """
+
+def _datadir_switch_locked(mode, migrate):
     mode = str(mode or "").strip().lower()
     if mode not in ("user", "portable"):
         return {"error": "mode 只能是 user 或 portable"}
@@ -16267,11 +16206,11 @@ def datadir_switch(mode: str, migrate: bool) -> dict:
     # 这时候要给出可读的原因，而不是留一个半途而废的状态。
     try:
         dst.mkdir(parents=True, exist_ok=True)
-        probe = dst / ".cmv-write-test"
-        probe.write_text("x", "utf-8")
-        probe.unlink()
+        with tempfile.NamedTemporaryFile(dir=dst, prefix=".cmv-probe-") as probe:
+            probe.write(b"x")
     except OSError as ex:
-        return {"error": f"目标目录不可写：{dst}（{type(ex).__name__}: {ex}）"}
+        return {"error": f"目标目录不可写：{dst}（{type(ex).__name__}: {ex}）",
+                "restart_required": False}
 
     if migrate:
         # ε-12（§6.3）：迁移挪后台线程 —— 立即返回 migrating，前端轮询
@@ -16286,71 +16225,59 @@ def datadir_switch(mode: str, migrate: bool) -> dict:
 
         def _job():
             try:
-                # A07：resync_src=src ⇒ 收尾时把迁移期间写进旧目录的改动补过去
-                resp = _datadir_finalize(mode, src, dst, _migrate_data(src, dst),
-                                         resync_src=src)
-            except Exception as ex:          # 迁移线程不许静默死：异常也如实落槽
-                import traceback
+                # 首次复制允许源表继续编辑，末轮锁住原表并复核。目标有未完成的事务时不写。
+                with _file_lock(dst / ".data.lock", DATA_LOCK_TIMEOUT) as target_locked:
+                    if not target_locked or (dst / root_migration.PENDING).exists():
+                        raise OSError("目标正在使用或需要先恢复未完成的迁移")
+                    copied = _migrate_data(src, dst)
+                    with _MUTATION_LOCK, _trash_operation_lock(), _data_lock() as ok:
+                        if not ok:
+                            raise DataLockTimeout("数据目录正忙")
+                        resp = _datadir_finalize(mode, src, dst, copied, resync_src=src)
+            except Exception as ex:
                 log("[datadir] 迁移线程异常: " + traceback.format_exc(limit=3))
-                resp = {"error": f"迁移线程异常：{type(ex).__name__}: {ex}"}
+                resp = {"error": f"迁移未完成，保留原目录：{ex}", "restart_required": False}
             with _DD_MIG_LOCK:
                 _DD_MIG["state"] = "error" if resp.get("error") else "done"
                 _DD_MIG["result"] = resp
 
         threading.Thread(target=_job, name="datadir-migrate", daemon=True).start()
         return {"migrating": True, "mode": mode, "dir": str(dst), "from": str(src),
-                "restart_required": True}
+                "restart_required": False}
     return _datadir_finalize(mode, src, dst,
                              {"files": 0, "skipped": 0, "bytes": 0,
                               "failed": 0, "failed_items": [], "dirs": 0})
 
+
 def _datadir_finalize(mode: str, src: Path, dst: Path, copied: dict,
                       resync_src: Path = None) -> dict:
-    """ε-12（§6.3）：迁移完成后的收尾 —— 写/删便携标记并构造响应。
-
-    从 datadir_switch 拆出来：同步路径（不迁移）与后台迁移线程共用。
-
-    A07（2026-11-05 审计复核）：`resync_src` 给了就在写标记**之前**再同步一次。
-    迁移跑在后台线程（几秒到几分钟），而 `DATA_DIR` 在运行期不变 —— 期间用户
-    改的收藏 / 标签 / 人工标注 / 设置全都写进**旧目录**，迁移线程早就扫过那些文件了。
-    迁移完成 → 写便携标记 → 用户重启 → `DATA_DIR` 指向新目录 ⇒ 这段时间的改动
-    整体消失（新目录里只有迁移开始那一刻的快照）。
-    `_migrate_data` 本身是幂等的（同内容跳过、不同内容备份后覆盖），所以迁移收尾时
-    再跑一遍就是天然增量同步。窗口被压到「补同步 → 写标记」之间这几毫秒。
-    """
-    if resync_src is not None:
-        try:
+    """在完成两轮复制和逐项复核后才切换启动标记；当前进程始终使用源目录。"""
+    global _DATADIR_PENDING
+    try:
+        if resync_src is not None:
+            if copied.get("critical_failed", copied.get("failed", 0)):
+                raise OSError(f"关键数据复制失败：{copied.get('failed_items', [])[:3]}")
             tail = _migrate_data(resync_src, dst, conflict_backup=False)
-        except Exception as ex:              # 补同步失败不许把整次迁移判成失败
-            tail = {"files": 0, "skipped": 0, "bytes": 0, "conflicts": 0,
-                    "failed": 1, "failed_items": [{"name": "（迁移期间的增量同步）",
-                                                   "error": f"{type(ex).__name__}: {ex}"}]}
-        copied = {
-            "files": int(copied.get("files") or 0) + int(tail.get("files") or 0),
-            "skipped": int(copied.get("skipped") or 0) + int(tail.get("skipped") or 0),
-            "bytes": int(copied.get("bytes") or 0) + int(tail.get("bytes") or 0),
-            "conflicts": int(copied.get("conflicts") or 0) + int(tail.get("conflicts") or 0),
-            "failed": int(copied.get("failed") or 0) + int(tail.get("failed") or 0),
-            "failed_items": (list(copied.get("failed_items") or [])
-                             + list(tail.get("failed_items") or []))[:20],
-            "dirs": copied.get("dirs") or 0,
-            "resynced": int(tail.get("files") or 0),   # 迁移期间新写入、本次补过去的条数
-        }
-    if mode == "portable":
-        try:
-            tmp = PORTABLE_FLAG.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"dir": str(dst)}, ensure_ascii=False, indent=1), "utf-8")
-            tmp.replace(PORTABLE_FLAG)
-        except OSError as ex:
-            return {"error": f"便携标记写入失败：{PORTABLE_FLAG}（{type(ex).__name__}: {ex}）",
-                    "migrated": copied}
-    else:
-        try:
-            if PORTABLE_FLAG.exists():
-                PORTABLE_FLAG.unlink()
-        except OSError as ex:
-            return {"error": f"便携标记删除失败：{PORTABLE_FLAG}（{type(ex).__name__}: {ex}）",
-                    "migrated": copied}
+            for field in ("files", "skipped", "bytes", "conflicts", "failed", "critical_failed"):
+                copied[field] = copied.get(field, 0) + tail.get(field, 0)
+            copied["failed_items"] = (copied.get("failed_items", []) + tail.get("failed_items", []))[:20]
+            copied["resynced"] = tail["files"]
+            if tail.get("critical_failed", tail.get("failed", 0)):
+                raise OSError(f"关键数据补同步失败：{tail.get('failed_items', [])[:3]}")
+            portable_data.verify(src, dst)
+        if mode == "portable":
+            # 自定义的绝对路径、相对路径都保留原有含义。新建的默认配置始终随程序移动。
+            cfg = {"dir": PORTABLE_DATA_NAME if dst == _exe_dir() / PORTABLE_DATA_NAME else str(dst)}
+            if _portable_flag_dir() == dst:
+                cfg = json.loads(PORTABLE_FLAG.read_text("utf-8"))
+            portable_data.write_flag(PORTABLE_FLAG, cfg)
+        else:
+            portable_data.write_flag(PORTABLE_FLAG, None)
+        _DATADIR_PENDING = True
+        _MIGRATION_PLANS.clear()
+    except (ValueError, OSError) as ex:
+        return {"error": f"未切换数据目录，原数据保留在 {src}。{ex}",
+                "migrated": copied, "restart_required": False}
     log(f"[datadir] 切换为 {mode}：{src} -> {dst}（迁移 {copied['files']} 个文件"
         f"，跳过 {copied['skipped']} 个已存在，失败 {copied.get('failed', 0)} 个）")
     # P0-2：有文件没搬过去时，别让前端报「一切正常」—— 带上 partial 让 UI 改用警告色
@@ -16421,7 +16348,7 @@ def sysinfo() -> dict:
             "flag_exists": PORTABLE_FLAG.is_file(),
             "pending": (("portable" if PORTABLE_FLAG.is_file() else "user") != DATA_MODE),
             "targets": {"user": str(_user_data_dir()),
-                        "portable": str(_exe_dir() / PORTABLE_DATA_NAME)},
+                        "portable": str(datadir_for("portable"))},
         },
         "thumbs": dict(_dir_usage(THUMB_DIR), dir=str(THUMB_DIR)),
         # B1-3：数据目录写入状态（与 /api/info 同源）。设置页「数据」页每次刷新都会
@@ -17838,14 +17765,6 @@ def _start_tray(httpd, url):
     state["icon"] = icon
     threading.Thread(target=icon.run, daemon=True).start()
     return icon
-
-
-def _startup_error(message):
-    if os.name == "nt":
-        import ctypes
-        ctypes.windll.user32.MessageBoxW(None, message, APP_TITLE, 0x10)
-    else:
-        print(message, file=sys.stderr)
 
 
 def main():

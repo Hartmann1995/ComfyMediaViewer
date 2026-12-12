@@ -18,6 +18,7 @@ from urllib.parse import urlencode
 import lora_links
 import nsfw
 import root_migration
+import portable_data
 import server
 import ws_client
 
@@ -271,6 +272,70 @@ class RequestBoundaries(unittest.TestCase):
                 self.assertTrue(ok)
                 self.assertEqual(root_migration.snapshot(self.data), original)
                 self.assertFalse((self.data / root_migration.PENDING).exists())
+
+    def test_portable_location_choice_never_merges_or_recreates_missing_old_root(self):
+        flag = self.root / "portable.flag"
+        local = self.root / "cmv-data"
+        local.mkdir()
+        (local / "settings.json").write_bytes(b"{}")
+        old = self.root / "custom" / "cmv-data"
+        original = json.dumps({"dir": str(old)}).encode()
+        flag.write_bytes(original)
+        with self.assertRaises(SystemExit):
+            portable_data.select(flag, old, local, lambda text, available: 2)
+        self.assertFalse(old.exists())
+        self.assertEqual(flag.read_bytes(), original)
+        old.mkdir(parents=True)
+        (old / "settings.json").write_bytes(b'{"old":true}')
+        self.assertEqual(portable_data.select(flag, old, local, lambda *_: 7), old)
+        self.assertEqual(json.loads(flag.read_bytes())["dir"], str(old))
+        self.assertEqual(portable_data.select(flag, old, local, lambda *_: self.fail()), old)
+        flag.write_bytes(original)
+        self.assertEqual(portable_data.select(flag, old, local, lambda *_: 6), local)
+        self.assertEqual(json.loads(flag.read_bytes())["dir"], "cmv-data")
+        self.assertTrue(any(f.read_bytes() == original for f in self.root.glob("portable.flag.*.bak")))
+        self.assertEqual((local / "settings.json").read_bytes(), b"{}")
+        self.assertEqual((old / "settings.json").read_bytes(), b'{"old":true}')
+
+    def test_portable_critical_failures_leave_original_flag_and_files(self):
+        flag = self.root / "portable.flag"
+        dst = self.root / "copy"
+        flag.write_bytes(b'{"dir":"previous"}')
+        with patch.multiple(server, PORTABLE_FLAG=flag, _DATADIR_PENDING=False):
+            for stage in ("copy", "tail", "trash", "flag"):
+                self.trash_index.write_bytes(b'{"key":{"stored":"missing.png"}}' if stage == "trash" else b"{}")
+                with self.subTest(stage=stage):
+                    if stage == "copy":
+                        with patch.object(portable_data.shutil, "copy2", side_effect=OSError("full")):
+                            result = server._migrate_data(self.data, dst)
+                    else:
+                        result = server._migrate_data(self.data, dst)
+                    failure = (patch.object(server, "_migrate_data", return_value=dict(
+                        files=0, failed=1, critical_failed=1)) if stage == "tail" else
+                        patch.object(portable_data, "write_flag", side_effect=OSError("readonly"))
+                        if stage == "flag" else patch.object(server, "log"))
+                    with failure:
+                        out = server._datadir_finalize("portable", self.data, dst, result, self.data)
+                    self.assertIn("error", out)
+                    self.assertFalse(out["restart_required"])
+                    self.assertFalse(server._DATADIR_PENDING)
+                    self.assertEqual(flag.read_bytes(), b'{"dir":"previous"}')
+                    self.assertEqual(self.settings.read_bytes(), self.original_settings)
+
+    def test_portable_large_trash_same_timestamp_is_verified_by_content(self):
+        target = self.root / "new-data"
+        (target / "trash").mkdir(parents=True)
+        item = self.trash / "key.png"
+        other = target / "trash" / "key.png"
+        item.write_bytes(b"A" * 1100000)
+        other.write_bytes(b"B" * 1100000)
+        os.utime(other, ns=(item.stat().st_atime_ns, item.stat().st_mtime_ns))
+        self.trash_index.write_bytes(b'{"key":{"stored":"key.png"}}')
+        result = server._migrate_data(self.data, target)
+        self.assertEqual(result["failed"], 0)
+        self.assertEqual(result["conflicts"], 1)
+        portable_data.verify(self.data, target)
+        self.assertEqual(item.read_bytes(), other.read_bytes())
 
     def test_data_directory_migration_preserves_manual_labels(self):
         with patch.object(server, "_NSFW_MANUAL", {"at": -1.0, "map": {}}):
