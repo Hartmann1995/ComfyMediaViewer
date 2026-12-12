@@ -9500,6 +9500,7 @@ def _nsfw_builder(root: str, model: str, mygen: int = None):
             old, _at = _load_nsfw_cache(root, model)
             partial = _nsfw_resume(root, model, epoch)
         task_id = f"{time.time_ns()}-{mygen}-{secrets.token_hex(6)}"
+        incomplete = False
         imgs = []
         stack, seen = [(str(Path(root)), 0)], set()
         try:
@@ -9523,9 +9524,9 @@ def _nsfw_builder(root: str, model: str, mygen: int = None):
                             elif os.path.splitext(e.name)[1].lower() in NSFW_IMG_EXTS:
                                 imgs.append(e.path)
                         except OSError:
-                            continue
+                            incomplete = True
             except OSError:
-                continue
+                incomplete = True
         with NSFW_LOCK:
             if _superseded():
                 return
@@ -9588,6 +9589,7 @@ def _nsfw_builder(root: str, model: str, mygen: int = None):
                                 f"{p}（{NSFW_ENGINE.last_load_error(model) or '该图解码失败'}）")
                         continue
                     if stamp != _nsfw_stamp(os.stat(p)):
+                        incomplete = True
                         skipped += 1
                         continue
                     fresh[key] = newmap[key] = {"m": int(st.st_mtime), "s": st.st_size,
@@ -9595,6 +9597,7 @@ def _nsfw_builder(root: str, model: str, mygen: int = None):
                                                 "sc": r["sc"], "tp": r["top"]}
                     changed = True
             except Exception as ex:              # 单张出错不得拖垮整批（_index_builder 同款兜底）
+                incomplete = True
                 log(f"[warn] NSFW 跳过 {os.path.basename(p)}: {type(ex).__name__}: {ex}")
                 continue
             with NSFW_LOCK:
@@ -9606,6 +9609,14 @@ def _nsfw_builder(root: str, model: str, mygen: int = None):
             if stopped:
                 _abort_save()
                 return
+        if incomplete:
+            saved = _abort_save()
+            with NSFW_LOCK:
+                if not _superseded():
+                    NSFW.update(map=old, built_at=_at, building=False,
+                                last_error="部分目录或文件无法读取，已保留原评分" +
+                                           ("" if saved else "，进度保存失败"))
+            return
         # 「跑完但零结果」是这条链路最坏的形态：进度照走满、状态报「完成」，
         # 用户以为保护在生效。按失败率如实留痕，交给 nsfw_status 带出去。
         _lerr = ""
@@ -9746,8 +9757,7 @@ def _nsfw_start_locked(force):
         return {"ok": False, "error": f"旧缓存未能清理：{ex}"}
     model = load_nsfw_model()
     with NSFW_LOCK:
-        # 清缓存与载模型都在锁外，并发点两次可能双双穿过上面那道 building 预检；
-        # 这里必须再挡一次，否则同一档位会各起一条推理线程、两条都写 NSFW["map"]。
+        # 重新检查根目录和已有线程，避免启动重叠的扫描。
         if STATE.get("root") != root:
             return {"ok": False, "error": "根目录已切换，请重试"}
         t = NSFW_THREAD[0]
@@ -9859,7 +9869,20 @@ def _apply_migration(request):
             raise root_migration.Changed("预览无效或已使用，请重新预览")
         roots = _migration_snapshot()
     items = root_migration.selection(plan, request)
-    root_migration.check(plan, items, DATA_DIR, roots, hash_files=True)
+    # 用原生只读句柄跨过哈希与提交之间的间隔。同大小、同时间的原位覆盖也不可穿过。
+    with contextlib.ExitStack() as held:
+        for row in items:
+            for key, identity in zip(("source", "target"), row["fingerprints"]):
+                if identity is not None:
+                    try:
+                        held.enter_context(dupe_files.hold_read(row[key]))
+                    except OSError as ex:
+                        raise root_migration.Changed(f"文件已变化或被占用，请重新预览：{row[key]}") from ex
+        root_migration.check(plan, items, DATA_DIR, roots, hash_files=True)
+        return _commit_migration(plan, items)
+
+
+def _commit_migration(plan, items):
     with _MUTATION_LOCK, _data_lock() as ok:
         if not ok:
             raise DataLockTimeout("数据目录正忙，请重新预览")
@@ -12368,6 +12391,11 @@ def _dupe_delete(data):
         with _MUTATION_LOCK, _trash_operation_lock():
             if scan["root"] != _root_snapshot() or scan["until"] <= time.monotonic():
                 return stale
+            if _DATADIR_PENDING or datadir_status()["state"] == "running":
+                response = {"error": "数据目录正在切换，请完成切换并重启后重新扫描"}, 409
+                with _DUPE_LOCK:
+                    scan["requests"][rid] = fingerprint, response
+                return response
             for gid, members, remove in selected:
                 recovery = []
                 try:

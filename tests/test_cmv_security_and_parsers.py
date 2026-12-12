@@ -225,6 +225,17 @@ class RequestBoundaries(unittest.TestCase):
             self.assertIn(str(self.photo), root_migration._paths(json.loads(contents)), name)
         self.assertEqual(self.request(route + "/apply", req)[0], 409)
 
+    @unittest.skipUnless(os.name == "nt", "case-insensitive Windows file names")
+    def test_migration_targets_actual_filename_case(self):
+        old, src = self._migration_pair()
+        actual = self.photo.with_name("Example.PNG")
+        self.photo.rename(actual)
+        server.TAGS_FILE.write_text(json.dumps({str(src): ["old"]}))
+        plan = server._preview_migration(str(old))
+        self.assertEqual(plan["items"][0]["target"], str(actual))
+        server._apply_migration(dict(plan_id=plan["plan_id"], items=[plan["items"][0]["item_id"]]))
+        self.assertEqual(server.load_tags()[str(actual)], ["old"])
+
     def test_root_migration_checks_content_edit_and_generation(self):
         old, src = self._migration_pair()
 
@@ -255,6 +266,22 @@ class RequestBoundaries(unittest.TestCase):
         request = plan()
         request["confirm_unverified"] = request["items"]
         self.assertEqual(server._apply_migration(request)["copied"], 1)
+
+    @unittest.skipUnless(os.name == "nt", "Windows read-sharing semantics")
+    def test_migration_holds_verified_files_until_commit(self):
+        old, src = self._migration_pair()
+        plan = server._preview_migration(str(old))
+        commit = server._commit_migration
+
+        def attempt_overwrite(plan, items):
+            for path in (src, self.photo):
+                with self.assertRaises(PermissionError):
+                    path.write_bytes(b"X" * path.stat().st_size)
+            return commit(plan, items)
+
+        with patch.object(server, "_commit_migration", attempt_overwrite):
+            self.assertTrue(server._apply_migration(dict(
+                plan_id=plan["plan_id"], items=[plan["items"][0]["item_id"]]))["ok"])
 
     def test_failed_backup_and_third_table_write_leave_all_original_bytes(self):
         old, _ = self._migration_pair()
@@ -508,6 +535,30 @@ class RequestBoundaries(unittest.TestCase):
             self.assertEqual(len(calls), 3)
             server.nsfw_clear_cache()
             self.assertFalse(server._nsfw_resume(gallery, "light", None))
+
+    def test_partial_directory_failure_keeps_complete_cache_and_new_progress(self):
+        blocked = self.gallery / "offline"
+        blocked.mkdir()
+        gallery = str(self.gallery)
+        scan = os.scandir
+
+        def scoped_scan(path):
+            if Path(path) == blocked:
+                raise PermissionError("unavailable")
+            return scan(path)
+
+        engine = SimpleNamespace(warm=lambda m: True, predict=lambda *args: {"sc": 0.2, "top": "neutral"})
+        with patch.multiple(server, NSFW_ENGINE=engine, NSFW_DIR=self.root / "scores",
+                            NSFW_GEN=[1], NSFW_THREAD=[None], NSFW=dict(server.NSFW)):
+            scores = {str(blocked / "original.png"): {"sc": 0.95}}
+            self.assertTrue(server._save_nsfw_cache(scores, gallery, "light"))
+            cache = server._nsfw_cache_path(gallery)
+            original = cache.read_bytes()
+            with patch.object(os, "scandir", scoped_scan):
+                server._nsfw_builder(gallery, "light")
+            self.assertEqual(cache.read_bytes(), original)
+            self.assertIn("无法读取", server.NSFW["last_error"])
+            self.assertIn(str(self.photo), server._nsfw_resume(gallery, "light", None))
 
     def test_nsfw_model_switch_and_late_worker_cannot_publish(self):
         gallery = str(self.gallery)

@@ -200,6 +200,13 @@ class DuplicateDeletion(unittest.TestCase):
         self.assertEqual(server._dupe_delete(request)[1], 409)
         self.assert_unchanged()
 
+    def test_directory_switch_requires_restart_before_dupe_cleanup(self):
+        request = self.request()
+        with patch.object(server, "_DATADIR_PENDING", True):
+            self.assertEqual(server._dupe_delete(request)[1], 409)
+        self.assertEqual(server._dupe_delete(request)[1], 409)
+        self.assert_unchanged()
+
     def test_hard_links_are_not_deletable(self):
         os.link(self.first, self.root / "alias.png")
         scan = self.scan()

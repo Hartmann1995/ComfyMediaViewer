@@ -133,6 +133,9 @@ def preview(directory, roots, old, raw, map_path, extensions):
         conflicts = [name for name in keys if _key(dest) in occupied[name]]
         before = _identity(src, old, directory, hash_file=True)
         after = _identity(dest, root, directory, hash_file=True)
+        if after is not None:
+            # Windows 目录项的真实大小写可能与旧路径不同。各表按显示路径精确取值。
+            entry["target"] = str(Path(dest).resolve(strict=True))
         if after is None:
             state = "unavailable"
         elif before is None:

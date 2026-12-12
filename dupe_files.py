@@ -39,6 +39,20 @@ if os.name == "nt":
                     ("FileNameLength", DWORD), ("FileName", WCHAR * 1)]
 
 
+@contextlib.contextmanager
+def hold_read(path):
+    """Hold a Win32 read share through a metadata commit without consuming a CRT fd."""
+    if os.name != "nt":
+        raise OSError("当前平台无法锁定迁移中的文件")
+    handle = _create(str(path), 0x80000000, 1, None, 3, 0x80, None)
+    if handle == HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        yield
+    finally:
+        _close(handle)
+
+
 def _open(path, *, remove=False, create=False):
     if os.name != "nt":
         raise OSError("此平台无法锁定文件身份，查重仅支持预览")
