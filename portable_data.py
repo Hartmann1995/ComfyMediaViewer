@@ -45,9 +45,20 @@ def _summary(path):
 def _ask(text, can_keep):
     if os.name != "nt":
         raise RuntimeError(text)
-    # IDYES = use the copy alongside the program, IDNO = keep the configured path.
-    return ctypes.windll.user32.MessageBoxW(None, text, "选择便携数据目录",
-                                            0x30 | (0x103 if can_keep else 0x101))
+    # 命名事件只存在于对话框打开期间，桌面壳据此暂停后端启动倒计时。
+    marker = os.environ.get("CMV_PORTABLE_PROMPT")
+    event = None
+    if marker:
+        create = ctypes.windll.kernel32.CreateEventW
+        create.restype = ctypes.c_void_p
+        event = create(None, True, True, marker)
+    try:
+        # IDYES = use the copy alongside the program, IDNO = keep the configured path.
+        return ctypes.windll.user32.MessageBoxW(None, text, "选择便携数据目录",
+                                                0x30 | (0x103 if can_keep else 0x101))
+    finally:
+        if event:
+            ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(event))
 
 
 def write_flag(flag, config):
@@ -79,10 +90,10 @@ def select(flag, configured, default, ask=_ask):
     available = configured.is_dir()
     if available and (not default.is_dir() or cfg.get("selected_for") == str(flag.parent)):
         return configured
-    old_data, old_info = _summary(configured)
     new_data, new_info = _summary(default)
-    if available and not (old_data and new_data):
+    if available and not new_data:
         return configured
+    _, old_info = _summary(configured)
     text = (f"标记中的位置{'（不可用）' if not available else ''}\n{old_info}\n\n"
             f"程序旁的位置\n{new_info}\n\n两处数据不会自动合并。")
     text += ("\n选「是」使用程序旁的数据，选「否」沿用标记中的位置，选「取消」退出。"
@@ -118,7 +129,7 @@ def _files(root, name):
     return [f for f in folder.iterdir() if not f.is_dir() and _regular(f)]
 
 
-def _copy_file(src, dst, important, backup, result):
+def _copy_file(src, dst, important, result):
     size = src.stat().st_size
     exists = _regular(dst)
     if exists and size == dst.stat().st_size:
@@ -132,7 +143,7 @@ def _copy_file(src, dst, important, backup, result):
         shutil.copy2(src, tmp)
         if important and _digest(src) != _digest(tmp):
             raise OSError(f"目标校验失败：{src.name}")
-        if exists and backup:
+        if exists:
             bak = dst.with_name(f"{dst.name}.cmv-conflict-{time.time_ns()}")
             shutil.copy2(dst, bak)
             if important and _digest(dst) != _digest(bak):
@@ -145,7 +156,7 @@ def _copy_file(src, dst, important, backup, result):
         tmp.unlink(missing_ok=True)
 
 
-def copy_data(src, dst, files, subdirs, conflict_backup):
+def copy_data(src, dst, files, subdirs):
     result = dict(files=0, skipped=0, bytes=0, conflicts=0, failed=0, critical_failed=0,
                   failed_items=[], dirs=0)
 
@@ -158,7 +169,7 @@ def copy_data(src, dst, files, subdirs, conflict_backup):
     def one(p, important):
         try:
             if _regular(p):
-                _copy_file(p, dst / p.relative_to(src), important, conflict_backup, result)
+                _copy_file(p, dst / p.relative_to(src), important, result)
         except OSError as ex:
             failure(p.name, ex, important)
 

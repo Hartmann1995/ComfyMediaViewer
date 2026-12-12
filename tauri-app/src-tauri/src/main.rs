@@ -216,6 +216,7 @@ mod win32 {
             buf: *mut u16,
             size: *mut u32,
         ) -> i32;
+        pub fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> Handle;
         pub fn CloseHandle(obj: Handle) -> i32;
         pub fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> Handle;
         pub fn Thread32First(snapshot: Handle, entry: *mut ThreadEntry) -> i32;
@@ -391,6 +392,7 @@ fn spawn_backend(port: u16, children: &Mutex<Option<Child>>) -> Result<(), Strin
     let _ = BACKEND_EXE.set(path.clone());
     let mut cmd = Command::new(&path);
     cmd.args(["--port", &port.to_string(), "--no-browser"]);
+    cmd.env("CMV_PORTABLE_PROMPT", portable_prompt_name());
     if let Some(dir) = app_dir() {
         cmd.arg("--app-dir").arg(dir);
     }
@@ -649,6 +651,20 @@ enum WaitOutcome {
     Timeout,
 }
 
+fn portable_prompt_name() -> String {
+    format!(r"Local\CMV.PortableChoice.{}", std::process::id())
+}
+
+fn portable_prompt_open(name: &[u16]) -> bool {
+    // 只需要确认对话框持有的事件仍存在，不触发事件。最后一个句柄关闭时自动销毁。
+    let handle = unsafe { win32::OpenEventW(0x0010_0000, 0, name.as_ptr()) };
+    if handle.is_null() {
+        return false;
+    }
+    unsafe { win32::CloseHandle(handle) };
+    true
+}
+
 /// 轮询直到后端端口就绪且身份匹配（ε-10 / 7-7：不再只看 TCP 可连）。
 ///
 /// P1-3：每一轮都顺手看一眼子进程。后端因为 bind 失败 / 缺运行库 / 被杀软拦下
@@ -656,8 +672,14 @@ enum WaitOutcome {
 /// 白等满 60 秒（用户看到的差别是「1 秒内报错」和「转圈一分钟」）。
 fn wait_backend(children: &Mutex<Option<Child>>, port: u16, timeout_secs: u64) -> WaitOutcome {
     let timeout = Duration::from_secs(timeout_secs);
-    let start = Instant::now();
-    while start.elapsed() < timeout {
+    let prompt: Vec<u16> = portable_prompt_name().encode_utf16().chain(Some(0)).collect();
+    let mut start = Instant::now();
+    while !EXITING.load(Ordering::Acquire) {
+        if portable_prompt_open(&prompt) {
+            start = Instant::now();
+        } else if start.elapsed() >= timeout {
+            break;
+        }
         if probe_backend_identity(port) {
             return WaitOutcome::Ready;
         }
@@ -1320,6 +1342,22 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_choice_wait_ends_when_dialog_handle_closes() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateEventW(attrs: *mut std::ffi::c_void, manual: i32, signaled: i32,
+                            name: *const u16) -> win32::Handle;
+        }
+        let name: Vec<u16> = portable_prompt_name().encode_utf16().chain(Some(0)).collect();
+        assert!(!portable_prompt_open(&name));
+        let event = unsafe { CreateEventW(std::ptr::null_mut(), 1, 1, name.as_ptr()) };
+        assert!(!event.is_null());
+        assert!(portable_prompt_open(&name));
+        unsafe { win32::CloseHandle(event) };
+        assert!(!portable_prompt_open(&name));
+    }
 
     #[test]
     fn startup_probe_preserves_existing_files() {

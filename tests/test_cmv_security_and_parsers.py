@@ -97,6 +97,16 @@ class RequestBoundaries(unittest.TestCase):
         response.begin()
         return response.status, response.headers, response.read()
 
+    def test_paired_lan_cannot_submit_dupes_or_preview_and_commit_migrations(self):
+        for route in ("/api/dupes/delete", "/api/root/migrate", "/api/root/migrate/apply"):
+            with self.subTest(route=route):
+                code, _, response = self.request(route, {}, remote=True)
+                self.assertEqual(code, 403)
+                self.assertTrue(json.loads(response)["readonly"])
+                self.assertEqual(self.request(route, b"{}", headers={"Content-Type": "text/plain"})[0], 403)
+                self.assertEqual(self.request(route, {}, headers={"Sec-Fetch-Site": "cross-site",
+                                                                  "Origin": "https://example.invalid"})[0], 403)
+
     def test_paired_lan_client_cannot_change_global_preferences(self):
         for prefs in ({"delete_mode": "system"}, {"trash_keep_days": 1},
                       {"download_dir": str(self.root)}, {"nsfw_threshold": 0.75}):
@@ -360,6 +370,21 @@ class RequestBoundaries(unittest.TestCase):
                     self.assertFalse(server._DATADIR_PENDING)
                     self.assertEqual(flag.read_bytes(), b'{"dir":"previous"}')
                     self.assertEqual(self.settings.read_bytes(), self.original_settings)
+
+    def test_portable_resync_backs_up_newly_conflicting_destination(self):
+        flag = self.root / "portable.flag"
+        dst = self.root / "copy"
+        dst.mkdir()
+        previous = b'{"other":["existing"]}'
+        (dst / "tags.json").write_bytes(previous)
+        first = server._migrate_data(self.data, dst)
+        server.TAGS_FILE.write_bytes(b'{"source":["new"]}')
+        with patch.multiple(server, PORTABLE_FLAG=flag, _DATADIR_PENDING=False, _MIGRATION_PLANS={}):
+            result = server._datadir_finalize("portable", self.data, dst, first, self.data)
+            self.assertTrue(result["ok"])
+            backup, = dst.glob("tags.json.cmv-conflict-*")
+            self.assertEqual(backup.read_bytes(), previous)
+            self.assertEqual((dst / "tags.json").read_bytes(), server.TAGS_FILE.read_bytes())
 
     def test_portable_large_trash_same_timestamp_is_verified_by_content(self):
         target = self.root / "new-data"

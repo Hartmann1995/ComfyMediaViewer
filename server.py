@@ -16349,8 +16349,8 @@ def datadir_for(mode: str) -> Path:
     return _user_data_dir()
 
 
-def _migrate_data(src: Path, dst: Path, conflict_backup: bool = True) -> dict:
-    return portable_data.copy_data(src, dst, DATA_FILES, DATA_SUBDIRS, conflict_backup)
+def _migrate_data(src: Path, dst: Path) -> dict:
+    return portable_data.copy_data(src, dst, DATA_FILES, DATA_SUBDIRS)
 
 
 def datadir_switch(mode: str, migrate: bool) -> dict:
@@ -16431,7 +16431,8 @@ def _datadir_finalize(mode: str, src: Path, dst: Path, copied: dict,
         if resync_src is not None:
             if copied.get("critical_failed", copied.get("failed", 0)):
                 raise OSError(f"关键数据复制失败：{copied.get('failed_items', [])[:3]}")
-            tail = _migrate_data(resync_src, dst, conflict_backup=False)
+            # 首轮跳过的文件也可能在复制期间才发生冲突。末轮同样先备份目标。
+            tail = _migrate_data(resync_src, dst)
             for field in ("files", "skipped", "bytes", "conflicts", "failed", "critical_failed"):
                 copied[field] = copied.get(field, 0) + tail.get(field, 0)
             copied["failed_items"] = (copied.get("failed_items", []) + tail.get("failed_items", []))[:20]
