@@ -64,6 +64,7 @@ except ImportError:
 # 打包成 exe 时 nsfw 必须进 hiddenimports（见 ComfyMediaViewer.spec）。
 import nsfw as NSFW_ENGINE
 import lora_links
+import root_migration
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 VIDEO_EXTS = {".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi"}
@@ -223,6 +224,12 @@ def _data_lock(timeout=None):
         if got:
             _DATA_DEPTH.n = 1
         try:
+            if got:
+                try:
+                    if root_migration.recover(DATA_DIR):
+                        _refresh_migrated_tables()
+                except (OSError, root_migration.Changed) as ex:
+                    raise DataLockTimeout(str(ex)) from ex
             yield got
         finally:
             if got:
@@ -9715,6 +9722,68 @@ def _migrate_target(key, old_prefix, new_root):
     return os.path.normpath(os.path.join(new_root, relative))
 
 
+_MIGRATION_PLANS = {}
+
+
+def _refresh_migrated_tables():
+    for name in root_migration.TABLES:
+        _invalidate_json(DATA_DIR / name)
+    with _NSFW_MANUAL_LOCK:
+        _NSFW_MANUAL.update(at=None, map={})
+    census_invalidate()
+
+
+def _migration_snapshot():
+    if datadir_status()["state"] == "running" or _DATADIR_PENDING:
+        raise root_migration.Changed("数据目录切换中，请完成切换并重启后重新预览")
+    return _root_snapshot()
+
+
+def _preview_migration(old):
+    if not isinstance(old, str):
+        raise ValueError("旧目录应为完整路径")
+    with _MUTATION_LOCK, _data_lock() as ok:
+        if not ok:
+            raise DataLockTimeout("数据目录正忙，请重试")
+        roots = _migration_snapshot()
+        raw = root_migration.snapshot(DATA_DIR)
+    plan = root_migration.preview(DATA_DIR, roots, old.strip(), raw,
+                                  lambda p, src, dst: _migrate_target(p, _dir_cmp(src), dst),
+                                  MEDIA_EXTS)
+    with _MUTATION_LOCK:
+        root_migration.check(plan, [], DATA_DIR, _migration_snapshot(), hash_files=False)
+        plan_id = secrets.token_urlsafe(24)
+        while len(_MIGRATION_PLANS) >= 4:
+            _MIGRATION_PLANS.pop(next(iter(_MIGRATION_PLANS)))
+        _MIGRATION_PLANS[plan_id] = plan
+    items = [{k: v for k, v in item.items() if k not in ("fingerprints", "keys")}
+             for item in plan["rows"].values()]
+    return {"ok": True, "preview_only": True, "plan_id": plan_id, "items": items,
+            "new_root": roots[0], "old_root": plan["old"], "counts": plan["counts"],
+            "expires_in": root_migration.TTL}
+
+
+def _apply_migration(request):
+    plan_id = request.get("plan_id")
+    with _MUTATION_LOCK:
+        plan = _MIGRATION_PLANS.pop(plan_id, None) if isinstance(plan_id, str) else None
+        if not plan:
+            raise root_migration.Changed("预览无效或已使用，请重新预览")
+        roots = _migration_snapshot()
+    items = root_migration.selection(plan, request)
+    root_migration.check(plan, items, DATA_DIR, roots, hash_files=True)
+    with _MUTATION_LOCK, _data_lock() as ok:
+        if not ok:
+            raise DataLockTimeout("数据目录正忙，请重新预览")
+        with FAV_LOCK, TAGS_LOCK, MARKS_LOCK, RECENT_LOCK, _NSFW_MANUAL_WLOCK:
+            root_migration.check(plan, items, DATA_DIR, _migration_snapshot(), hash_files=False)
+            try:
+                backup = root_migration.commit(DATA_DIR, plan, items)
+            finally:
+                _refresh_migrated_tables()
+    return {"ok": True, "migrated": True, "copied": len(items), "backup": backup}
+
+
 def nsfw_status() -> dict:
     """设置面板与前端启动查询用。扫描进行中不统计 counts ——
     进度轮询每隔一秒来一次，全表遍历一次没必要。"""
@@ -15826,8 +15895,22 @@ c.focus();
                 return self._json(_res)
             if u.path == "/api/bridge/install":     # 把桥接脚本装进 ComfyUI custom_nodes
                 return self._json(bridge_install())
-            if u.path == "/api/root/migrate":
-                return self._json({"error": "迁移已暂停，原记录仍保留"}, 409)
+            if u.path in ("/api/root/migrate", "/api/root/migrate/apply"):
+                if not self._local_direct():
+                    return self._json({"error": "仅限本机操作"}, 403)
+                try:
+                    d = json.loads(self._post_body)
+                    if not isinstance(d, dict):
+                        raise ValueError("需要 JSON 对象")
+                    result = (_apply_migration(d) if u.path.endswith("/apply")
+                              else _preview_migration(d.get("old_root")))
+                    return self._json(result)
+                except root_migration.Changed as ex:
+                    return self._json({"error": str(ex)}, 409)
+                except ValueError as ex:
+                    return self._json({"error": str(ex)}, 400)
+                except OSError as ex:
+                    return self._json({"error": f"备份或读写失败，迁移未提交：{ex}"}, 500)
             if u.path == "/api/nsfw/scan":          # 内容安全：开始检测 / 重新检测
                 # force=1 → 先丢派生缓存重扫（人工纠正表不动）；缺省做增量，秒级完成。
                 # 参数走查询串而不是 body：这个按钮不该因为一个 Content-Type 就被 403 掉。
@@ -16206,6 +16289,7 @@ def _datadir_finalize(mode: str, src: Path, dst: Path, copied: dict,
 # 前端轮询 /api/datadir_status 到 done/error。
 _DD_MIG = {"state": "idle", "result": None, "mode": None}
 _DD_MIG_LOCK = threading.Lock()
+_DATADIR_PENDING = False
 
 
 def datadir_status() -> dict:
@@ -17675,6 +17759,14 @@ def _start_tray(httpd, url):
     return icon
 
 
+def _startup_error(message):
+    if os.name == "nt":
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None, message, APP_TITLE, 0x10)
+    else:
+        print(message, file=sys.stderr)
+
+
 def main():
     ap = argparse.ArgumentParser(description="ComfyUI 媒体浏览器")
     ap.add_argument("--root", default=None,
@@ -17690,6 +17782,15 @@ def main():
                          "释放到别处运行时会传它，以还原用户真正放程序的那个目录；"
                          "普通直启不用传。环境变量 CMV_EXE_DIR 优先级更高")
     args = ap.parse_args()
+    # 上次进程可能在多表替换中途退出。先核对备份，再接受任何写操作。
+    if (DATA_DIR / root_migration.PENDING).exists():
+        try:
+            with _data_lock() as ok:
+                if not ok:
+                    raise DataLockTimeout("无法取得数据锁，未开始恢复")
+        except DataLockTimeout as ex:
+            _startup_error(f"请保留原数据与备份，处理后重启。\n{ex}")
+            return
     # P1-39：最早启用日志 —— 之后的任何崩溃（含 argparse 之后的路径）都会留痕
     init_logging()
     # B1-3（2026-10-09）：数据目录可写性自检。放在最前面 —— 便携模式被指向只读

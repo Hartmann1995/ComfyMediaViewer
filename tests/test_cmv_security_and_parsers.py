@@ -17,6 +17,7 @@ from urllib.parse import urlencode
 
 import lora_links
 import nsfw
+import root_migration
 import server
 import ws_client
 
@@ -174,6 +175,102 @@ class RequestBoundaries(unittest.TestCase):
         self.assertGreaterEqual(hit("tifa_lockhart", "lock"), 0)
         # 中文没有词边界，不做词首限制
         self.assertGreaterEqual(hit("一位蒂法·洛克哈特", "蒂法"), 0)
+
+    def _migration_pair(self):
+        old = self.root / "old"
+        old.mkdir()
+        src = old / self.photo.name
+        src.write_bytes(self.photo.read_bytes())
+        for name in root_migration.TABLES:
+            entry = [{"path": str(src), "time": 1}] if name == "recent.json" else {str(src): "sfw"}
+            (self.data / name).write_text(json.dumps(entry), encoding="utf-8")
+        return old, src
+
+    def test_root_preview_is_read_only_and_apply_is_local_one_shot(self):
+        old, src = self._migration_pair()
+        route = "/api/root/migrate"
+        server.TAGS_FILE.write_text(json.dumps({str(src): ["old"], str(self.photo): ["new"]}))
+        original = root_migration.snapshot(self.data)
+        for suffix in ("", "/apply"):
+            code, _, _ = self.request(route + suffix, {"old_root": str(old)}, remote=True)
+            self.assertEqual(code, 403)
+        code, _, body = self.request(route, {"old_root": str(old)})
+        self.assertEqual(code, 200, body)
+        preview = json.loads(body)
+        self.assertTrue(preview["preview_only"])
+        self.assertEqual(root_migration.snapshot(self.data), original)
+        row, = preview["items"]
+        self.assertEqual(row["state"], "same")
+        self.assertEqual(row["conflicts"], ["tags.json"])
+        req = {"plan_id": preview["plan_id"], "items": [row["item_id"]]}
+        code, _, body = self.request(route + "/apply", req)
+        self.assertEqual(code, 200, body)
+        self.assertEqual(root_migration.snapshot(Path(json.loads(body)["backup"])), original)
+        self.assertEqual(server.TAGS_FILE.read_bytes(), original["tags.json"])
+        for name, contents in root_migration.snapshot(self.data).items():
+            self.assertIn(str(src), root_migration._paths(json.loads(contents)), name)
+            self.assertIn(str(self.photo), root_migration._paths(json.loads(contents)), name)
+        self.assertEqual(self.request(route + "/apply", req)[0], 409)
+
+    def test_root_migration_checks_content_edit_and_generation(self):
+        old, src = self._migration_pair()
+
+        def plan():
+            preview = server._preview_migration(str(old))
+            return dict(plan_id=preview["plan_id"], items=[preview["items"][0]["item_id"]])
+
+        request = plan()
+        src.write_bytes(b"x" * self.photo.stat().st_size)
+        with self.assertRaises(root_migration.Changed):
+            server._apply_migration(request)
+        with self.assertRaises(ValueError):
+            server._apply_migration(plan())
+        src.write_bytes(self.photo.read_bytes())
+        request = plan()
+        with server.STATE_LOCK:
+            server._set_root_locked(str(old))
+            server._set_root_locked(str(self.gallery))
+        with self.assertRaises(root_migration.Changed):
+            server._apply_migration(request)
+        request = plan()
+        server.recent_add(str(self.photo), "preview")
+        with self.assertRaises(root_migration.Changed):
+            server._apply_migration(request)
+        old.rename(self.root / "moved")
+        with self.assertRaises(ValueError):
+            server._apply_migration(plan())
+        request = plan()
+        request["confirm_unverified"] = request["items"]
+        self.assertEqual(server._apply_migration(request)["copied"], 1)
+
+    def test_failed_backup_and_third_table_write_leave_all_original_bytes(self):
+        old, _ = self._migration_pair()
+        original = root_migration.snapshot(self.data)
+        replace = root_migration._replace
+        for stage in ("backup", "write", "crash", "conflict"):
+            def fail(path, data):
+                if ((stage == "backup" and path.parent != self.data and path.name == "tags.json")
+                        or (stage != "backup" and path == self.data / "marks.json")):
+                    if stage in ("crash", "conflict"):
+                        raise SystemExit
+                    raise OSError("injected failure")
+                replace(path, data)
+
+            plan = server._preview_migration(str(old))
+            with patch.object(root_migration, "_replace", fail):
+                with self.assertRaises((SystemExit, OSError)):
+                    server._apply_migration(dict(plan_id=plan["plan_id"], items=[plan["items"][0]["item_id"]]))
+            if stage == "conflict":
+                server.TAGS_FILE.write_bytes(b'{"later": []}')
+                with self.assertRaises(server.DataLockTimeout):
+                    server.recent_add(str(self.photo), "preview")
+                self.assertEqual(server.TAGS_FILE.read_bytes(), b'{"later": []}')
+                self.assertTrue((self.data / root_migration.PENDING).is_file())
+                break
+            with server._data_lock() as ok:
+                self.assertTrue(ok)
+                self.assertEqual(root_migration.snapshot(self.data), original)
+                self.assertFalse((self.data / root_migration.PENDING).exists())
 
     def test_data_directory_migration_preserves_manual_labels(self):
         with patch.object(server, "_NSFW_MANUAL", {"at": -1.0, "map": {}}):

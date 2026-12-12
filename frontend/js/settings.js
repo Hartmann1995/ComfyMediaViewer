@@ -3136,6 +3136,82 @@ window.closeLb=function(){
     }catch(e){ toast("清空失败：" + (e.message || e), "err"); }
   }, {okText:"清空"});
 
+  // 旧目录只能预览。未核实项必须逐一勾选，提交时再次显示实际源和目标。
+  const migOld=$("#migOldRoot"), migRun=$("#migRun"), migApply=$("#migApply");
+  const migPreview=$("#migPreview"), migRows=$("#migRows"), migSummary=$("#migSummary");
+  let migPlan=null, migSeq=0;
+  const migPost=(path,data)=>api("/api/root/migrate"+path, {method:"POST", timeoutMs:600000,
+    headers:{"Content-Type":"application/json"}, body:JSON.stringify(data)});
+  function resetMig(){
+    ++migSeq;
+    migPlan=null;
+    migRows.replaceChildren();
+    migPreview.hidden=true;
+    migApply.disabled=true;
+    migRun.disabled=false;
+  }
+  migOld.oninput=resetMig;
+  $("#migCancel").onclick=resetMig;
+  migRun.onclick=async()=>{
+    resetMig();
+    const seq=migSeq, old=migOld.value.trim();
+    if(!old){ toast("请填写旧图库路径","err"); return; }
+    migRun.disabled=true;
+    migPreview.hidden=false;
+    migSummary.textContent="正在核实文件内容…";
+    try{
+      const plan=await migPost("",{old_root:old});
+      if(seq!==migSeq) return;
+      if(!plan.preview_only || !plan.plan_id) throw new Error("请升级服务端后重试");
+      migPlan=plan;
+      const c=plan.counts;
+      migSummary.textContent=plan.old_root+" → "+plan.new_root+"。相同 "+c.same+"，不同 "+c.different+
+        "，无法核实 "+c.unverified+"，目标不可用 "+c.unavailable+"，已有记录 "+c.conflicts+
+        "。无法核实的文件请逐项确认。预览在 "+Math.floor(plan.expires_in/60)+" 分钟内有效。";
+      const labels={same:"内容相同",different:"内容不同",unverified:"无法核实，确认复制标注",unavailable:"目标不可用"};
+      const rows=document.createDocumentFragment();
+      for(const item of plan.items){
+        const line=document.createElement("label"), tick=document.createElement("input");
+        line.className="set-gh"; line.style.display="block";
+        tick.type="checkbox"; tick.value=item.item_id;
+        tick.disabled=!item.selectable; tick.checked=item.selectable && item.state==="same";
+        const conflict=item.conflicts.length ? "（保留已有 "+item.conflicts.join("、")+"）" : "";
+        line.append(tick, document.createTextNode(" "+item.target+" · "+labels[item.state]+conflict));
+        rows.append(line);
+      }
+      migRows.replaceChildren(rows);
+      migRows.onchange=()=>{ migApply.disabled=!migRows.querySelector("input:checked"); };
+      migRows.onchange();
+    }catch(e){ if(seq===migSeq) migSummary.textContent=e.message; }
+    finally{ if(seq===migSeq) migRun.disabled=false; }
+  };
+  migApply.onclick=()=>{
+    const plan=migPlan;
+    if(!plan) return;
+    const items=Array.from(migRows.querySelectorAll("input:checked"),e=>e.value);
+    const selected=new Set(items);
+    const confirmed=plan.items.filter(i=>selected.has(i.item_id)&&i.state==="unverified").map(i=>i.item_id);
+    if(!items.length) return;
+    confirmDialog("复制所选标注",plan.old_root+" → "+plan.new_root+"\n共 "+items.length+
+      " 个文件，其中 "+confirmed.length+" 个无法核实。将先备份五张表，保留原记录和已有标注。",async()=>{
+      if(plan!==migPlan) return;
+      resetMig();
+      migRun.disabled=migOld.disabled=true;
+      try{
+        const r=await migPost("/apply",{plan_id:plan.plan_id,items,confirm_unverified:confirmed});
+        migOld.value="";
+        migPreview.hidden=false;
+        migSummary.textContent="已复制 "+r.copied+" 个文件的标注。备份保存在 "+r.backup;
+        toast("标注已恢复","ok");
+        refreshStatsSoon();
+        nsfwLoadStatus(true);
+        if(libMode==="recent"||libMode==="marked") loadLibView(libMode);
+        else load(S.path||"");
+      }catch(e){ toastErr("恢复未确认，请核对后重新预览",e.message); }
+      finally{ migRun.disabled=migOld.disabled=false; }
+    },{okText:"确认复制",okClass:""});
+  };
+
   /* ---- 快捷键 N：循环三态（与 T 切时间轴同款）----
      捕获阶段注册，避免和输入框抢键。 */
   document.addEventListener("keydown", e=>{
