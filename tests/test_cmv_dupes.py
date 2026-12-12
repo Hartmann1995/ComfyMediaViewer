@@ -16,7 +16,8 @@ class DuplicateScan(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
+        # Match /api/dupes, which resolves Windows short paths before scanning.
+        self.root = Path(directory.name).resolve(strict=True)
         patcher = patch.multiple(server, hidden_snapshot=lambda: set(),
                                  _dh_map=lambda: {}, _dh_store=lambda *_: None,
                                  _dh_save=lambda *_, **__: None)

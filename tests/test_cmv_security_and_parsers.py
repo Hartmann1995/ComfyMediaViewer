@@ -47,7 +47,8 @@ class RequestBoundaries(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
+        # Match startup and /api/root even when TEMP contains an 8.3 alias.
+        self.root = Path(directory.name).resolve(strict=True)
         self.gallery = self.root / "gallery"
         self.data = self.gallery / "app-data"
         self.trash = self.data / "trash"
