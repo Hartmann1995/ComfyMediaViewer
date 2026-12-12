@@ -9001,6 +9001,9 @@ NSFW_THREAD = [None]
 # 用户换根 / 又点一次「检测」时，旧根的结果会被当成新根的表写进去。
 # 起线程处 +1，收尾处比对；与 _index_builder 的 IDX_GEN 同款。
 NSFW_GEN = [0]
+# 与状态锁分开，串行发布、清除和保存断点。不得在 NSFW_LOCK 内取这把锁。
+_NSFW_IO = threading.RLock()
+_NSFW_PUBLISHED = {}
 _NSFW_MANUAL = {"at": -1.0, "map": {}}      # 按文件 mtime 缓存，别每个请求都读一次盘
 _NSFW_MANUAL_LOCK = threading.Lock()
 # A11（2026-11-05 审计复核）：人工标注是「读 → 改 → 写盘 → 回填缓存」的复合操作，
@@ -9077,10 +9080,22 @@ def valid_nsfw_model(mid: str) -> bool:
 def save_nsfw_model(mid: str) -> bool:
     if not valid_nsfw_model(mid):
         return False
-    with _store_lock(SETTINGS_LOCK, "NSFW 模型"):
+    with _MUTATION_LOCK, _store_lock(SETTINGS_LOCK, "NSFW 模型"), _NSFW_IO:
         s = load_settings()
+        changed = s.get("nsfw_model", load_nsfw_model()) != mid
+        if changed:
+            # 换回同一模型也不能再接上换档前的进度。
+            s["nsfw_progress_epoch"] = secrets.token_hex(12)
         s["nsfw_model"] = str(mid)
-        return save_settings(s)
+        if not save_settings(s):
+            return False
+        if changed:
+            with NSFW_LOCK:
+                NSFW_GEN[0] += 1
+                NSFW_THREAD[0] = None
+                NSFW.update(root=None, model=None, map={}, done=0, total=0,
+                            building=False, built_at=0, last_error="")
+        return True
 
 
 _NSFW_THR = {"at": -1.0, "v": NSFW_DEFAULT_THRESHOLD}
@@ -9300,8 +9315,7 @@ def _load_nsfw_cache(root: str, model: str):
 
 
 def _save_nsfw_cache(mp: dict, root: str, model: str, generation=None) -> bool:
-    """原子换名落盘，只写 root 自己的文件。失败只记日志 —— 派生数据，
-    丢了重扫一遍就行，不该让用户看到报错。
+    """原子换名落盘，只写 root 自己的文件。失败时由调用者保留断点并提示。
 
     mp/root/model 由调用方显式传入，不从 NSFW[] 现读：扫描线程收尾时用户可能
     已经切走，按 NSFW 现值落盘会把 A 根目录的分数写进 B 的文件里（本版修的竞态）。
@@ -9357,11 +9371,11 @@ def nsfw_prime(root: str = None):
     root = root or STATE.get("root")
     if not root:
         return
-    model = load_nsfw_model()
     with NSFW_LOCK:
         generation = NSFW_GEN[0]
         if NSFW["building"] or STATE.get("root") != root:
             return
+    model = load_nsfw_model()
     mp, at = _load_nsfw_cache(root, model)
     with NSFW_LOCK:
         if NSFW_GEN[0] != generation or NSFW["building"] or STATE.get("root") != root:
@@ -9427,6 +9441,35 @@ def nsfw_fields(path, mtime, size, ctx=None):
     return ("nsfw" if sc >= thr else "sfw"), round(sc, 6)
 
 
+def _nsfw_progress_dir(root):
+    return NSFW_DIR.parent / "nsfw-progress" / _nsfw_cache_path(root).stem
+
+
+def _nsfw_stamp(st):
+    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, getattr(st, "st_birthtime_ns", 0)]
+
+
+def _nsfw_resume(root, model, epoch):
+    partial = {}
+    for f in sorted(_nsfw_progress_dir(root).glob("*.json")):
+        try:
+            d = json.loads(f.read_bytes())
+            if (d["root"], d["model"], d["epoch"]) != (root, model, epoch):
+                continue
+            for p, e in d["map"].items():
+                if isinstance(e, dict) and e.get("md") == model and "sc" in e and "stamp" in e:
+                    partial[p] = e
+        except (OSError, ValueError, KeyError, AttributeError, TypeError):
+            continue
+    return partial
+
+
+def _nsfw_discard_progress(root, generation):
+    _NSFW_PUBLISHED[_nsfw_cache_path(root)] = generation
+    for f in _nsfw_progress_dir(root).glob("*.json"):
+        f.unlink(missing_ok=True)
+
+
 def _nsfw_builder(root: str, model: str, mygen: int = None):
     """后台检测线程：遍历 → 增量复用 → 推理 → 落盘。根目录切换时自行中止。"""
     myroot = root
@@ -9443,7 +9486,13 @@ def _nsfw_builder(root: str, model: str, mygen: int = None):
     # 这类问题，没有这两行就只能靠猜（这次就吃过亏——中止分支静默退场，查了半天）。
     log(f"[nsfw] 扫描开始 root={myroot} model={model}")
     try:
-        old, _at = _load_nsfw_cache(root, model)
+        with _NSFW_IO:
+            if _superseded():
+                return
+            epoch = load_settings().get("nsfw_progress_epoch")
+            old, _at = _load_nsfw_cache(root, model)
+            partial = _nsfw_resume(root, model, epoch)
+        task_id = f"{time.time_ns()}-{mygen}-{secrets.token_hex(6)}"
         imgs = []
         stack, seen = [(str(Path(root)), 0)], set()
         try:
@@ -9494,21 +9543,16 @@ def _nsfw_builder(root: str, model: str, mygen: int = None):
         newmap, changed = {}, False
         skipped = 0                              # predict 返回 None 的条数（坏图 / 会话半死）
 
-        def _abort_save():
-            """中止时把已扫到的那部分落进**它自己这个根**的缓存文件，下次接着用。
+        fresh = {}
 
-            V2.11.3 的「中止不白扫」：PR #9 重写代际闸时，中止路径只剩 `return`，
-            几十分钟的推理结果整份丢掉 —— 切回来还得重扫全库（一万张是分钟级）。
-            这里故意传 generation=None：本代已被取代，带代际的落盘会被
-            `_save_nsfw_cache` 自己拒掉；而目标文件按 root+model 命名，只写自己
-            那份，不会污染新根目录。旗标与内存表一概不动（它们已归新代所有）。
-            """
-            if not newmap:
-                return
-            try:
-                _save_nsfw_cache(newmap, myroot, model)
-            except Exception as ex:              # 派生数据，落不下也不该拖垮线程
-                log(f"[warn] 中止时落盘失败: {type(ex).__name__}: {ex}")
+        def _abort_save():
+            # 只保存新推理结果，正式缓存永远留给完整且仍有效的一代发布。
+            with _NSFW_IO:
+                if (not fresh or epoch != load_settings().get("nsfw_progress_epoch")
+                        or _NSFW_PUBLISHED.get(_nsfw_cache_path(root), -1) > mygen):
+                    return True
+                path = _nsfw_progress_dir(root) / f"{task_id}.json"
+                return _save_json(path, dict(root=root, model=model, epoch=epoch, map=fresh))
 
         for i, p in enumerate(imgs):
             if _superseded():
@@ -9518,10 +9562,13 @@ def _nsfw_builder(root: str, model: str, mygen: int = None):
                 st = os.stat(p)
                 key = str(p)
                 e = old.get(key)
-                if (e and int(e.get("m", -1)) == int(st.st_mtime)
-                        and int(e.get("s", -1)) == st.st_size
-                        and e.get("md") == model):
-                    newmap[key] = e              # 没变且同档位：直接复用，不重跑推理
+                stamp = _nsfw_stamp(st)
+                if (e and e.get("m") == int(st.st_mtime) and e.get("s") == st.st_size
+                        and e.get("md") == model and e.get("stamp", stamp) == stamp):
+                    newmap[key] = e
+                elif key in partial and partial[key]["stamp"] == stamp:
+                    newmap[key] = partial[key]
+                    changed = True
                 else:
                     r = NSFW_ENGINE.predict(p, model)
                     if r is None:
@@ -9533,22 +9580,25 @@ def _nsfw_builder(root: str, model: str, mygen: int = None):
                             log(f"[warn] NSFW 推理返回空 #{skipped} "
                                 f"{p}（{NSFW_ENGINE.last_load_error(model) or '该图解码失败'}）")
                         continue
-                    newmap[key] = {"m": int(st.st_mtime), "s": st.st_size, "md": model,
-                                   "sc": r["sc"], "tp": r["top"]}
+                    if stamp != _nsfw_stamp(os.stat(p)):
+                        skipped += 1
+                        continue
+                    fresh[key] = newmap[key] = {"m": int(st.st_mtime), "s": st.st_size,
+                                                "md": model, "stamp": stamp,
+                                                "sc": r["sc"], "tp": r["top"]}
                     changed = True
             except Exception as ex:              # 单张出错不得拖垮整批（_index_builder 同款兜底）
                 log(f"[warn] NSFW 跳过 {os.path.basename(p)}: {type(ex).__name__}: {ex}")
                 continue
             with NSFW_LOCK:
-                if _superseded():
-                    _abort_save()
-                    return
-                NSFW["done"] = i + 1
-                # 每 500 张把表露出去一次：进度条、以及「边扫边出结果」都靠它。
-                # 公布的是**部分表**（还没轮到的读成 unknown）而不是旧表 —— 诚实一点，
-                # 反正单张 2 ms，全库也就十几秒，没必要为这点时间差维护两套表。
-                if changed and (i + 1) % 500 == 0:
-                    NSFW["map"] = dict(newmap)
+                stopped = _superseded()
+                if not stopped:
+                    NSFW["done"] = i + 1
+                    if changed and (i + 1) % 500 == 0:
+                        NSFW["map"] = dict(newmap)
+            if stopped:
+                _abort_save()
+                return
         # 「跑完但零结果」是这条链路最坏的形态：进度照走满、状态报「完成」，
         # 用户以为保护在生效。按失败率如实留痕，交给 nsfw_status 带出去。
         _lerr = ""
@@ -9603,15 +9653,25 @@ def _nsfw_builder(root: str, model: str, mygen: int = None):
         # 未变条目是直接复用 `old` 里的对象（`newmap[key] = e`），所以整表相等
         # 就等价于「这一轮没有任何产出」，跳过落盘不丢任何信息。
         # 注意：这里只省写盘，不改「先落盘、后宣告 building=False」的顺序。
-        if newmap != old:
-            _save_nsfw_cache(newmap, myroot, model, generation=mygen)
-        with NSFW_LOCK:
+        with _NSFW_IO:
             if _superseded():
+                _abort_save()
                 return
-            NSFW["map"] = newmap
-            NSFW["built_at"] = time.time()
-            NSFW["last_error"] = _lerr
-            NSFW["building"] = False
+            if newmap != old and not _save_nsfw_cache(newmap, myroot, model, generation=mygen):
+                saved = _abort_save()
+                with NSFW_LOCK:
+                    if not _superseded():
+                        NSFW.update(map=old, building=False, built_at=_at,
+                                    last_error="检测缓存写入失败，" + ("已保留进度" if saved else "进度也未能保存"))
+                return
+            try:
+                _nsfw_discard_progress(root, mygen)
+            except OSError as ex:
+                log(f"[warn] 检测断点清理失败：{ex}")
+            with NSFW_LOCK:
+                if _superseded():
+                    return
+                NSFW.update(map=newmap, built_at=time.time(), last_error=_lerr, building=False)
         log(f"[nsfw] 扫描完成 {len(newmap)} 张")
     except Exception as ex:
         log(f"[warn] NSFW 扫描异常: {type(ex).__name__}: {ex}")
@@ -9622,6 +9682,11 @@ def _nsfw_builder(root: str, model: str, mygen: int = None):
 
 
 def ensure_nsfw(auto_only: bool = True) -> bool:
+    with _NSFW_IO:
+        return _ensure_nsfw_locked(auto_only)
+
+
+def _ensure_nsfw_locked(auto_only):
     """启动后台检测。
 
     auto_only=True（默认，挂在既有轮询里）只在「这个根目录已经扫过」时做增量补测 ——
@@ -9654,6 +9719,11 @@ def ensure_nsfw(auto_only: bool = True) -> bool:
 
 
 def nsfw_start(force: bool = False) -> dict:
+    with _MUTATION_LOCK, _NSFW_IO:
+        return _nsfw_start_locked(force)
+
+
+def _nsfw_start_locked(force):
     """用户点「开始检测 / 重新检测」。force=True 先丢掉派生缓存（人工纠正不动）。"""
     if not nsfw_available():
         return {"ok": False, "error": nsfw_reason() or "检测引擎不可用"}
@@ -9663,7 +9733,10 @@ def nsfw_start(force: bool = False) -> dict:
     with NSFW_LOCK:
         if NSFW["building"]:
             return {"ok": True, "building": True, "msg": "已在检测中"}
-    cleared = nsfw_clear_cache() if force else 0
+    try:
+        cleared = nsfw_clear_cache() if force else 0
+    except OSError as ex:
+        return {"ok": False, "error": f"旧缓存未能清理：{ex}"}
     model = load_nsfw_model()
     with NSFW_LOCK:
         # 清缓存与载模型都在锁外，并发点两次可能双双穿过上面那道 building 预检；
@@ -9685,6 +9758,11 @@ def nsfw_start(force: bool = False) -> dict:
 
 
 def nsfw_clear_cache() -> int:
+    with _MUTATION_LOCK, _NSFW_IO:
+        return _nsfw_clear_locked()
+
+
+def _nsfw_clear_locked() -> int:
     """丢弃当前根目录的派生缓存（人工纠正表不动，其他根目录的缓存也不动 ——
     V2.11.3 起按根分文件，「重新检测」清的是自己这份）。返回丢掉的条数。"""
     root = STATE.get("root")
@@ -9696,10 +9774,13 @@ def nsfw_clear_cache() -> int:
         n = len(json.loads(f.read_text("utf-8")).get("map") or {})
     except (OSError, ValueError, AttributeError):
         n = 0
-    try:
-        f.unlink()
-    except OSError:
-        pass
+    with NSFW_LOCK:
+        NSFW_GEN[0] += 1
+        NSFW_THREAD[0] = None
+        NSFW.update(root=None, model=None, map={}, done=0, total=0, building=False,
+                    built_at=0, last_error="")
+    _nsfw_discard_progress(root, NSFW_GEN[0])
+    f.unlink(missing_ok=True)
     return n
 
 

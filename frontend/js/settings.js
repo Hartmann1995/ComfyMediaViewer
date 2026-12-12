@@ -2989,7 +2989,7 @@ window.closeLb=function(){
     const tot = I.total || 0, done = I.done || 0;
     const pc = tot ? Math.round(done / tot * 100) : 0;
     if(fill) fill.style.width = (I.building ? Math.max(4, pc) : (tot ? 100 : 0)) + "%";
-    if(txt) txt.textContent = I.building ? "正在检测…" : (tot ? "检测完成" : "尚未检测");
+    if(txt) txt.textContent = I.building ? "正在检测…" : I.last_error || (tot ? "检测完成" : "尚未检测");
     if(num) num.textContent = done + " / " + tot;
     for(const b of [$("#nsfwScan"), $("#nsfwRescan")])
       if(b) b.disabled = !!(I.building) || !(I.available);

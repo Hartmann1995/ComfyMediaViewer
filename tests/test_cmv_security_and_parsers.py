@@ -401,6 +401,55 @@ class RequestBoundaries(unittest.TestCase):
         self.assertEqual(cache.read_bytes(), b"old scores")
         self.assertEqual(list(self.data.glob("*.tmp")), [])
 
+    def test_nsfw_failed_publish_resumes_only_matching_progress(self):
+        folder = self.root / "scores"
+        gallery = str(self.gallery)
+        calls = []
+
+        def predict(path, model):
+            calls.append(str(path))
+            return {"sc": 0.42, "top": "neutral"}
+
+        engine = SimpleNamespace(warm=lambda m: True, predict=predict)
+        with patch.multiple(server, NSFW_ENGINE=engine, NSFW_DIR=folder,
+                            NSFW_GEN=[1], NSFW_THREAD=[None], NSFW=dict(server.NSFW)):
+            with patch.object(server, "_save_nsfw_cache", return_value=False):
+                server._nsfw_builder(gallery, "light")
+            self.assertIn("写入失败", server.NSFW["last_error"])
+            self.assertEqual(server._load_nsfw_cache(gallery, "light")[0], {})
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(server._nsfw_resume(gallery, "other", None), {})
+            server._nsfw_builder(gallery, "light")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(server._load_nsfw_cache(gallery, "light")[0]), 1)
+            self.assertFalse(server._nsfw_resume(gallery, "light", None))
+            server.nsfw_clear_cache()
+            with patch.object(server, "_save_nsfw_cache", return_value=False):
+                server._nsfw_builder(gallery, "light")
+                self.photo.write_bytes(b"now changed")
+                server._nsfw_builder(gallery, "light")
+            self.assertEqual(len(calls), 3)
+            server.nsfw_clear_cache()
+            self.assertFalse(server._nsfw_resume(gallery, "light", None))
+
+    def test_nsfw_model_switch_and_late_worker_cannot_publish(self):
+        gallery = str(self.gallery)
+
+        def predict(path, model):
+            with patch.object(server, "valid_nsfw_model", return_value=True):
+                self.assertTrue(server.save_nsfw_model("precise"))
+            return {"sc": 0.42, "top": "neutral"}
+
+        engine = SimpleNamespace(warm=lambda m: True, predict=predict)
+        with patch.multiple(server, NSFW_ENGINE=engine, NSFW_DIR=self.root / "scores",
+                            NSFW_GEN=[1], NSFW_THREAD=[None], NSFW=dict(server.NSFW),
+                            load_nsfw_model=lambda: "light"):
+            server._nsfw_builder(gallery, "light")
+            self.assertFalse(server.NSFW["building"])
+            self.assertEqual(server.NSFW_GEN[0], 2)
+            self.assertFalse(server._load_nsfw_cache(gallery, "light")[0])
+            self.assertFalse(list(server._nsfw_progress_dir(gallery).glob("*.json")))
+
     def test_nsfw_prime_does_not_overwrite_a_scan(self):
         with patch.multiple(server, NSFW=dict(server.NSFW, building=True, map={"new": {}}),
                             _nsfw_migrate_legacy=lambda: None):
