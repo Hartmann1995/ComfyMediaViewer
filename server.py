@@ -4241,7 +4241,48 @@ def _prompt_scalar_reader(nodes):
     return read
 
 
-def _prompt_sampling_paths(nodes, sampler_ids, read_scalar):
+def _png_save_output(nodes, outputs, read_scalar, filename, dimensions):
+    """多个保存出口共用同一份 prompt 时，用标准 SaveImage 文件名定位当前 PNG。"""
+    if len(outputs) < 2 or not isinstance(filename, str):
+        return None
+    match = re.fullmatch(r"(.+)_[0-9]{5,}_\.png", filename, re.IGNORECASE)
+    if not match:
+        return None
+    prefix = match[1].casefold()
+    matches = []
+    for nid in outputs:
+        node = nodes[nid]
+        if _ct_key(node) != "saveimage":
+            # 其它保存器可能也写 PNG，不能假定其文件名规则。
+            return None
+        value = read_scalar(_inp(node).get("filename_prefix"))
+        # 动态前缀也可能指向本图，无法证明其它出口唯一。
+        if not isinstance(value, str) or not value or "%" in value:
+            return None
+        if value.replace("\\", "/").rsplit("/", 1)[-1].casefold() == prefix:
+            matches.append(nid)
+    if len(matches) != 1:
+        return None
+    target = matches[0]
+    # 文件可能被改名。尺寸只用于排除矛盾，不靠 VAE 的估算尺寸猜保存出口。
+    size_match = re.fullmatch(r"([0-9]{1,10}) x ([0-9]{1,10})", str(dimensions))
+    if size_match:
+        actual = tuple(map(int, size_match.groups()))
+
+        def source(node):
+            if "emptylatent" in _ct_key(node):
+                w, h = (read_scalar(_inp(node).get(k)) for k in ("width", "height"))
+                if all(type(n) is int and 0 < n <= 2**31 for n in (w, h)):
+                    return w, h
+            return None
+
+        sizes, _ = _pixel_path_sizes(nodes, [target], source, read_scalar, read_scalar)
+        if sizes.get(target) and sizes[target] != actual:
+            return None
+    return target
+
+
+def _prompt_sampling_paths(nodes, sampler_ids, read_scalar, filename=None, dimensions=None):
     """由保存出口追上游，返回相关节点、已选连线和未确定分支的标记。"""
     upstream, unresolved = {}, {}
     outputs = {}
@@ -4275,6 +4316,9 @@ def _prompt_sampling_paths(nodes, sampler_ids, read_scalar):
 
     sampler_set = set(sampler_ids)
     connected_outputs = [node_id for node_id, source in outputs.items() if source in upstream]
+    target = _png_save_output(nodes, connected_outputs, read_scalar, filename, dimensions)
+    if target is not None:
+        connected_outputs = [target]
     active = set(upstream) if not connected_outputs else set()
     output_samplers = set()
     for output in connected_outputs:
@@ -4324,7 +4368,7 @@ def _sampler_order(samplers, upstream):
     return ordered, unique
 
 
-def parse_comfy_prompt(obj: dict) -> dict:
+def parse_comfy_prompt(obj: dict, *, filename=None, dimensions=None) -> dict:
     """ComfyUI API 格式 prompt（节点字典）→ 人类可读摘要。"""
     s = {}
     _deep_hits = []          # 超过 _RESOLVE_MAX_DEPTH 的键名（B2-P2-1 的回执）
@@ -4332,11 +4376,10 @@ def parse_comfy_prompt(obj: dict) -> dict:
     if not isinstance(obj, dict):        # 畸形 PNG：prompt 解出来可能压根不是节点字典
         return s
     sampler_ids = [nid for nid, n in obj.items() if _prompt_sampler(n)]
-    # 2026-12-11 合并 PR #9：两条线各写了一套「哪些采样器真的参与了成图」。
-    # 取 PR 这套 —— 它按**保存出口**做图可达，并且「多个出口指向不同链路 / 开关取值
-    # 只有运行时才知道」时标成 uncertain（界面显示「候选采样节点」），而不是硬选一个。
+    # 从当前文件对应的保存出口回溯。多条链路无法区分或开关取值未知时保留候选。
     read_scalar = _prompt_scalar_reader(obj)
-    available, upstream, uncertain = _prompt_sampling_paths(obj, sampler_ids, read_scalar)
+    available, upstream, uncertain = _prompt_sampling_paths(
+        obj, sampler_ids, read_scalar, filename, dimensions)
     unresolved_fields = set()
     obj = {nid: node for nid, node in obj.items() if nid in available}
     active = list(obj.values())
@@ -5699,7 +5742,7 @@ def _fix_display_text(s: dict, obj: dict, wf_raw) -> None:
             s["negative"] = parts["NEGATIVE"]
 
 
-def parse_meta(meta: dict, diag: dict = None):
+def parse_meta(meta: dict, diag: dict = None, *, filename=None):
     """从 png_meta 结果提取人类可读摘要；失败返回 None。
 
     diag（可选，出参）：解析链**抛异常**时写入 {"parse_error": "类型: 原文"}。
@@ -5711,7 +5754,7 @@ def parse_meta(meta: dict, diag: dict = None):
         if isinstance(meta.get("prompt"), str):
             obj = json.loads(meta["prompt"])
             if isinstance(obj, dict) and obj:
-                s = parse_comfy_prompt(obj)
+                s = parse_comfy_prompt(obj, filename=filename, dimensions=meta.get("IHDR"))
                 if s:
                     # 2026-11-15：显示类节点（TE_text_display）的 text 是上一次的
                     # 显示串（带 POSITIVE/NEGATIVE/SETTINGS 模板），本次真值在
@@ -6994,7 +7037,7 @@ def export_workflow(path: Path, template_id: str = None) -> dict:
                 "error": "模板「" + template_id + "」不含提示词编码节点（CLIPTextEncode），"
                          "提示词无法写入，请换一个带文本编码器的模板"}
     _diag = {}
-    parsed = parse_meta(meta, _diag) or {}
+    parsed = parse_meta(meta, _diag, filename=path.name) or {}
     if not parsed:
         if _diag.get("parse_error"):
             # B2-P1-4：把「解析器崩了」如实报出来，别和「本来没有参数」混为一谈
@@ -8124,7 +8167,8 @@ def thumb_for(p: Path, size: int = 320, *, refresh=False):
 
 IDX_FILE = DATA_DIR / "prompt_index.json"
 IDX_IMG_EXTS = (".png", ".jpg", ".jpeg", ".webp")   # 参与提示词索引的格式
-PARSER_VER = 34         # 开关选路、表达式输出槽与等比缩放修正，重建旧索引。
+PARSER_VER = 35         # 多出口 PNG 按当前文件回溯，重建曾被清空的提示词及 LoRA。
+# 34：开关选路、表达式输出槽与等比缩放修正。
 # 33（2026-12-11）：合并后两处解析语义修正，都必须重建索引。
 #   ① LoRA 按文件名去重时，冲击碰撞留下**在生效**的强度 —— 同一个文件挂在两个
 #      加载器上（0.6 与 0）时，早先留下先撞到的 0，界面把生效的 LoRA 显示成已关掉。
@@ -8305,7 +8349,7 @@ def _index_entry(p: Path, st: os.stat_result) -> dict:
         meta = parse_jpeg_meta(p)
     else:
         meta = {}
-    parsed = parse_meta(meta) or {}
+    parsed = parse_meta(meta, filename=p.name) or {}
 
     def _s(v):                      # 索引字段统一为字符串，防异常值污染搜索与统计聚合
         return v if isinstance(v, str) else ""
@@ -12707,7 +12751,7 @@ def meta_batch(paths: list) -> dict:
                 meta = parse_jpeg_meta(p)
             else:
                 continue
-            parsed = parse_meta(meta) or {}
+            parsed = parse_meta(meta, filename=p.name) or {}
             w = h = None
             m = re.match(r"(\d+) x (\d+)", meta.get("IHDR") or "")
             if m:
@@ -14821,7 +14865,7 @@ c.focus();
             # 视频：读容器里的 prompt / workflow，产出的结构与 png_meta 一致，
             # 所以下面那句 parse_meta(meta) 原样就能用 —— 图片视频共用一条解析路径
             meta = video_meta(p)
-        parsed = parse_meta(meta)
+        parsed = parse_meta(meta, filename=p.name)
         if parsed:
             # JSON 数字进入浏览器后只有 53 位整数精度。工作流仍使用原始嵌入文本。
             for params in [parsed, *(parsed.get("models") or [])]:
