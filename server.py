@@ -4264,7 +4264,7 @@ def _png_save_output(nodes, outputs, read_scalar, filename, dimensions):
     if len(matches) != 1:
         return None
     target = matches[0]
-    # 文件可能被改名。尺寸只用于排除矛盾，不靠 VAE 的估算尺寸猜保存出口。
+    # 只用可信尺寸排除改名造成的冲突。未知解码倍率下的估算值不能否定唯一匹配。
     size_match = re.fullmatch(r"([0-9]{1,10}) x ([0-9]{1,10})", str(dimensions))
     if size_match:
         actual = tuple(map(int, size_match.groups()))
@@ -4276,8 +4276,8 @@ def _png_save_output(nodes, outputs, read_scalar, filename, dimensions):
                     return w, h
             return None
 
-        sizes, _ = _pixel_path_sizes(nodes, [target], source, read_scalar, read_scalar)
-        if sizes.get(target) and sizes[target] != actual:
+        sizes, unclear = _pixel_path_sizes(nodes, [target], source, read_scalar, read_scalar)
+        if target not in unclear and sizes.get(target) and sizes[target] != actual:
             return None
     return target
 

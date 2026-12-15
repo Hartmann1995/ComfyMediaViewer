@@ -222,8 +222,23 @@ class SavedOutputs(unittest.TestCase):
                 self.assertEqual((entry["pos"], entry["neg"], entry["loras"]),
                                  ("sunny sky", "blurry", loras))
 
+    def test_estimated_decode_size_does_not_override_unique_filename(self):
+        result = self.parse("draft_final_00001_.png", 1280)
+        self.assertFalse(result.get("_sampler_order_ambiguous"))
+        self.assertEqual(result["size_out"], "640 x 640")
+        self.assertFalse(result["size_out_exact"])
+        self.assertEqual((result["positive"], result["negative"]), ("sunny sky", "blurry"))
+        self.assertEqual(result["loras"], ["style.safetensors (0.7)"])
+
+    def test_known_size_conflict_keeps_candidates(self):
+        # 明确指定宽高后，保存尺寸不再依赖上游 VAE 的解码倍率。
+        self.graph["fixed"] = node("ImageScale", image=["decode", 0], width=512, height=512)
+        self.graph["save"]["inputs"]["images"] = ["fixed", 0]
+        self.assertFalse(self.parse("draft_00001_.png", 512).get("_sampler_order_ambiguous"))
+        self.assertTrue(self.parse("draft_00001_.png", 640)["_sampler_order_ambiguous"])
+
     def test_uncertain_file_or_prefix_does_not_pick_a_save(self):
-        for name in (None, "renamed.png", "draft_00001_.png", "draft_final_00001_.webp"):
+        for name in (None, "renamed.png", "draft_final_00001_.webp"):
             self.assertTrue(self.parse(name)["_sampler_order_ambiguous"])
         for prefix in ("other/draft_final", ["unknown", 0], "%date%", None):
             self.graph["save"]["inputs"]["filename_prefix"] = prefix
