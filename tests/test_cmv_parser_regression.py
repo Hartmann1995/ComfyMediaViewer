@@ -33,12 +33,12 @@ def switched_graph(kind="BOOLConstant", value=True):
     }
 
 
-def save_prompt(path, graph):
+def save_prompt(path, graph, size=8):
     from PIL.PngImagePlugin import PngInfo
 
     metadata = PngInfo()
     metadata.add_text("prompt", json.dumps(graph))
-    server.Image.new("RGB", (8, 8)).save(path, pnginfo=metadata)
+    server.Image.new("RGB", (size, size)).save(path, pnginfo=metadata)
 
 
 class ScalarOutputs(unittest.TestCase):
@@ -152,7 +152,7 @@ class SwitchedPaths(unittest.TestCase):
                          {"模型", "LoRA", "正向提示词", "步数"})
 
     @unittest.skipUnless(server.HAS_PIL, "Pillow required")
-    def test_version_33_disk_cache_is_reparsed_then_reused(self):
+    def test_version_34_disk_cache_is_reparsed_then_reused(self):
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder).resolve()
             path = base / "photo.png"
@@ -160,9 +160,9 @@ class SwitchedPaths(unittest.TestCase):
             cache = base / "prompt_index.json"
             old = dict(server._index_entry(path, path.stat()), model="alt.safetensors",
                        pos="sunny sky\nblurry", loras="style.safetensors (0.7)")
-            cache.write_text(json.dumps({"root": str(base), "map": {str(path): old}, "pver": 33}),
+            cache.write_text(json.dumps({"root": str(base), "map": {str(path): old}, "pver": 34}),
                              encoding="utf-8")
-            self.assertGreater(server.PARSER_VER, 33)
+            self.assertGreater(server.PARSER_VER, 34)
             for expected_calls in (1, 0):
                 cold = dict(server.IDX, root=None, map={}, built_at=0)
                 with patch.multiple(server, STATE={"root": str(base)}, IDX=cold, IDX_GEN=[1],
@@ -179,6 +179,76 @@ class SwitchedPaths(unittest.TestCase):
                         entry = table["map"][str(path)]
                         self.assertEqual((entry["model"], entry["loras"], entry["pos"], entry["neg"]),
                                          ("base.safetensors", "", "sunny sky", "blurry"))
+
+
+class SavedOutputs(unittest.TestCase):
+    def setUp(self):
+        self.graph = switched_graph()
+        self.graph["save"]["inputs"]["filename_prefix"] = "folder/draft"
+        self.graph.update({
+            "resize": node("ImageScaleBy", image=["decode", 0], scale_by=1.25),
+            "encode": node("VAEEncode", pixels=["resize", 0], vae=["base", 2]),
+            "refine": node("KSamplerAdvanced", model=["style", 0], steps=8,
+                           latent_image=["encode", 0], positive=["sky", 0], negative=["blur", 0]),
+            "out": node("VAEDecode", samples=["refine", 0], vae=["base", 2]),
+            "final": node("SaveImage", images=["out", 0], filename_prefix="folder/draft_final"),
+        })
+
+    def parse(self, name, size=640):
+        meta = {"prompt": json.dumps(self.graph), "IHDR": f"{size} x {size}"}
+        return server.parse_meta(meta, filename=name)
+
+    def test_saved_stage_and_final_png_have_different_recipes(self):
+        for _ in range(2):
+            self.graph = dict(reversed(list(self.graph.items())))
+            first = self.parse("draft_00001_.png", 512)
+            last = self.parse("draft_final_00001_.png")
+            for p in (first, last):
+                self.assertFalse(p.get("_sampler_order_ambiguous"))
+                self.assertEqual((p["positive"], p["negative"]), ("sunny sky", "blurry"))
+            self.assertFalse(first.get("models") or first.get("loras"))
+            self.assertEqual([s["steps"] for s in last["models"]], [25, 8])
+            self.assertEqual(last["loras"], ["style.safetensors (0.7)"])
+            self.assertEqual(last["size_out"], "640 x 640")
+
+    @unittest.skipUnless(server.HAS_PIL, "Pillow required")
+    def test_index_uses_saved_file_name(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for name, size, loras in (("draft_00001_.png", 512, ""),
+                                      ("draft_final_00001_.png", 640, "style.safetensors (0.7)")):
+                path = Path(folder) / name
+                save_prompt(path, self.graph, size)
+                entry = server._index_entry(path, path.stat())
+                self.assertEqual((entry["pos"], entry["neg"], entry["loras"]),
+                                 ("sunny sky", "blurry", loras))
+
+    def test_estimated_decode_size_does_not_override_unique_filename(self):
+        result = self.parse("draft_final_00001_.png", 1280)
+        self.assertFalse(result.get("_sampler_order_ambiguous"))
+        self.assertEqual(result["size_out"], "640 x 640")
+        self.assertFalse(result["size_out_exact"])
+        self.assertEqual((result["positive"], result["negative"]), ("sunny sky", "blurry"))
+        self.assertEqual(result["loras"], ["style.safetensors (0.7)"])
+
+    def test_known_size_conflict_keeps_candidates(self):
+        # 明确指定宽高后，保存尺寸不再依赖上游 VAE 的解码倍率。
+        self.graph["fixed"] = node("ImageScale", image=["decode", 0], width=512, height=512)
+        self.graph["save"]["inputs"]["images"] = ["fixed", 0]
+        self.assertFalse(self.parse("draft_00001_.png", 512).get("_sampler_order_ambiguous"))
+        self.assertTrue(self.parse("draft_00001_.png", 640)["_sampler_order_ambiguous"])
+
+    def test_uncertain_file_or_prefix_does_not_pick_a_save(self):
+        for name in (None, "renamed.png", "draft_final_00001_.webp"):
+            self.assertTrue(self.parse(name)["_sampler_order_ambiguous"])
+        for prefix in ("other/draft_final", ["unknown", 0], "%date%", None):
+            self.graph["save"]["inputs"]["filename_prefix"] = prefix
+            p = self.parse("draft_final_00001_.png")
+            self.assertTrue(p["_sampler_order_ambiguous"])
+            self.assertNotIn("loras", p)
+
+    def test_mixed_save_types_keep_candidates(self):
+        self.graph["save"]["class_type"] = "JosiaMediaSave"
+        self.assertTrue(self.parse("draft_final_00001_.png")["_sampler_order_ambiguous"])
 
 
 class ImageDimensions(unittest.TestCase):
