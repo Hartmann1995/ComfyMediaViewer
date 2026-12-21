@@ -239,14 +239,14 @@ _LOAD_ERR = {}                   # {model_id: "TypeName: msg"}
 
 def _session(model_id: str):
     """懒加载 + 单例。第一次真正要用才加载，进程启动不变慢。"""
-    _ensure_deps()
-    if not HAS_ORT or not HAS_PIL or not HAS_NP:
-        missing = [name for name, available in (
-            ("onnxruntime", HAS_ORT), ("Pillow", HAS_PIL), ("numpy", HAS_NP)
-        ) if not available]
-        _LOAD_ERR[model_id] = "缺少依赖：" + "、".join(missing)
-        return None, None
     with _SESS_LOCK:
+        _ensure_deps()
+        if not HAS_ORT or not HAS_PIL or not HAS_NP:
+            missing = [name for name, available in (
+                ("onnxruntime", HAS_ORT), ("Pillow", HAS_PIL), ("numpy", HAS_NP)
+            ) if not available]
+            _LOAD_ERR[model_id] = "缺少依赖：" + "、".join(missing)
+            return None, None
         if model_id in _SESS:
             return _SESS[model_id], _SESS_META[model_id]
         path, cfg = find_model(model_id)

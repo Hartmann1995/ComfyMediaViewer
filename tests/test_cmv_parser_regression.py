@@ -276,3 +276,118 @@ class ImageDimensions(unittest.TestCase):
         self.assertFalse(parsed["size_out_exact"])
         self.assertIsNone(server._scaled_dimensions(
             node("ImageScale", width=0, height=960), None, lambda v: v))
+
+
+class EcosystemParserAndIndexUpgrades(unittest.TestCase):
+    def test_wanvideo_loader_lora_prompt_and_sampler(self):
+        graph = {
+            "1": node("WanVideoModelLoader", model="wan2.1_i2v_720p_bf16.safetensors"),
+            "2": node("WanVideoLoraSelect", lora="motion_boost.safetensors", strength=0.75),
+            "3": node("WanVideoLoraSelectMulti", lora_0="style_a.safetensors", strength_0=0.5,
+                      lora_1="none", strength_1=1.0),
+            "4": node("WanVideoSetLoRAs", model=["1", 0], lora=["2", 0], prev_lora=["3", 0]),
+            "5": node("WanVideoTextEncode", positive_prompt="ocean sunset waves",
+                      negative_prompt="blurry, static"),
+            "6": node("WanVideoEmptyEmbeds", width=1280, height=720, num_frames=81),
+            "7": node("WanVideoSampler", model=["4", 0], text_embeds=["5", 0], image_embeds=["6", 0],
+                      steps=30, cfg=5.0, seed=98765, scheduler="unipc"),
+            "8": node("VHS_VideoCombine", images=["7", 0]),
+        }
+        parsed = server.parse_comfy_prompt(graph)
+        self.assertEqual(parsed["model"], "wan2.1_i2v_720p_bf16.safetensors")
+        self.assertIn("motion_boost.safetensors (0.75)", parsed["loras"])
+        self.assertIn("style_a.safetensors (0.5)", parsed["loras"])
+        self.assertEqual(parsed["positive"], "ocean sunset waves")
+        self.assertEqual(parsed["negative"], "blurry, static")
+        self.assertEqual(parsed["size"], "1280 x 720")
+        self.assertEqual(parsed["steps"], 30)
+        self.assertEqual(parsed["cfg"], 5.0)
+        self.assertEqual(parsed["seed"], 98765)
+        self.assertEqual(parsed["scheduler"], "unipc")
+
+    def test_nunchaku_flux_sdxl_dual_text_and_beta_scheduler(self):
+        flux = {
+            "1": node("NunchakuFluxDiTLoader", model_path="svdq-int4-flux.1-dev"),
+            "2": node("NunchakuFluxLoraLoader", model=["1", 0], lora_name="detail.safetensors", lora_strength=0.6),
+            "3": node("CLIPTextEncodeFlux", t5xxl="cinematic neon rain", clip_l="cyberpunk street", guidance=3.5),
+            "4": node("BasicGuider", model=["2", 0], conditioning=["3", 0]),
+            "5": node("BetaSamplingScheduler", model=["2", 0], steps=24, alpha=0.6, beta=0.6),
+            "6": node("KSamplerSelect", sampler_name="euler"),
+            "7": node("RandomNoise", noise_seed=42),
+            "8": node("EmptySD3LatentImage", width=1024, height=1024),
+            "9": node("SamplerCustomAdvanced", guider=["4", 0], sigmas=["5", 0], sampler=["6", 0],
+                      noise=["7", 0], latent_image=["8", 0]),
+            "10": node("Image Saver", images=["9", 0]),
+        }
+        parsed = server.parse_comfy_prompt(flux)
+        self.assertEqual(parsed["model"], "svdq-int4-flux.1-dev")
+        self.assertEqual(parsed["loras"], ["detail.safetensors (0.6)"])
+        self.assertIn("cinematic neon rain", parsed["positive"])
+        self.assertIn("cyberpunk street", parsed["positive"])
+        self.assertEqual(parsed["guidance"], 3.5)
+        self.assertEqual(parsed["scheduler"], "BetaSamplingScheduler")
+        self.assertEqual(parsed["steps"], 24)
+        self.assertEqual(parsed["seed"], 42)
+
+        sdxl = {
+            "1": node("CheckpointLoaderSimple", ckpt_name="sdxl.safetensors"),
+            "2": node("CLIPTextEncodeSDXL", text_g="wide landscape", text_l="crisp detail"),
+            "3": node("CLIPTextEncodeSDXL", text_g="same text", text_l="same text"),
+            "4": node("KSampler", model=["1", 0], positive=["2", 0], negative=["3", 0], steps=20),
+            "5": node("SaveImage", images=["4", 0]),
+        }
+        parsed_xl = server.parse_comfy_prompt(sdxl)
+        self.assertIn("wide landscape", parsed_xl["positive"])
+        self.assertIn("crisp detail", parsed_xl["positive"])
+        self.assertEqual(parsed_xl["negative"], "same text")
+
+    def test_multipass_stage_prompts_video_index_meta_batch_and_search_exclude(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        graph = {
+            "1": node("UNETLoader", unet_name="moss_stage1.safetensors"),
+            "2": node("UNETLoader", unet_name="krea2_stage2.safetensors"),
+            "3": node("LoraLoader", model=["2", 0], lora_name="cinematic_soft.safetensors", strength_model=0.4),
+            "4": node("CLIPTextEncode", text="stage1 anime girl by ocean"),
+            "5": node("CLIPTextEncode", text="stage2 painterly rim light"),
+            "6": node("EmptyLatentImage", width=1536, height=864),
+            "7": node("KSampler", model=["1", 0], positive=["4", 0], latent_image=["6", 0], steps=20, seed=11),
+            "8": node("KSampler", model=["3", 0], positive=["5", 0], latent_image=["7", 0], steps=12, seed=22),
+            "9": node("SaveImage", images=["8", 0]),
+        }
+        parsed = server.parse_comfy_prompt(graph)
+        self.assertEqual(len(parsed["models"]), 2)
+        self.assertEqual(parsed["positive"], "stage1 anime girl by ocean")
+        self.assertEqual(parsed["models"][1].get("positive"), "stage2 painterly rim light")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gallery = Path(tmp).resolve()
+            clip = gallery / "clip.mp4"
+            clip.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+            st = os.stat(clip)
+            with patch.object(server, "video_meta", return_value={"prompt": json.dumps(graph)}):
+                entry = server._index_entry(clip, st)
+            self.assertIn("stage1 anime girl", entry["pos"])
+            self.assertIn("stage2 painterly rim light", entry["pos"])
+            self.assertIn("cinematic_soft.safetensors", entry["loras"])
+
+            idx_map = {str(clip): entry}
+            with patch.multiple(
+                server,
+                STATE=dict(server.STATE, root=str(gallery)),
+                IDX=dict(server.IDX, root=str(gallery), map=idx_map),
+                dims_of=lambda *_a, **_k: (1536, 864),
+                load_favs=lambda: {}, load_marks=lambda: {}, load_recent=lambda: [],
+                hidden_snapshot=lambda *_: set(), load_tags=lambda: {},
+                nsfw_ctx=lambda: None, nsfw_fields=lambda *_: ("unknown", -1),
+                log=lambda *_: None,
+            ):
+                mb = server.meta_batch([str(clip)])
+                self.assertEqual(mb[str(clip)]["loras"], ["cinematic_soft.safetensors"])
+                hit = server.search_index("painterly -forbidden")
+                self.assertEqual([r["path"] for r in hit["results"]], [str(clip)])
+                excluded = server.search_index("painterly -ocean")
+                self.assertEqual(excluded["results"], [])
