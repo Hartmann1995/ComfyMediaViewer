@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ComfyUI 媒体浏览器 V2.13.11
+ComfyUI 媒体浏览器 V2.14.0
 ========================
 本地媒体浏览器：扫描目录、网格缩略图、图片/视频预览、读取 ComfyUI PNG 元数据、
 一键回传工作流到 ComfyUI (127.0.0.1:8188)。
@@ -76,7 +76,7 @@ PLAYABLE_VIDEO = {".mp4", ".webm", ".m4v", ".mov"}
 CHUNK = 1 << 16
 
 APP_TITLE = "ComfyUI Media Viewer"
-APP_VERSION = "2.13.11"          # 版本号唯一来源（/api/info 与 Server 头都取它）
+APP_VERSION = "2.14.0"          # 版本号唯一来源（/api/info 与 Server 头都取它）
 # 关于页「项目」链接：**只认枚举 key，接口不接收任意 URL** —— 否则这个端点就成了
 # 「本机任意网址打开器」，能被拿来钓鱼或触发本机协议。新增入口只改这一处，
 # 前端从 /api/sysinfo 的 links 字段取用（不在前端硬编码，避免两处漂移）。
@@ -576,6 +576,7 @@ def data_write_state() -> dict:
 
 
 def save_favs(favs: dict):
+    tmp = None
     try:
         # ⚠️ 注入开关只对「恢复回写」生效（_FAIL_SAVE_AT 由 _restore_meta 置位、返回前复位），
         # 不用环境变量全局生效 —— 全局生效会把「设置收藏」这一步本身也打挂，
@@ -598,6 +599,9 @@ def save_favs(favs: dict):
     except Exception as ex:
         log(f"[warn] 收藏写入失败: {type(ex).__name__}: {ex}")
         _note_write_fail("收藏", ex)          # B1-3：不再只留一行日志
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
         return False
 
 
@@ -1122,6 +1126,7 @@ def load_tags() -> dict:
 
 
 def save_tags(tags: dict):
+    tmp = None
     try:
         TAGS_FILE.parent.mkdir(parents=True, exist_ok=True)
         tmp = TAGS_FILE.with_suffix(f".{_tmp_tag()}.tmp")
@@ -1137,6 +1142,9 @@ def save_tags(tags: dict):
     except Exception as ex:
         log(f"[warn] 标签写入失败: {type(ex).__name__}: {ex}")
         _note_write_fail("标签", ex)          # B1-3：不再只留一行日志
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
         return False
 
 
@@ -1607,14 +1615,22 @@ def _cached_json(path, default=None):
         hit = _JSON_CACHE.get(str(path))
         if hit is not None and hit[0] == key:
             val = hit[1]
-            return dict(val) if isinstance(val, dict) else val
+            if isinstance(val, dict):
+                return dict(val)
+            if isinstance(val, list):
+                return list(val)
+            return val
     try:
         val = json.loads(path.read_text("utf-8"))
     except (OSError, ValueError):
         return default
     with _JSON_CACHE_LOCK:
         _JSON_CACHE[str(path)] = (key, val)
-    return dict(val) if isinstance(val, dict) else val
+    if isinstance(val, dict):
+        return dict(val)
+    if isinstance(val, list):
+        return list(val)
+    return val
 
 
 def _invalidate_json(path):
@@ -1641,6 +1657,7 @@ def save_settings(d: dict):
 
 
 def _save_settings_locked(d: dict):
+    tmp = None
     try:
         SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
         tmp = SETTINGS_FILE.with_suffix(f".{_tmp_tag()}.tmp")
@@ -1656,6 +1673,9 @@ def _save_settings_locked(d: dict):
     except OSError as ex:
         log(f"[warn] 设置写入失败: {ex}")
         _note_write_fail("设置", ex)          # B1-3：换根记忆 / 偏好全靠它
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
         return False
 
 
@@ -1911,6 +1931,278 @@ def _hidden_reindex() -> bool:
     except Exception as ex:
         log(f"[warn] 隐藏名单变更后重建索引失败: {type(ex).__name__}: {ex}")
         return False
+
+
+# ==================== 忽略文件/路径规则（中间产物过滤） ====================
+EXCLUDE_KEY = "exclude_rules"
+EXCLUDE_MAX = 64
+EXCLUDE_PAT_MAX = 200
+EXCLUDE_PRESETS = (
+    {
+        "id": "h3_intermediates",
+        "label": "MiniMax H3 占位图与重复缓存",
+        "desc": "跳过一采黑底占位卡、拼接条、重复二采视频与上传缓存；保留完整高清二采首尾帧与项目目录成片",
+        "rules": [
+            "amiaomiao-h3-clips/**/first_frame_一采.png",
+            "amiaomiao-h3-clips/**/tail_frame_一采.png",
+            "amiaomiao-h3-clips/**/preview.png",
+            "amiaomiao-h3-clips/**/video_二采.mp4",
+            "amiaomiao-h3-video-uploads/**",
+        ],
+    },
+    {
+        "id": "common_temp",
+        "label": "常见临时与封面缩略图",
+        "desc": "跳过 *_cover.jpg、*_thumb.* 与 ComfyUI_temp_* 等临时文件",
+        "rules": [
+            "*_cover.jpg",
+            "*_thumb.*",
+            "ComfyUI_temp_*",
+        ],
+    },
+)
+_EXCLUDE_LOCK = threading.Lock()
+_EXCLUDE_CACHE = {"root": None, "mat": -1.0, "snap": None}
+
+
+def _exclude_clean(pat) -> str:
+    """规范化通配符规则：统一正斜杠、去首尾空白与斜杠；拒绝空串/超长/控制符。"""
+    if not isinstance(pat, str):
+        return ""
+    s = pat.strip().replace("\\", "/").strip("/")
+    if not s or len(s) > EXCLUDE_PAT_MAX:
+        return ""
+    if any(ord(ch) < 32 for ch in s):
+        return ""
+    return s
+
+
+def _glob_to_regex(pat: str) -> str:
+    """把 POSIX 风格 glob（支持 ** / * / ?）转为大小写无关正则片段。"""
+    s = pat.casefold()
+    out = []
+    i, n = 0, len(s)
+    while i < n:
+        if s[i:i + 3] == "**/":
+            out.append("(?:.*/)?")
+            i += 3
+        elif s[i:i + 3] == "/**" and i + 3 == n:
+            out.append("(?:/.*)?")
+            i += 3
+        elif s[i:i + 2] == "**":
+            out.append(".*")
+            i += 2
+        elif s[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif s[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(s[i]))
+            i += 1
+    return "(?:^" + "".join(out) + "$)"
+
+
+def exclude_list(root: str = "") -> list:
+    """当前根下的忽略文件/路径通配符清单（按字母排序，去重）。"""
+    root = root or STATE.get("root") or ""
+    if not root:
+        return []
+    s = load_settings()
+    book = s.get(EXCLUDE_KEY)
+    if not isinstance(book, dict):
+        return []
+    got = book.get(_hidden_root_key(root))
+    if not isinstance(got, list):
+        return []
+    out, seen = [], set()
+    for x in got:
+        v = _exclude_clean(x)
+        if not v:
+            continue
+        k = v.casefold()
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(v)
+    return out[:EXCLUDE_MAX]
+
+
+def exclude_snapshot(root: str = ""):
+    """预编译忽略快照：(root_prefix_cf, name_re, rel_re, dir_re, fingerprint) 或 None。"""
+    root = root or STATE.get("root") or ""
+    if not root:
+        return None
+    try:
+        mat = SETTINGS_FILE.stat().st_mtime
+    except OSError:
+        mat = 0.0
+    with _EXCLUDE_LOCK:
+        c = _EXCLUDE_CACHE
+        if c["root"] == root and c["mat"] == mat:
+            return c["snap"]
+    rules = exclude_list(root)
+    if not rules:
+        snap = None
+    else:
+        name_parts, rel_parts, dir_parts = [], [], []
+        for r in rules:
+            if "/" in r:
+                rel_parts.append(_glob_to_regex(r))
+                if r.endswith("/**"):
+                    base = r[:-3].strip("/")
+                    if base:
+                        dir_parts.append(_glob_to_regex(base))
+                        dir_parts.append(_glob_to_regex(base + "/**"))
+            else:
+                name_parts.append(_glob_to_regex(r))
+        rpref = os.path.normcase(os.path.normpath(str(root))).rstrip("\\/") + os.sep
+        name_re = re.compile("|".join(name_parts)) if name_parts else None
+        rel_re = re.compile("|".join(rel_parts)) if rel_parts else None
+        dir_re = re.compile("|".join(dir_parts)) if dir_parts else None
+        fp = hash(tuple(r.casefold() for r in rules))
+        snap = (rpref, name_re, rel_re, dir_re, fp)
+    with _EXCLUDE_LOCK:
+        _EXCLUDE_CACHE.update({"root": root, "mat": mat, "snap": snap})
+    return snap
+
+
+def _exclude_invalidate():
+    with _EXCLUDE_LOCK:
+        _EXCLUDE_CACHE.update({"root": None, "mat": -1.0, "snap": None})
+
+
+def _exc_rel(root_prefix_cf: str, p) -> str:
+    try:
+        q = os.path.normcase(os.path.normpath(str(p)))
+    except (TypeError, ValueError):
+        return ""
+    if not q.startswith(root_prefix_cf):
+        return ""
+    return q[len(root_prefix_cf):].replace("\\", "/")
+
+
+def _exc_hit(exc, p, name: str = "") -> bool:
+    """判定文件路径 p 是否命中忽略规则（exc 为 None 时零开销直接返回 False）。"""
+    if not exc:
+        return False
+    rpref, name_re, rel_re, _dir_re, _fp = exc
+    if name_re is not None:
+        nm = (name or os.path.basename(str(p))).casefold()
+        if name_re.match(nm):
+            return True
+    if rel_re is not None:
+        rel = _exc_rel(rpref, p)
+        if rel and rel_re.match(rel):
+            return True
+    return False
+
+
+def _exc_dir_hit(exc, dpath) -> bool:
+    """判定整棵目录是否被形如 `foo/**` 的忽略规则完全排除。"""
+    if not exc:
+        return False
+    rpref, _name_re, _rel_re, dir_re, _fp = exc
+    if dir_re is None:
+        return False
+    rel = _exc_rel(rpref, dpath)
+    return bool(rel and dir_re.match(rel))
+
+
+def _exclude_write(root: str, rules: list) -> bool:
+    rk = _hidden_root_key(root)
+    if not rk:
+        return False
+    with _store_lock(SETTINGS_LOCK, "忽略规则"):
+        s = load_settings()
+        book = s.get(EXCLUDE_KEY)
+        book = dict(book) if isinstance(book, dict) else {}
+        if rules:
+            book[rk] = list(rules)
+        else:
+            book.pop(rk, None)
+        s[EXCLUDE_KEY] = book
+        ok = _save_settings_locked(s)
+    if ok:
+        _exclude_invalidate()
+    return ok
+
+
+def _exclude_presets_view(rules: list) -> list:
+    have = {r.casefold() for r in rules}
+    out = []
+    for p in EXCLUDE_PRESETS:
+        on = all(r.casefold() in have for r in p["rules"])
+        out.append({"id": p["id"], "label": p["label"], "desc": p["desc"],
+                    "rules": list(p["rules"]), "on": on})
+    return out
+
+
+def exclude_add(patterns, root: str = "") -> dict:
+    root = root or STATE.get("root") or ""
+    if not root:
+        return {"ok": False, "reason": "尚未设置根目录"}
+    raw = patterns if isinstance(patterns, list) else [patterns]
+    cur = exclude_list(root)
+    have = {x.casefold() for x in cur}
+    added = 0
+    for item in raw:
+        v = _exclude_clean(item)
+        if not v:
+            continue
+        k = v.casefold()
+        if k in have:
+            continue
+        if len(cur) >= EXCLUDE_MAX:
+            return {"ok": False, "reason": "忽略规则已达上限（%d 条）" % EXCLUDE_MAX,
+                    "rules": cur, "presets": _exclude_presets_view(cur)}
+        have.add(k)
+        cur.append(v)
+        added += 1
+    if not added:
+        if not any(_exclude_clean(x) for x in raw):
+            return {"ok": False, "reason": "请输入有效的通配符规则（如 *_一采.png 或 子目录/**）"}
+        return {"ok": True, "rules": cur, "presets": _exclude_presets_view(cur), "changed": False}
+    if not _exclude_write(root, cur):
+        return {"ok": False, "reason": "写入设置失败（磁盘不可写或文件被占用）",
+                "rules": exclude_list(root)}
+    return {"ok": True, "rules": cur, "presets": _exclude_presets_view(cur), "changed": True}
+
+
+def exclude_remove(patterns, root: str = "") -> dict:
+    root = root or STATE.get("root") or ""
+    if not root:
+        return {"ok": False, "reason": "尚未设置根目录"}
+    raw = patterns if isinstance(patterns, list) else [patterns]
+    drop = {_exclude_clean(x).casefold() for x in raw if _exclude_clean(x)}
+    cur = exclude_list(root)
+    keep = [x for x in cur if x.casefold() not in drop]
+    if len(keep) == len(cur):
+        return {"ok": True, "rules": cur, "presets": _exclude_presets_view(cur), "changed": False}
+    if not _exclude_write(root, keep):
+        return {"ok": False, "reason": "写入设置失败（磁盘不可写或文件被占用）", "rules": cur}
+    return {"ok": True, "rules": keep, "presets": _exclude_presets_view(keep), "changed": True}
+
+
+def exclude_clear(root: str = "") -> dict:
+    root = root or STATE.get("root") or ""
+    if not root:
+        return {"ok": False, "reason": "尚未设置根目录"}
+    cur = exclude_list(root)
+    if not cur:
+        return {"ok": True, "rules": [], "presets": _exclude_presets_view([]), "changed": False}
+    if not _exclude_write(root, []):
+        return {"ok": False, "reason": "写入设置失败（磁盘不可写或文件被占用）", "rules": cur}
+    return {"ok": True, "rules": [], "presets": _exclude_presets_view([]), "changed": True}
+
+
+def exclude_preset(preset_id: str, on: bool, root: str = "") -> dict:
+    pid = str(preset_id or "").strip()
+    found = next((p for p in EXCLUDE_PRESETS if p["id"] == pid), None)
+    if not found:
+        return {"ok": False, "reason": "未知预设"}
+    return exclude_add(list(found["rules"]), root) if on else exclude_remove(list(found["rules"]), root)
 
 
 def load_last_root() -> str:
@@ -2311,7 +2603,7 @@ def default_root() -> str:
         return str(Path(__file__).resolve().parent)
 
 
-def _count_media(d: Path, hid=None) -> int:
+def _count_media(d: Path, hid=None, exc=None) -> int:
     """递归统计目录内媒体文件数（用于文件夹卡片）；scandir 栈式遍历，一趟完成。
 
     带 visited(realpath) 去重 + 深度上限，防 junction/符号链接环导致重复计数或死循环。
@@ -2328,12 +2620,12 @@ def _count_media(d: Path, hid=None) -> int:
                 for e in it:
                     try:
                         if e.is_dir():
-                            if depth < 10 and not _hid_hit(hid, e.path):
+                            if depth < 10 and not _hid_hit(hid, e.path) and not _exc_dir_hit(exc, e.path):
                                 rp = os.path.realpath(e.path)
                                 if rp not in visited:
                                     visited.add(rp)
                                     stack.append((e.path, depth + 1))
-                        elif os.path.splitext(e.name)[1].lower() in media:
+                        elif os.path.splitext(e.name)[1].lower() in media and not _exc_hit(exc, e.path, e.name):
                             n += 1
                     except OSError:
                         continue
@@ -2342,14 +2634,15 @@ def _count_media(d: Path, hid=None) -> int:
     return n
 
 
-def _dir_media_count(d: str) -> int:
+def _dir_media_count(d: str, exc=None) -> int:
     """单层目录内媒体文件数（scandir 一趟，DirEntry 类型信息免二次 stat）。"""
     media = IMAGE_EXTS | VIDEO_EXTS
     try:
         with os.scandir(d) as it:
             return sum(1 for e in it
                        if e.is_file() and
-                       os.path.splitext(e.name)[1].lower() in media)
+                       os.path.splitext(e.name)[1].lower() in media and
+                       not _exc_hit(exc, e.path, e.name))
     except OSError:
         return 0
 
@@ -2399,6 +2692,16 @@ def inside_root(p: Path) -> bool:
     if _is_volume_root(root):
         return False
     return q == root or root in q.parents
+
+
+def _subdir_inside_root(rp: str, root_real: str) -> bool:
+    """确认解析后的子目录仍在根目录之内，防止符号链接/junction 逃逸出图库范围。"""
+    try:
+        a = os.path.normcase(os.path.normpath(rp))
+        b = os.path.normcase(os.path.normpath(root_real))
+        return a == b or a.startswith(b.rstrip("\\/") + os.sep)
+    except (OSError, ValueError, TypeError):
+        return False
 
 
 # 单图查看允许的 Content-Type（用于挡跨站简单请求，真实类型另按文件头判定）
@@ -3521,7 +3824,23 @@ def _lora_entries_from_loader(n, num_resolve=None, resolve_str=None):
     if has_slots:
         return out
 
-    for k, v in i2.items():                       # 常规格式: lora_name / lora_name_2
+    for k, v in i2.items():                       # WanVideoLoraSelect / WanVideoLoraSelectMulti (lora / lora_0: str)
+        if re.fullmatch(r"lora(_\d+)?", k) and isinstance(v, str) and _lora_name_real(v):
+            has_slots = True
+            sfx = k[len("lora"):]
+            if not _lora_slot_on(i2, sfx):
+                continue
+            raw = i2.get("strength" + sfx)
+            if raw is None and not sfx:
+                raw = i2.get("lora_strength")
+            st = _strength_fmt(raw)
+            if st is None and num_resolve is not None:
+                st = _strength_fmt(num_resolve(raw, ("value", "float", "strength")))
+            out.append(v + (f" ({st:g})" if st is not None else ""))
+    if has_slots:
+        return out
+
+    for k, v in i2.items():                       # 常规格式: lora_name / lora_name_2 / Nunchaku / CR LoRA Stack
         if re.fullmatch(r"lora_name(_\d+)?", k) and isinstance(v, str):
             if not _lora_name_real(v):
                 continue
@@ -3529,10 +3848,12 @@ def _lora_entries_from_loader(n, num_resolve=None, resolve_str=None):
             sfx = k[len("lora_name"):]
             if not _lora_slot_on(i2, sfx):
                 continue
-            raw = i2.get("strength_model" + sfx)
+            raw = next((i2.get(prefix + sfx) for prefix in
+                        ("strength_model", "lora_strength", "model_weight", "strength")
+                        if i2.get(prefix + sfx) is not None), None)
             st = _strength_fmt(raw)
             if st is None and num_resolve is not None:
-                st = _strength_fmt(num_resolve(raw, ("value", "float", "strength_model")))
+                st = _strength_fmt(num_resolve(raw, ("value", "float", "strength_model", "lora_strength", "strength")))
             out.append(v + (f" ({st:g})" if st is not None else ""))
     if has_slots:
         return out
@@ -4130,6 +4451,8 @@ def _sampler_type(name):
     （`_prompt_sampler`）拿不到 outputs，两处必须共用同一口径。
     """
     name = str(name).casefold()
+    if name in ("facedetailer", "detailerforeach", "ultimatesdupscale", "ultimatesdupscalenoupscale"):
+        return True
     return "sampler" in name and not any(
         word in name for word in ("select", "warmup", "cache", "preview",
                                   "config", "settings", "params"))
@@ -4142,7 +4465,7 @@ def _prompt_sampler(node):
     if isinstance(inputs.get("guider"), list) and inputs["guider"]:
         return True
     return (isinstance(inputs.get("model"), list) and bool(inputs["model"])
-            and any(k in inputs for k in ("steps", "cfg", "denoise", "noise_seed", "add_noise")))
+            and any(k in inputs for k in ("steps", "cfg", "denoise", "noise_seed", "seed", "add_noise")))
 
 
 def _prompt_link(value):
@@ -4285,16 +4608,23 @@ def _png_save_output(nodes, outputs, read_scalar, filename, dimensions):
 def _prompt_sampling_paths(nodes, sampler_ids, read_scalar, filename=None, dimensions=None):
     """由保存出口追上游，返回相关节点、已选连线和未确定分支的标记。"""
     upstream, unresolved = {}, {}
-    outputs = {}
+    outputs, preview_outputs = {}, {}
+    _SAVE_KINDS = frozenset((
+        "saveimage", "saveanimatedpng", "saveanimatedwebp", "josiamediasave",
+        "savevideo", "vhsvideocombine", "imagesaver", "saveimagewmetadata",
+        "saveimageextended", "wasimagesave", "easyimagesave", "saveimagewebsocket",
+        "saveimageplus", "saveimagewithmetadata", "savevideocombine", "imagesave",
+    ))
     for node_id, node in nodes.items():
         if not isinstance(node, dict) or not _node_executes(node):
             continue
         kind, inputs = _ct_key(node), _inp(node)
         links = {name: value[0] for name, value in inputs.items() if _prompt_link(value)}
         # 图像和视频复用同一个解析器，工作流可能同时保存预览图和视频。
-        if kind in ("saveimage", "saveanimatedpng", "saveanimatedwebp", "josiamediasave",
-                    "savevideo", "vhsvideocombine"):
+        if kind in _SAVE_KINDS:
             outputs[node_id] = links.get("video") or links.get("latents") or _pixel_input_ref(node)
+        elif kind in ("previewimage", "previewvideo"):
+            preview_outputs[node_id] = links.get("video") or _pixel_input_ref(node)
         arm = _switch_selected_key(node, read_scalar)
         if arm:
             links = {name: ref for name, ref in links.items()
@@ -4316,6 +4646,8 @@ def _prompt_sampling_paths(nodes, sampler_ids, read_scalar, filename=None, dimen
 
     sampler_set = set(sampler_ids)
     connected_outputs = [node_id for node_id, source in outputs.items() if source in upstream]
+    if not connected_outputs:
+        connected_outputs = [node_id for node_id, source in preview_outputs.items() if source in upstream]
     target = _png_save_output(nodes, connected_outputs, read_scalar, filename, dimensions)
     if target is not None:
         connected_outputs = [target]
@@ -4601,10 +4933,21 @@ def parse_comfy_prompt(obj: dict, *, filename=None, dimensions=None) -> dict:
                     splits.append((slot, None, denoise))
                 link = uinp.get("sigmas")
                 continue
+            if ct in ("flipsigmas", "extendintermediatesigmas", "setfirstsigma", "reroute"):
+                link = uinp.get("sigmas") or next((v for v in uinp.values() if _prompt_link(v)), None)
+                continue
+            arm = _switch_selected_key(up, read_scalar)
+            if arm:
+                link = uinp.get(arm)
+                continue
             if "scheduler" in ct:
                 scheduler = resolve_str(uinp.get("scheduler"), "scheduler")
                 if _name_ok(scheduler):
                     out.setdefault("scheduler", scheduler)
+                else:
+                    class_type = up.get("class_type")
+                    if isinstance(class_type, str) and class_type.strip():
+                        out.setdefault("scheduler", class_type.strip())
                 steps = resolve_num(uinp.get("steps"), ("steps", "steps_total", "value"))
                 if steps is not None:
                     out.setdefault("steps", steps)
@@ -4658,16 +5001,40 @@ def parse_comfy_prompt(obj: dict, *, filename=None, dimensions=None) -> dict:
         if _name_ok(scheduler):
             out["scheduler"] = scheduler
 
+        def _follow_ref(link, *keys):
+            cur, seen = link, set()
+            for _ in range(8):
+                if not (isinstance(cur, list) and cur and isinstance(cur[0], str)):
+                    return None
+                nid = cur[0]
+                if nid in seen:
+                    return None
+                seen.add(nid)
+                up = obj.get(nid)
+                if not isinstance(up, dict):
+                    return None
+                ui = _inp(up)
+                for k in keys:
+                    if ui.get(k) is not None:
+                        return ui.get(k)
+                arm = _switch_selected_key(up, read_scalar)
+                if arm:
+                    cur = ui.get(arm)
+                    continue
+                if "reroute" in _ct_key(up):
+                    cur = next((v for v in ui.values() if _prompt_link(v)), None)
+                    continue
+                return None
+            return None
+
         seed_keys = ("seed", "noise_seed", "seed_value")
         seed = next((inputs[k] for k in seed_keys if inputs.get(k) is not None), None)
         if seed is None:
-            seed = from_ref(inputs.get("noise"), "noise_seed")
+            seed = _follow_ref(inputs.get("noise"), "noise_seed", "seed")
         cfg = inputs.get("cfg")
         if cfg is None:
             guider = inputs.get("guider")
-            cfg = from_ref(guider, "cfg")
-            if cfg is None:
-                cfg = from_ref(guider, "cfg_conds")
+            cfg = _follow_ref(guider, "cfg", "cfg_conds")
         for key, value, keys in (
                 ("steps", inputs.get("steps"), ("steps", "steps_total", "value")),
                 ("cfg", cfg, ("cfg", "cfg_conds", "value")),
@@ -4700,38 +5067,63 @@ def parse_comfy_prompt(obj: dict, *, filename=None, dimensions=None) -> dict:
         return [k for k in _inp(n)
                 if k.startswith("negative") or k == "neg_prompt"]
 
-    def cond_source(side):
+    def cond_source(side, src_inp=None):
         """该侧条件链路的起点节点 id。
 
         标准 KSampler：inputs.positive / inputs.negative；
+        WanVideoSampler：inputs.text_embeds（连接 WanVideoTextEncode 的 positive_prompt / negative_prompt）；
         SamplerCustom*（Flux / MiniMaxH3 等新式工作流）：没有 positive/negative，
-        条件挂在 inputs.guider 上：
+        条件挂在 inputs.guider 上（支持穿透 Reroute / 开关 / DualCFGGuider）：
           · CFGGuider —— 自己的 positive / negative（双侧）
+          · DualCFGGuider —— cond1（正向）/ cond2（负向）
           · BasicGuider —— 只有 conditioning（**单侧**，故 negative 返回 None，不虚构负向提示词）
         """
-        v = inp.get(side)
+        cur_inp = inp if src_inp is None else src_inp
+        v = cur_inp.get(side)
         if isinstance(v, list) and v and isinstance(v[0], str):
             return v[0]
-        g = inp.get("guider")
-        if not (isinstance(g, list) and g and isinstance(g[0], str)):
+        te = cur_inp.get("text_embeds")
+        if isinstance(te, list) and te and isinstance(te[0], str):
+            return te[0]
+        g = cur_inp.get("guider")
+        seen = set()
+        for _ in range(8):
+            if not (isinstance(g, list) and g and isinstance(g[0], str)):
+                return None
+            gid = g[0]
+            if gid in seen:
+                return None
+            seen.add(gid)
+            gn = obj.get(gid)
+            if not isinstance(gn, dict):
+                return None
+            gi = _inp(gn)
+            arm = _switch_selected_key(gn, read_scalar)
+            if arm:
+                g = gi.get(arm)
+                continue
+            if "reroute" in _ct_key(gn):
+                g = next((x for x in gi.values() if _prompt_link(x)), None)
+                continue
+            gv = gi.get(side)
+            if isinstance(gv, list) and gv and isinstance(gv[0], str):
+                return gv[0]
+            if side == "positive":
+                for ck in ("conditioning", "cond1"):
+                    c = gi.get(ck)
+                    if isinstance(c, list) and c and isinstance(c[0], str):
+                        return c[0]
+            elif side == "negative":
+                c = gi.get("cond2")
+                if isinstance(c, list) and c and isinstance(c[0], str):
+                    return c[0]
             return None
-        gn = obj.get(g[0])
-        if not isinstance(gn, dict):
-            return None
-        gi = _inp(gn)
-        gv = gi.get(side)
-        if isinstance(gv, list) and gv and isinstance(gv[0], str):
-            return gv[0]
-        if side == "positive":
-            c = gi.get("conditioning")
-            if isinstance(c, list) and c and isinstance(c[0], str):
-                return c[0]
         return None
 
-    def cond_entry(side):
+    def cond_entry(side, src_inp=None):
         # 开关后面可能是同一编码器的正负两个输出。取最后一条已选的边，
         # 让后面的 negative_prompt 专属字段规则仍然适用。
-        nid = cond_source(side)
+        nid = cond_source(side, src_inp)
         seen = set()
         while nid in obj and nid not in seen:
             seen.add(nid)
@@ -4741,20 +5133,22 @@ def parse_comfy_prompt(obj: dict, *, filename=None, dimensions=None) -> dict:
                 break
             nid = link[0]
             if nid in seen or nid not in obj:
-                unresolved_fields.add(side)
+                if src_inp is None:
+                    unresolved_fields.add(side)
                 return None
         return nid
 
-    def collect_texts(start_key):
+    def collect_texts(start_key, src_inp=None):
         side = start_key                 # "positive" / "negative"
         other = "negative" if side == "positive" else "positive"
-        keys = ("text", "prompt", "t5xxl", "clip_l", "clip_g", side)   # 兼容 Flux/SD3 双编码、
-                                                                       # Qwen-Image-Edit / Flux2-Klein-Edit
-                                                                       # 等编辑类 TextEncode（字段名是 prompt）、提示词 UI 节点
-        direct = inp.get(start_key)
+        cur_inp = inp if src_inp is None else src_inp
+        keys = ("text", "prompt", "t5xxl", "clip_l", "clip_g", "text_g", "text_l",
+                "positive_prompt" if side == "positive" else "negative_prompt", side)
+        direct = cur_inp.get(start_key)
         if isinstance(direct, str) and direct.strip():
             txt, tags = _split_lora_tags(direct.strip())
-            tag_loras.extend(tags)
+            if src_inp is None:
+                tag_loras.extend(tags)
             return [txt] if txt else []
         texts = []
         # 显示类节点去重模式：False = 跳过缓存副本只收上游（首轮）；
@@ -4862,11 +5256,30 @@ def parse_comfy_prompt(obj: dict, *, filename=None, dimensions=None) -> dict:
                     texts.append(txt)
                 return
             hit = False
+            # 双文本编码节点（CLIPTextEncodeSDXL 的 text_g/text_l，CLIPTextEncodeFlux 的 t5xxl/clip_l）
+            # 需要同时收齐不重复的两路，而不是命中第一个键就 break 丢掉另一路。
+            dual_pairs = (("t5xxl", "clip_l"), ("text_g", "text_l"))
+            for k_a, k_b in dual_pairs:
+                if k_a in i2 and k_b in i2 and not isinstance(i2.get("text"), str):
+                    for dk in (k_a, k_b):
+                        tv = i2.get(dk)
+                        if isinstance(tv, str) and tv.strip():
+                            txt, tags = _split_lora_tags_node(ct, tv.strip())
+                            if src_inp is None:
+                                tag_loras.extend(tags)
+                            if txt:
+                                texts.append(txt)
+                            hit = True
+                    if hit:
+                        break
+            if hit:
+                return
             for k in cand:
                 t = i2.get(k)
                 if isinstance(t, str) and t.strip():
                     txt, tags = _split_lora_tags_node(ct, t.strip())
-                    tag_loras.extend(tags)
+                    if src_inp is None:
+                        tag_loras.extend(tags)
                     if txt:
                         texts.append(txt)
                     hit = True
@@ -4934,7 +5347,7 @@ def parse_comfy_prompt(obj: dict, *, filename=None, dimensions=None) -> dict:
         # 规则：负向侧若入口节点带 neg* 专属字段，则【只认这些字段】——
         #   字面量直接用（空就是空，CFG=1 的负向本就常空）；连线只沿该连线回溯；
         #   绝不顺 prompt/text 等通用字段爬上游。正向侧对称保护：不许回溯进 neg* 连线。
-        ent_id = cond_entry(side)
+        ent_id = cond_entry(side, src_inp)
         ent = obj.get(ent_id) if isinstance(ent_id, str) else None
         negk = _neg_input_keys(ent) if isinstance(ent, dict) else []
         if side == "negative" and negk:
@@ -4943,7 +5356,8 @@ def parse_comfy_prompt(obj: dict, *, filename=None, dimensions=None) -> dict:
                 if isinstance(t, str):
                     if t.strip():
                         txt, tags = _split_lora_tags_node(_ct_key(ent), t.strip())
-                        tag_loras.extend(tags)
+                        if src_inp is None:
+                            tag_loras.extend(tags)
                         if txt:
                             texts.append(txt)
                     continue            # 空字面量 ⇒ 该字段就是空，不虚构、不兜底
@@ -4972,7 +5386,7 @@ def parse_comfy_prompt(obj: dict, *, filename=None, dimensions=None) -> dict:
         def _walk(cache):
             nonlocal cache_ok
             cache_ok = cache
-            _walk_nodes(cond_entry(side), obj, visit,
+            _walk_nodes(cond_entry(side, src_inp), obj, visit,
                         stop_keys=stop, prune=_prune_node,
                         skip_key=_is_non_prompt_key, ref_filter=_ref_selected)
         _walk(False)
@@ -5134,15 +5548,53 @@ def parse_comfy_prompt(obj: dict, *, filename=None, dimensions=None) -> dict:
     def _model_ref_filter(n, k):
         return selected_edge(n, k, "model", "loras")
 
+    def _loader_model_name(ct, i2):
+        if "checkpointloader" in ct and isinstance(i2.get("ckpt_name"), str) and i2["ckpt_name"].strip():
+            return i2["ckpt_name"].strip()
+        if "unetloader" in ct and isinstance(i2.get("unet_name"), str) and i2["unet_name"].strip():
+            return i2["unet_name"].strip()
+        if ("checkpoint" in ct or "unet" in ct) and isinstance(i2.get("main_model"), str) and i2["main_model"].strip():
+            return i2["main_model"].strip()
+        if "wanvideomodelloader" in ct and isinstance(i2.get("model"), str) and i2["model"].strip():
+            return i2["model"].strip()
+        if ("nunchaku" in ct or "diffusersloader" in ct) and isinstance(i2.get("model_path"), str) and i2["model_path"].strip():
+            return i2["model_path"].strip()
+        if ("gguf" in ct and "loader" in ct):
+            for mk in ("unet_name", "ckpt_name", "model_name"):
+                if isinstance(i2.get(mk), str) and i2[mk].strip():
+                    return i2[mk].strip()
+        return None
+
     def _sampler_model_ref(node):
         inputs = _inp(node)
         for key in ("model", "modelname", "ckpt_name", "unet_name"):
             link = inputs.get(key)
             if isinstance(link, list) and link and isinstance(link[0], str):
                 return link[0]
-        link = from_ref(inputs.get("guider"), "model")
-        if isinstance(link, list) and link and isinstance(link[0], str):
-            return link[0]
+        g = inputs.get("guider")
+        seen = set()
+        for _ in range(8):
+            if not (isinstance(g, list) and g and isinstance(g[0], str)):
+                break
+            gid = g[0]
+            if gid in seen:
+                break
+            seen.add(gid)
+            gn = obj.get(gid)
+            if not isinstance(gn, dict):
+                break
+            gi = _inp(gn)
+            ml = gi.get("model")
+            if isinstance(ml, list) and ml and isinstance(ml[0], str):
+                return ml[0]
+            arm = _switch_selected_key(gn, read_scalar)
+            if arm:
+                g = gi.get(arm)
+                continue
+            if "reroute" in _ct_key(gn):
+                g = next((x for x in gi.values() if _prompt_link(x)), None)
+                continue
+            break
         return None
 
     model_ref = _sampler_model_ref(ks)
@@ -5154,16 +5606,10 @@ def parse_comfy_prompt(obj: dict, *, filename=None, dimensions=None) -> dict:
             if "lora" in ct and "trigger" not in ct:
                 for _t in _lora_entries_from_loader(n, resolve_num, resolve_str):
                     _lora_add(loras, _t)
-            elif "checkpointloader" in ct and isinstance(i2.get("ckpt_name"), str):
-                ckpt.append(i2["ckpt_name"])
-            elif "unetloader" in ct and isinstance(i2.get("unet_name"), str):
-                ckpt.append(i2["unet_name"])
-            elif (isinstance(i2.get("main_model"), str) and i2["main_model"].strip()
-                  and ("checkpoint" in ct or "unet" in ct)):
-                # 2026-11-27：JosiaCheckpointPlus 把主模型写在 `main_model`，类名归一化后
-                # 是 `josiacheckpointplus`（不含 checkpointloader/unetloader）⇒ 旧实现沿
-                # model 链一个 loader 都认不出，界面「模型」整行空着，而文件里明明有。
-                ckpt.append(i2["main_model"].strip())
+            else:
+                nm = _loader_model_name(ct, i2)
+                if nm:
+                    ckpt.append(nm)
         # 主链也按开关的静态选择剪枝（`_model_ref_filter`）：不剪的话两臂会一起走，
         # ckpt[0] 取决于 DFS 撞见顺序 —— 实测 414456A5… 的 MOSS 基础/微调开关为 true
         # （该用 base），却因为 on_false 那条被先撞到而记成了 sft，连带把这一臂上的
@@ -5175,17 +5621,6 @@ def parse_comfy_prompt(obj: dict, *, filename=None, dimensions=None) -> dict:
             s["loras"] = loras
 
     # ---- 多段采样流：把每一段真正用到的模型 / 采样参数记下来（2026-11-03）----
-    # 背景：两段式（先底模出图、再换模型 turbo 精修/放大）在 Krea2 系工作流里很常见。
-    # 上面只从**主采样器**（ks）那一条 model 链收 ckpt ⇒ 界面只显示第一段，而 LoRA 可能
-    # 来自第二段（实测 Krea2-2ST：第一段 moss、第二段 krea2_turbo + 2 条 LoRA），显示上割裂。
-    #
-    # 口径（与前端约定）：
-    #   · `s["model"]` **语义不变**，仍是第一段 —— 筛选下拉 / 出图统计 / 搜索索引 / 导出
-    #     全都依赖它，改了会让全库统计口径漂移。
-    #   · `s["models"]` 保存多段链路或候选节点。同一个模型文件可以用于多个采样段。
-    #   · 每段仅写可解析的采样参数（含步段）。顶层仍使用主采样器的参数。
-    #   · `w/h` 是该段采样时的 latent 尺寸（int，由下面潜变量块补写）——两段 hires 流里
-    #     第一段 1216×832、第二段 1824×1248，**不能用一个 size 代表全图**。
     def _sampler_model(n):
         """该采样器那一段最终作用的模型名（沿 model 链取**最近**的 loader）。"""
         rid = _sampler_model_ref(n)
@@ -5194,15 +5629,9 @@ def parse_comfy_prompt(obj: dict, *, filename=None, dimensions=None) -> dict:
         got = []
 
         def _v(n):
-            ct = _ct_key(n)
-            i3 = _inp(n)
-            if "checkpointloader" in ct and isinstance(i3.get("ckpt_name"), str):
-                got.append(i3["ckpt_name"].strip())
-            elif "unetloader" in ct and isinstance(i3.get("unet_name"), str):
-                got.append(i3["unet_name"].strip())
-            elif (isinstance(i3.get("main_model"), str) and i3["main_model"].strip()
-                  and ("checkpoint" in ct or "unet" in ct)):
-                got.append(i3["main_model"].strip())   # JosiaCheckpointPlus，口径同 visit_m
+            nm = _loader_model_name(_ct_key(n), _inp(n))
+            if nm:
+                got.append(nm)
 
         # 开关（on_true/on_false）只走静态选中的那一臂：不剪的话 DFS 会先撞到
         # on_false 分支上的 loader —— 实测 414456A5… 原版配方开关为 true 时，
@@ -5279,6 +5708,16 @@ def parse_comfy_prompt(obj: dict, *, filename=None, dimensions=None) -> dict:
                 _walk_nodes(_mr5, obj, _visit_lora5, ref_filter=_model_ref_filter)
                 if _lv5:
                     s["models"][_i5]["loras"] = _lv5
+                # 多段采样每段独立提示词（如 MOSS 起稿 + Krea2 二采各自写不同 prompt）：
+                # 仅当该段提示词与顶层主段不同时才写入 models[i]，保持单段/同词图零冗余。
+                if _nd5 is not ks:
+                    _st_inp = _inp(_nd5)
+                    for _st_side in ("positive", "negative"):
+                        _st_txts = _dedupe_texts(collect_texts(_st_side, _st_inp))
+                        if _st_txts:
+                            _st_str = "\n".join(_st_txts)
+                            if _st_str != s.get(_st_side):
+                                s["models"][_i5][_st_side] = _st_str
 
         # ---- LoRA 跨段补齐（2026-11-24）----
         # 上面 visit_m 只从**主采样器**那条 model 链走一次。两段式工作流（先 MOSS 起稿、
@@ -5342,11 +5781,12 @@ def parse_comfy_prompt(obj: dict, *, filename=None, dimensions=None) -> dict:
 
     def latent_source_size(node):
         kind = _ct_key(node)
-        if "latent" not in kind:
+        is_wan_embed = kind in ("wanvideoemptyembeds", "wanvideoimagetovideoencode")
+        if "latent" not in kind and not is_wan_embed:
             return None
         inputs = _inp(node)
         resolution = _size_from_resolution(inputs.get("resolution"))
-        if "empty" not in kind and resolution is None:
+        if not is_wan_embed and "empty" not in kind and resolution is None:
             return None
         w = resolve_num(inputs.get("width"), ("width", "value"))
         h = resolve_num(inputs.get("height"), ("height", "value"))
@@ -5357,7 +5797,7 @@ def parse_comfy_prompt(obj: dict, *, filename=None, dimensions=None) -> dict:
     def resize_number(value):
         return resolve_num(value, ("scale_by", "value", "float", "int"))
 
-    _lat_ref = ref("latent_image") or ref("latent")   # 后者：自定义采样器的字段名
+    _lat_ref = ref("latent_image") or ref("latent") or ref("image_embeds")   # 兼容自定义采样器与 WanVideoSampler
     if _lat_ref:
         sizes = []
 
@@ -5399,19 +5839,34 @@ def parse_comfy_prompt(obj: dict, *, filename=None, dimensions=None) -> dict:
     # clip_skip 在 CLIPSetLastLayer.stop_at_clip_layer 上（负整数：-1 是最后一层，
     # -2 表示再跳一层）。旧版对两者**零解析** —— Flux 用户最关心的两个数，界面上
     # 一个都没有，只能回 ComfyUI 翻节点。
-    _cp_pos = cond_entry("positive")
-    if _cp_pos:
+    def _extract_guidance(pos_node_id):
+        if not pos_node_id:
+            return None
         _gv = {}
 
         def _visit_g(n2):
-            if "guidance" in _ct_key(n2) and "guidance" not in _gv:
-                _x = resolve_num(_inp(n2).get("guidance"), ("guidance", "value"))
+            if "guidance" in _gv:
+                return
+            ct2 = _ct_key(n2)
+            i2 = _inp(n2)
+            if "guidance" in ct2 or ("flux" in ct2 and i2.get("guidance") is not None):
+                _x = resolve_num(i2.get("guidance"), ("guidance", "value"))
                 if isinstance(_x, (int, float)) and not isinstance(_x, bool):
                     _gv["guidance"] = round(float(_x), 4)
 
-        _walk_nodes(_cp_pos, obj, _visit_g, ref_filter=selected_edge)
-        if "guidance" in _gv:
-            s["guidance"] = _gv["guidance"]
+        _walk_nodes(pos_node_id, obj, _visit_g, ref_filter=selected_edge)
+        return _gv.get("guidance")
+
+    _top_g = _extract_guidance(cond_entry("positive"))
+    if _top_g is not None:
+        s["guidance"] = _top_g
+    if s.get("models"):
+        for _e_g, (_, _nd_g) in zip(s["models"], _seq):
+            if _nd_g is None or _nd_g is ks:
+                continue
+            _sg = _extract_guidance(cond_entry("positive", _inp(_nd_g)))
+            if _sg is not None and _sg != s.get("guidance"):
+                _e_g["guidance"] = _sg
     # clip_skip 全图扫一遍就够：CLIPSetLastLayer 是专用节点，一张图通常只有一个，
     # 正向/负向共用同一个 clip 源。沿条件链找反而要穿过编码器的 clip 输入，
     # 中途遇到 ConditioningCombine / 各种中转节点就断链了。
@@ -6226,6 +6681,105 @@ def video_meta(path: Path) -> dict:
     return out
 
 
+_VIDEO_DIM_PROBE = 512 * 1024   # MP4 moov 通常在几十 KB 内，探头/尾各 512KB 足够
+
+
+def _mp4_video_dims(data: bytes) -> tuple:
+    """从 MP4/MOV/M4V 的 moov → trak → tkhd 读取视频轨道宽高（支持 90°/270° 旋转矩阵）。"""
+    try:
+        for _, _, btype, ps, pe in _mp4_boxes(data, 0, len(data)):
+            if btype != b"moov":
+                continue
+            for _, _, k2, p2, q2 in _mp4_boxes(data, ps, pe):
+                if k2 != b"trak":
+                    continue
+                for _, _, k3, p3, q3 in _mp4_boxes(data, p2, q2):
+                    if k3 != b"tkhd" or q3 - p3 < 84:
+                        continue
+                    ver = data[p3]
+                    if ver == 0:
+                        mat_off, dim_off = p3 + 40, p3 + 76
+                    elif ver == 1 and q3 - p3 >= 96:
+                        mat_off, dim_off = p3 + 52, p3 + 88
+                    else:
+                        continue
+                    w = int.from_bytes(data[dim_off:dim_off + 4], "big") >> 16
+                    h = int.from_bytes(data[dim_off + 4:dim_off + 8], "big") >> 16
+                    if not (1 <= w <= 16384 and 1 <= h <= 16384):
+                        continue
+                    # 3x3 变换矩阵 [a, b, u, c, d, v, ...]：90°/270° 旋转时 a=d=0 且 b,c 非零
+                    a, b, _, c, d = struct.unpack(">iiiii", data[mat_off:mat_off + 20])
+                    if a == 0 and d == 0 and b != 0 and c != 0:
+                        w, h = h, w
+                    return (int(w), int(h))
+    except Exception:
+        pass
+    return (0, 0)
+
+
+def _webm_video_dims(data: bytes) -> tuple:
+    """从 WebM/MKV 的 Segment → Tracks → TrackEntry → Video 读取宽高。"""
+    try:
+        for eid, ps, pe in _ebml_children(data, 0, len(data)):
+            if eid != 0x18538067:                    # Segment
+                continue
+            for e2, p2, q2 in _ebml_children(data, ps, pe):
+                if e2 != 0x1654AE6B:                 # Tracks
+                    continue
+                for e3, p3, q3 in _ebml_children(data, p2, q2):
+                    if e3 != 0xAE:                   # TrackEntry
+                        continue
+                    for e4, p4, q4 in _ebml_children(data, p3, q3):
+                        if e4 != 0xE0:               # Video
+                            continue
+                        pw = ph = dw = dh = 0
+                        for e5, p5, q5 in _ebml_children(data, p4, q4):
+                            if q5 - p5 > 8:
+                                continue
+                            val = int.from_bytes(data[p5:q5], "big")
+                            if e5 == 0xB0:
+                                pw = val
+                            elif e5 == 0xBA:
+                                ph = val
+                            elif e5 == 0x54B0:
+                                dw = val
+                            elif e5 == 0x54BA:
+                                dh = val
+                        w, h = (dw, dh) if (1 <= dw <= 16384 and 1 <= dh <= 16384) else (pw, ph)
+                        if 1 <= w <= 16384 and 1 <= h <= 16384:
+                            return (int(w), int(h))
+    except Exception:
+        pass
+    return (0, 0)
+
+
+def _video_dims(path: Path, size: int = -1) -> tuple:
+    """快速读取视频容器宽高（MP4/MOV 探头+尾兼容非 faststart，WebM/MKV 探头）。"""
+    kind = _VIDEO_META_KIND.get(path.suffix.lower())
+    if not kind:
+        return (0, 0)
+    try:
+        if size < 0:
+            size = path.stat().st_size
+    except OSError:
+        return (0, 0)
+    if size <= 0:
+        return (0, 0)
+    if kind == "webm":
+        return _webm_video_dims(_read_at(path, 0, min(size, 131072)))
+    head_n = min(size, _VIDEO_DIM_PROBE)
+    w, h = _mp4_video_dims(_read_at(path, 0, head_n))
+    if w and h:
+        return (w, h)
+    if size > head_n:
+        tail = _read_at(path, size - head_n, head_n)
+        for st in _moov_candidates(tail):
+            w, h = _mp4_video_dims(tail[st:])
+            if w and h:
+                return (w, h)
+    return (0, 0)
+
+
 def send_to_comfy(prompt: dict, base=None) -> dict:
     """把 API 格式 prompt POST 到本地 ComfyUI 的 /prompt 重新生成。"""
     base = (base or COMFY_BASE).rstrip("/")
@@ -6890,20 +7444,40 @@ def save_copy_bytes(src: Path, mode: str, data: bytes) -> dict:
         return {"error": "图像数据过大（%.1f MB，上限 %d MB）"
                          % (len(data) / 1048576.0, SAVE_COPY_MAX_BYTES >> 20), "code": 413}
 
-    dst = _copy_out_path(src, mode)
-    tmp = dst.with_name("%s.%s.part" % (dst.name, _tmp_tag()))
+    dst_dir = src.parent if src.parent.name == "_混淆" else (src.parent / "_混淆")
+    tag = "_混淆" if mode == "encrypt" else "_解混淆"
+    base = src.stem
+    while base.endswith("_混淆") or base.endswith("_解混淆"):
+        base = base[:-len("_混淆")] if base.endswith("_混淆") else base[:-len("_解混淆")]
+    dst = None
     try:
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_bytes(data)          # 先写 .part 再原子换名：中途失败不留半截文件
-        os.replace(str(tmp), str(dst))
-    except Exception as ex:
-        return {"error": "写盘失败：%s" % ex, "code": 500}
-    finally:
-        if tmp.exists():
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        # 原子独占占位写入：并发保存同一张图时绝不互相覆盖
+        for k in range(1, 1000):
+            cand = dst_dir / (base + tag + ("" if k == 1 else "-%d" % k) + ".png")
             try:
-                tmp.unlink()
-            except OSError:
-                pass
+                fd = os.open(str(cand), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                continue
+            dst = cand
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            break
+        if dst is None:
+            cand = dst_dir / ("%s%s-%s.png" % (base, tag, _tmp_tag()))
+            fd = os.open(str(cand), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            dst = cand
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+    except Exception as ex:
+        if dst is not None:
+            with contextlib.suppress(OSError):
+                dst.unlink(missing_ok=True)
+        return {"error": "写盘失败：%s" % ex, "code": 500}
 
     return {"ok": True, "out": str(dst), "name": dst.name, "dir": str(dst.parent),
             "mode": mode, "bytes": len(data)}
@@ -8110,6 +8684,10 @@ def frontend_file(rel: str):
 
 
 _THUMB_WARNED = set()          # §6.1：同一张图只记一次，滚屏/批量时别把日志刷满
+_THUMB_WARNED_LOCK = threading.Lock()
+_THUMB_SEM = threading.BoundedSemaphore(min(8, max(2, (os.cpu_count() or 4))))
+_THUMB_FLIGHT_LOCK = threading.Lock()
+_THUMB_FLIGHT = {}             # cache_key -> (Lock, refcount)
 
 
 def thumb_for(p: Path, size: int = 320, *, refresh=False):
@@ -8121,44 +8699,67 @@ def thumb_for(p: Path, size: int = 320, *, refresh=False):
         out = THUMB_DIR / key
         if not refresh and out.exists():
             return out
-        from PIL import ImageOps
-        with Image.open(p) as im:
-            # 2026-11-05：JPEG 走 DCT 缩解码。1024x1536 缩到 320 时只需解 1/4 像素，
-            # 实测单张 19.5ms → 12.4ms（1.6x）；首屏 120 张是启动后最大的等待。
-            # 必须在 exif_transpose **之前**：它一 load 图像就再没有降采样机会了。
-            # draft 只会选「结果仍不小于目标」的比例，不会把缩略图做糊。
-            if im.format == "JPEG":
-                try:
-                    im.draft("RGB", (size, size))
-                except Exception:
-                    pass
-            im = ImageOps.exif_transpose(im)   # 按 EXIF 方向转正，竖拍缩略图不再躺倒
-            # 2026-10-22：先缩再转 RGB。原先对 4K 原图整幅 convert("RGB")，
-            # 实测 RGBA 一档白花 8ms（RGB 图是 no-op）；缩到 320 后再转，成本≈0。
-            # 2026-11-05：reducing_gap=2.0 让大图走「先 reduce 再 resize」两段缩放，
-            # PNG/WEBP 实测快 5~13%（这两种格式没有 draft 可用）。
-            try:
-                im.thumbnail((size, size), reducing_gap=2.0)
-            except TypeError:                    # 老 Pillow 不认这个参数
-                im.thumbnail((size, size))
-            if im.mode != "RGB":
-                im = im.convert("RGB")         # RGBA/LA/P 统一转 RGB：JPEG 不支持 alpha
-            THUMB_DIR.mkdir(parents=True, exist_ok=True)
-            tmp = out.with_suffix(f".{_tmp_tag()}.tmp")
-            try:
-                im.save(tmp, "JPEG", quality=82)
-                tmp.replace(out)
-            finally:
-                with contextlib.suppress(OSError):
-                    tmp.unlink(missing_ok=True)
+        # 单飞去重 + 并发上限：避免同一张 4K 大图被并发请求重复解码，也不打爆内存
+        with _THUMB_FLIGHT_LOCK:
+            entry = _THUMB_FLIGHT.get(key)
+            if entry is None:
+                entry = [threading.Lock(), 0]
+                _THUMB_FLIGHT[key] = entry
+            entry[1] += 1
+            k_lock = entry[0]
+        try:
+            with k_lock:
+                if not refresh and out.exists():
+                    return out
+                with _THUMB_SEM:
+                    from PIL import ImageOps
+                    with Image.open(p) as im:
+                        # 2026-11-05：JPEG 走 DCT 缩解码。1024x1536 缩到 320 时只需解 1/4 像素，
+                        # 实测单张 19.5ms → 12.4ms（1.6x）；首屏 120 张是启动后最大的等待。
+                        # 必须在 exif_transpose **之前**：它一 load 图像就再没有降采样机会了。
+                        # draft 只会选「结果仍不小于目标」的比例，不会把缩略图做糊。
+                        if im.format == "JPEG":
+                            try:
+                                im.draft("RGB", (size, size))
+                            except Exception:
+                                pass
+                        im = ImageOps.exif_transpose(im)   # 按 EXIF 方向转正，竖拍缩略图不再躺倒
+                        # 2026-10-22：先缩再转 RGB。原先对 4K 原图整幅 convert("RGB")，
+                        # 实测 RGBA 一档白花 8ms（RGB 图是 no-op）；缩到 320 后再转，成本≈0。
+                        # 2026-11-05：reducing_gap=2.0 让大图走「先 reduce 再 resize」两段缩放，
+                        # PNG/WEBP 实测快 5~13%（这两种格式没有 draft 可用）。
+                        try:
+                            im.thumbnail((size, size), reducing_gap=2.0)
+                        except TypeError:                    # 老 Pillow 不认这个参数
+                            im.thumbnail((size, size))
+                        if im.mode != "RGB":
+                            im = im.convert("RGB")         # RGBA/LA/P 统一转 RGB：JPEG 不支持 alpha
+                        THUMB_DIR.mkdir(parents=True, exist_ok=True)
+                        tmp = out.with_suffix(f".{_tmp_tag()}.tmp")
+                        try:
+                            im.save(tmp, "JPEG", quality=82)
+                            tmp.replace(out)
+                        finally:
+                            with contextlib.suppress(OSError):
+                                tmp.unlink(missing_ok=True)
+        finally:
+            with _THUMB_FLIGHT_LOCK:
+                entry = _THUMB_FLIGHT.get(key)
+                if entry is not None:
+                    entry[1] -= 1
+                    if entry[1] <= 0:
+                        _THUMB_FLIGHT.pop(key, None)
         return out
     except Exception as ex:
         # §6.1：以前这里是「吞掉一切、零痕迹」—— 缩略图**生成失败**与**本来就没有缩略图**
         # 在日志、界面、API 三处都不可区分，用户只看到「这张图显示得慢/是糊的」。
         # 返回值语义保持 None（前端照旧回退原图），但必须留痕，且按名字限流一次。
-        key = "%s@%d" % (p.name, size)
-        if key not in _THUMB_WARNED and len(_THUMB_WARNED) < 500:
-            _THUMB_WARNED.add(key)
+        wkey = "%s@%d" % (p.name, size)
+        with _THUMB_WARNED_LOCK:
+            should_log = wkey not in _THUMB_WARNED and len(_THUMB_WARNED) < 500
+            if should_log:
+                _THUMB_WARNED.add(wkey)
+        if should_log:
             log(f"[warn] 缩略图生成失败 {p.name}: {type(ex).__name__}: {ex}")
         return None
 
@@ -8166,8 +8767,10 @@ def thumb_for(p: Path, size: int = 320, *, refresh=False):
 # ---------------------------------------------------------------- prompt index
 
 IDX_FILE = DATA_DIR / "prompt_index.json"
-IDX_IMG_EXTS = (".png", ".jpg", ".jpeg", ".webp")   # 参与提示词索引的格式
-PARSER_VER = 35         # 多出口 PNG 按当前文件回溯，重建曾被清空的提示词及 LoRA。
+IDX_IMG_EXTS = (".png", ".jpg", ".jpeg", ".webp")   # 参与提示词索引的图片格式
+IDX_VIDEO_EXTS = (".mp4", ".webm", ".mov", ".m4v", ".mkv")  # 参与提示词索引的视频格式
+IDX_ALL_EXTS = IDX_IMG_EXTS + IDX_VIDEO_EXTS
+PARSER_VER = 36         # 扩充 WanVideo/Nunchaku/SDXL/Flux/独立调度器/保存节点/多段独立提示词与视频索引。
 # 34：开关选路、表达式输出槽与等比缩放修正。
 # 33（2026-12-11）：合并后两处解析语义修正，都必须重建索引。
 #   ① LoRA 按文件名去重时，冲击碰撞留下**在生效**的强度 —— 同一个文件挂在两个
@@ -8342,9 +8945,12 @@ def _find_word_start(low: str, term: str) -> int:
 
 
 def _index_entry(p: Path, st: os.stat_result) -> dict:
-    """解析单个图片的提示词摘要，用于搜索。"""
-    if p.suffix.lower() == ".png":
+    """解析单个图片或视频的提示词摘要，用于搜索。"""
+    suf = p.suffix.lower()
+    if suf == ".png":
         meta = png_meta(p)
+    elif suf in IDX_VIDEO_EXTS:
+        meta = video_meta(p)
     elif HAS_PIL:
         meta = parse_jpeg_meta(p)
     else:
@@ -8355,6 +8961,21 @@ def _index_entry(p: Path, st: os.stat_result) -> dict:
         return v if isinstance(v, str) else ""
 
     _pos, _neg = _s(parsed.get("positive")), _s(parsed.get("negative"))
+    # 把多段采样里独立出现的二采/精修提示词一并纳入检索串（不改动展示口径）
+    _extra_pos, _extra_neg = [], []
+    for _seg in (parsed.get("models") or []):
+        if not isinstance(_seg, dict):
+            continue
+        _sp = _s(_seg.get("positive"))
+        _sn = _s(_seg.get("negative"))
+        if _sp and _sp != _pos and _sp not in _extra_pos:
+            _extra_pos.append(_sp)
+        if _sn and _sn != _neg and _sn not in _extra_neg:
+            _extra_neg.append(_sn)
+    if _extra_pos:
+        _pos = (_pos + "\n" + "\n".join(_extra_pos)).strip()
+    if _extra_neg:
+        _neg = (_neg + "\n" + "\n".join(_extra_neg)).strip()
     _model = _s(parsed.get("model"))
     _loras = "; ".join(str(x) for x in (parsed.get("loras") or []))
 
@@ -8369,7 +8990,10 @@ def _index_entry(p: Path, st: os.stat_result) -> dict:
         "model": _model,
         "loras": _loras,
         "sampler": _s(parsed.get("sampler")),
-        "dim": _s((meta.get("IHDR") or "").replace(" ", "")),
+        "dim": _s((meta.get("IHDR") or "").replace(" ", "")) or (
+            (lambda wh: f"{wh[0]}x{wh[1]}" if wh[0] and wh[1] else "")(_video_dims(p, st.st_size))
+            if suf in IDX_VIDEO_EXTS else ""
+        ),
         "wfc": _wf_class(meta, parsed),     # 工作流分类（full/prompt/none）
         "wfk": _s(parsed.get("wfk")),       # 工作流类型（t2i/i2i/cn）
         # P3（2026-11-15）：**派生字段，不落盘**（见 _strip_derived）。
@@ -8538,8 +9162,10 @@ def _index_builder(root: str, mygen: int):
         # 索引里没有它们 ⇒ 提示词搜索、工作流统计、左栏「全部」数字自然都不含。
         # 这是「彻底不扫」与「假隐藏」的分界线。
         _hid = hidden_snapshot(root)
+        _exc = exclude_snapshot(root)
+        _root_real = os.path.realpath(str(rootp))
         _stack = [(str(rootp), 0)]
-        _visited = {os.path.realpath(str(rootp))}
+        _visited = {_root_real}
         # P0-1（2026-10-08 全代码审计）：遍历失败必须计数，不能一律 `continue` 吞掉。
         # 外接盘（G:）休眠 / 掉线 / USB 瞬断时 root 的 scandir 会抛 OSError，旧代码
         # 静默跳过 ⇒ imgs 保持为空 ⇒ 下面把**空表发布并落盘**，真实库 20.6MB 的
@@ -8556,12 +9182,12 @@ def _index_builder(root: str, mygen: int):
                     for e in it:
                         try:
                             if e.is_dir():
-                                if _depth < 10 and not _hid_hit(_hid, e.path):
+                                if _depth < 10 and not _hid_hit(_hid, e.path) and not _exc_dir_hit(_exc, e.path):
                                     rp = os.path.realpath(e.path)
-                                    if rp not in _visited:
+                                    if rp not in _visited and _subdir_inside_root(rp, _root_real):
                                         _visited.add(rp)
                                         _stack.append((e.path, _depth + 1))
-                            elif os.path.splitext(e.name)[1].lower() in IDX_IMG_EXTS:
+                            elif os.path.splitext(e.name)[1].lower() in IDX_ALL_EXTS and not _exc_hit(_exc, e.path, e.name):
                                 imgs.append(Path(e.path))
                         except OSError:
                             _scan_fail += 1
@@ -8738,6 +9364,7 @@ def ensure_index():
 # 因此补一条兜底：索引未命中时直接读文件头（几十字节，进 _HEAD_CACHE）。
 # **索引命中路径完全不变**（不 open、不 stat），对既有一万张老图零额外开销。
 _DIM_CACHE = {}
+_DIM_LOCK = threading.Lock()
 _DIM_RE = re.compile(r"(\d+)\s*x\s*(\d+)")
 _HEAD_CACHE = {}                 # path -> (size, mtime_ns, w, h)
 _HEAD_CACHE_MAX = 16384
@@ -8812,15 +9439,21 @@ def _head_dims(path, st=None):
         if st is None:
             st = os.stat(path)
         key = str(path)
-        c = _HEAD_CACHE.get(key)
+        with _DIM_LOCK:
+            c = _HEAD_CACHE.get(key)
         if c and c[0] == st.st_size and c[1] == st.st_mtime_ns:
             return (c[2], c[3])
-        with open(path, "rb") as f:
-            b = f.read(65536)
-        w, h = _parse_head(b)
-        if len(_HEAD_CACHE) >= _HEAD_CACHE_MAX:
-            _HEAD_CACHE.clear()          # 简单粗暴：到顶就清，避免无界增长
-        _HEAD_CACHE[key] = (st.st_size, st.st_mtime_ns, w, h)
+        suf = os.path.splitext(key)[1].lower()
+        if suf in _VIDEO_META_KIND:
+            w, h = _video_dims(Path(key), st.st_size)
+        else:
+            with open(path, "rb") as f:
+                b = f.read(65536)
+            w, h = _parse_head(b)
+        with _DIM_LOCK:
+            if len(_HEAD_CACHE) >= _HEAD_CACHE_MAX:
+                _HEAD_CACHE.clear()          # 简单粗暴：到顶就清，避免无界增长
+            _HEAD_CACHE[key] = (st.st_size, st.st_mtime_ns, w, h)
         return (w, h)
     except Exception:
         return (0, 0)
@@ -8842,12 +9475,14 @@ def dims_of(path, idxmap=None, head=False, st=None):
         e = None
     if e:
         s = e.get("dim") or ""
-        v = _DIM_CACHE.get(s)
+        with _DIM_LOCK:
+            v = _DIM_CACHE.get(s)
         if v is None:
             m = _DIM_RE.match(s)
             v = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
-            if len(_DIM_CACHE) < 4096:      # 上限：异常数据不会把缓存撑爆
-                _DIM_CACHE[s] = v
+            with _DIM_LOCK:
+                if len(_DIM_CACHE) < 4096:      # 上限：异常数据不会把缓存撑爆
+                    _DIM_CACHE[s] = v
         if v[0] and v[1]:
             return v
     if head:
@@ -8914,10 +9549,13 @@ def search_index(q: str, base_dir: str = "", limit=None, *,
         # `/api/stats` 早就带这两个字段，搜索这条路径漏了，现在补齐。
         idx_stale, idx_stale_reason = IDX.get("stale", False), IDX.get("stale_reason", "")
         snap = list(IDX["map"].items()) if root and IDX["root"] == root else []
-    terms = q.lower().split()              # 多关键词 AND：全部命中才算
+    raw_terms = q.lower().split()          # 多关键词 AND；`-词` 为排除词
+    pos_terms = [t for t in raw_terms if not (t.startswith("-") and len(t) > 1)]
+    neg_terms = [t[1:] for t in raw_terms if t.startswith("-") and len(t) > 1]
     # 跨目录视图只取当前根索引与用户表的交集。先限定范围，再计算命中总数与截断。
     prefix = _dir_cmp(base_dir if scope == "dir" and base_dir else root or "")
     hidden = hidden_snapshot(root)
+    exc = exclude_snapshot(root)
     favs = load_favs()
     members = None
     if scope == "fav":
@@ -8935,7 +9573,7 @@ def search_index(q: str, base_dir: str = "", limit=None, *,
     for path, e in snap:
         if members is not None and path not in members:
             continue
-        if not _dir_cmp(path).startswith(prefix) or _hid_hit(hidden, path):
+        if not _dir_cmp(path).startswith(prefix) or _hid_hit(hidden, path) or _exc_hit(exc, path):
             continue
         # P3（2026-11-15）：小写版 `_low` 在索引条目里预算好（派生字段，不落盘）。
         #   改前每条都 `join` 4 个字段再 `lower()` —— 11942 条实测 56 ms，其中
@@ -8948,7 +9586,7 @@ def search_index(q: str, base_dir: str = "", limit=None, *,
             hay = _hay_of(e["pos"], e["neg"], e["model"], e["loras"])
             low = hay.lower()
         pos0, ok = None, True
-        for t in terms:
+        for t in pos_terms:
             # 2026-12-11：按**词首**判命中，不做裸子串（`tifa` 撞 `artifacts`，
             #   实测 710 条命中里 470 条是误配）。见 `_find_word_start`。
             i = _find_word_start(low, t)
@@ -8957,6 +9595,11 @@ def search_index(q: str, base_dir: str = "", limit=None, *,
                 break
             if pos0 is None:
                 pos0 = i
+        if ok and neg_terms:
+            for nt in neg_terms:
+                if _find_word_start(low, nt) >= 0:
+                    ok = False
+                    break
         if not ok:
             continue
         if members is not None:
@@ -9546,11 +10189,10 @@ def _nsfw_builder(root: str, model: str, mygen: int = None):
         task_id = f"{time.time_ns()}-{mygen}-{secrets.token_hex(6)}"
         incomplete = False
         imgs = []
-        stack, seen = [(str(Path(root)), 0)], set()
-        try:
-            seen.add(os.path.realpath(root))
-        except OSError:
-            pass
+        hid = hidden_snapshot(root)
+        exc = exclude_snapshot(root)
+        root_real = os.path.realpath(str(Path(root)))
+        stack, seen = [(str(Path(root)), 0)], {root_real}
         while stack:
             if _superseded():
                 return
@@ -9560,12 +10202,12 @@ def _nsfw_builder(root: str, model: str, mygen: int = None):
                     for e in it:
                         try:
                             if e.is_dir():
-                                if depth < 10:
+                                if depth < 10 and not _hid_hit(hid, e.path) and not _exc_dir_hit(exc, e.path):
                                     rp = os.path.realpath(e.path)
-                                    if rp not in seen:
+                                    if rp not in seen and _subdir_inside_root(rp, root_real):
                                         seen.add(rp)
                                         stack.append((e.path, depth + 1))
-                            elif os.path.splitext(e.name)[1].lower() in NSFW_IMG_EXTS:
+                            elif os.path.splitext(e.name)[1].lower() in NSFW_IMG_EXTS and not _exc_hit(exc, e.path, e.name):
                                 imgs.append(e.path)
                         except OSError:
                             incomplete = True
@@ -12480,6 +13122,7 @@ def find_dupes(path: Path, recursive: bool, limit: int = 3000,
     # 2026-11-08：查重也按隐藏名单剪枝 —— 否则「检测出 300 组重复」里有一半是
     # 用户明确不想管的备份目录，误导性比少检更糟。
     hid = hidden_snapshot()
+    exc = exclude_snapshot()
     # ε-12（§6.3）：递归遍历加 realpath 防环（与 _index_builder 同款口径）。
     # 此前只有深度上限 —— junction/符号链接自环会让同一目录反复入栈，
     # limit=3000 的扫描预算被环目录吃满，真正的图反而一张都扫不到。
@@ -12501,7 +13144,7 @@ def find_dupes(path: Path, recursive: bool, limit: int = 3000,
                                 bad.add(e.path)
                             continue
                         if e.is_dir():
-                            if recursive and not _hid_hit(hid, e.path):
+                            if recursive and not _hid_hit(hid, e.path) and not _exc_dir_hit(exc, e.path):
                                 rp = os.path.realpath(e.path)
                                 if Path(rp) in protected_dirs or not Path(rp).is_relative_to(path):
                                     skipped_dirs[rp] = e.path
@@ -12513,7 +13156,7 @@ def find_dupes(path: Path, recursive: bool, limit: int = 3000,
                                         visited.add(rp)
                                         skipped_dirs.pop(rp, None)
                                         stack.append((e.path, lvl + 1))
-                        elif os.path.splitext(e.name)[1].lower() in IMAGE_EXTS:
+                        elif os.path.splitext(e.name)[1].lower() in IMAGE_EXTS and not _exc_hit(exc, e.path, e.name):
                             if cap is not None and len(files) >= cap:
                                 scan_limited = True
                                 break
@@ -12583,16 +13226,47 @@ def find_dupes(path: Path, recursive: bool, limit: int = 3000,
                 similar.setdefault(h, []).append(max(copies, key=lambda entry: entry[1].st_mtime_ns))
 
     # 合并时检查与组内每个不同哈希的距离，保持任意两张图都在阈值内。
+    # 数量较大且阈值 ≤ 7 时使用多索引鸽巢分桶（零假阴性，结果与全量顺序扫描完全等价），
+    # 把 O(N²) 降为近似 O(N) 并改用 C 实现的 int.bit_count()。
     groups = []
-    for h in sorted(similar):
-        for i, (hashes, maxdist) in enumerate(groups):
-            distance = max(bin(k ^ h).count("1") for k in hashes)
-            if distance <= near:
-                hashes.append(h)
-                groups[i] = (hashes, max(maxdist, distance))
-                break
-        else:
-            groups.append(([h], 0))
+    use_mih = len(similar) > 256 and 0 <= near <= 7
+    if use_mih:
+        # 64-bit dHash：near <= 3 切 4×16-bit（4 段必至少 1 段相同）；4..7 切 8×8-bit（8 段必至少 1 段相同）
+        nbands, width = (4, 16) if near <= 3 else (8, 8)
+        mask = (1 << width) - 1
+        buckets = [{} for _ in range(nbands)]
+        for h in sorted(similar):
+            cand = set()
+            for b in range(nbands):
+                part = (h >> (b * width)) & mask
+                hit = buckets[b].get(part)
+                if hit:
+                    cand.update(hit)
+            matched = -1
+            for i in sorted(cand):
+                hashes, maxdist = groups[i]
+                distance = max((k ^ h).bit_count() for k in hashes)
+                if distance <= near:
+                    hashes.append(h)
+                    groups[i] = (hashes, max(maxdist, distance))
+                    matched = i
+                    break
+            if matched < 0:
+                matched = len(groups)
+                groups.append(([h], 0))
+                for b in range(nbands):
+                    part = (h >> (b * width)) & mask
+                    buckets[b].setdefault(part, []).append(matched)
+    else:
+        for h in sorted(similar):
+            for i, (hashes, maxdist) in enumerate(groups):
+                distance = max((k ^ h).bit_count() for k in hashes)
+                if distance <= near:
+                    hashes.append(h)
+                    groups[i] = (hashes, max(maxdist, distance))
+                    break
+            else:
+                groups.append(([h], 0))
     for hashes, maxdist in groups:
         entries = [entry for h in hashes for entry in similar[h]]
         if len(entries) > 1:
@@ -12673,6 +13347,12 @@ def _dir_signature_calc(path: Path, recursive: bool) -> str:
     nbytes = 0
     newest = 0
     dcount = 0
+    hid = hidden_snapshot() if STATE.get("root") else frozenset()
+    exc = exclude_snapshot() if STATE.get("root") else None
+    if exc:
+        parts.append(f"exc:{exc[4]}")
+    root_real = os.path.realpath(str(path))
+    visited = {root_real}
     stack = [(str(path), 0)]
     while stack:
         d, lvl = stack.pop()
@@ -12681,6 +13361,11 @@ def _dir_signature_calc(path: Path, recursive: bool) -> str:
                 for e in it:
                     try:
                         if e.is_dir():
+                            if _hid_hit(hid, e.path) or _exc_dir_hit(exc, e.path):
+                                continue
+                            rp = os.path.realpath(e.path)
+                            if not _subdir_inside_root(rp, root_real):
+                                continue
                             # B6-P2-6（2026-10-19）：记**相对路径**而不是裸名字。
                             # 同名子目录（`a/2024` 与 `b/2024`）只记名字时，两者
                             # mtime 互换会互相抵消 ⇒ 签名不变 ⇒ 漏检不刷新。
@@ -12690,9 +13375,10 @@ def _dir_signature_calc(path: Path, recursive: bool) -> str:
                                 rel = e.path
                             parts.append(f"{rel}:{e.stat().st_mtime_ns}")
                             dcount += 1
-                            if recursive and lvl < 10 and dcount < 5000:
+                            if recursive and lvl < 10 and dcount < 5000 and rp not in visited:
+                                visited.add(rp)
                                 stack.append((e.path, lvl + 1))
-                        elif os.path.splitext(e.name)[1].lower() in media:
+                        elif os.path.splitext(e.name)[1].lower() in media and not _exc_hit(exc, e.path, e.name):
                             st = e.stat()
                             n += 1
                             nbytes += st.st_size
@@ -12721,8 +13407,24 @@ def meta_batch(paths: list) -> dict:
     """
     out = {}
     with IDX_LOCK:
-        idx = dict(IDX["map"])
+        _imap = IDX["map"]
+        idx = {str(raw): _imap.get(str(raw)) for raw in paths}
     pending = []
+    def _clean_lora_names(raw_loras):
+        out_l, seen_l = [], set()
+        if isinstance(raw_loras, str):
+            seq = [x.strip() for x in raw_loras.split(";") if x.strip()]
+        elif isinstance(raw_loras, list):
+            seq = [str(x).strip() for x in raw_loras if str(x).strip()]
+        else:
+            seq = []
+        for x in seq:
+            nm = re.sub(r"\s*\([^)]*\)\s*$", "", x).strip()
+            if nm and nm not in seen_l:
+                seen_l.add(nm)
+                out_l.append(nm)
+        return out_l
+
     for raw in paths:
         key = str(raw)
         e = idx.get(key)
@@ -12734,6 +13436,7 @@ def meta_batch(paths: list) -> dict:
         if m:
             w, h = int(m.group(1)), int(m.group(2))
         out[key] = {"model": e.get("model") or "", "sampler": e.get("sampler") or "",
+                    "loras": _clean_lora_names(e.get("loras") or ""),
                     "w": w, "h": h,
                     # 工作流分类/类型，与 nav_stats 的统计同一判定口径
                     "wfk": e.get("wfk") or "",
@@ -12747,6 +13450,8 @@ def meta_batch(paths: list) -> dict:
             suf = p.suffix.lower()
             if suf == ".png":
                 meta = png_meta(p)
+            elif suf in IDX_VIDEO_EXTS:
+                meta = video_meta(p)
             elif suf in (".jpg", ".jpeg", ".webp") and HAS_PIL:
                 meta = parse_jpeg_meta(p)
             else:
@@ -12758,6 +13463,7 @@ def meta_batch(paths: list) -> dict:
                 w, h = int(m.group(1)), int(m.group(2))
             out[str(raw)] = {"model": parsed.get("model") or "",
                              "sampler": parsed.get("sampler") or "",
+                             "loras": _clean_lora_names(parsed.get("loras") or []),
                              "w": w, "h": h,
                              "wfk": parsed.get("wfk") or "",
                              "wf": _wf_class(meta, parsed)}
@@ -12919,8 +13625,9 @@ def _tag_alive(ts: dict) -> dict:
     # 签名只含**路径集合**，不含标签内容：存活判定只跟「路径 / 文件 / 根目录」有关，
     # 给已有一张图加个标签不该触发一次全表 isfile（大库在外接盘上要几百毫秒）。
     # 代价：外部删图但标签内容同时变化时，最长 10s 的 TTL 到期才纠正 —— 与 _ALIVE 同一量级。
+    _exc = exclude_snapshot(root)
     sig = (root, len(ts), hash(frozenset(ts.keys())),
-           hash(hidden_snapshot(root)))   # 2026-11-08：名单变 ⇒ 口径变 ⇒ 缓存作废
+           hash(hidden_snapshot(root)), _exc[4] if _exc else 0)   # 2026-11-08：名单变 ⇒ 口径变 ⇒ 缓存作废
     now = time.time()
     with _TAGALIVE_LOCK:
         if _TAGALIVE["sig"] == sig and now - _TAGALIVE["at"] < _TAGALIVE_TTL:
@@ -12937,12 +13644,13 @@ def _tag_alive(ts: dict) -> dict:
     else:
         prefixes = _tag_scope_prefixes()
         hid = hidden_snapshot(root)
+        exc = exclude_snapshot(root)
         live, dangling = set(), 0
         for p in ts:
             if not _tag_in_scope(p, prefixes):
                 continue          # 旧根 / 库外条目：当前图库看不到，也不算「本库失效」
-            if _hid_hit(hid, p):
-                continue          # 2026-11-08：隐藏目录里的图「在图库里看不到」，不计标签数
+            if _hid_hit(hid, p) or _exc_hit(exc, p):
+                continue          # 2026-11-08：隐藏目录/忽略规则里的图「在图库里看不到」，不计标签数
             if _is_media_alive(p):
                 live.add(p)
                 continue
@@ -13024,8 +13732,10 @@ def media_census(root: str = "", max_age: float = CENSUS_TTL) -> dict:
     # 2026-11-08：隐藏目录不计入「全部 / 图片 / 视频」—— 它与索引同口径，
     # 否则左栏的数字比网格里能看到的永远多出一截。
     hid = hidden_snapshot(root)
+    exc = exclude_snapshot(root)
+    root_real = os.path.realpath(str(rootp))
     stack = [(str(rootp), 0)]
-    visited = {os.path.realpath(str(rootp))}
+    visited = {root_real}
     while stack:
         cur, depth = stack.pop()
         try:
@@ -13033,12 +13743,14 @@ def media_census(root: str = "", max_age: float = CENSUS_TTL) -> dict:
                 for e in it:
                     try:
                         if e.is_dir():
-                            if depth < 10 and not _hid_hit(hid, e.path):
+                            if depth < 10 and not _hid_hit(hid, e.path) and not _exc_dir_hit(exc, e.path):
                                 rp = os.path.realpath(e.path)
-                                if rp not in visited:
+                                if rp not in visited and _subdir_inside_root(rp, root_real):
                                     visited.add(rp)
                                     stack.append((e.path, depth + 1))
                         else:
+                            if _exc_hit(exc, e.path, e.name):
+                                continue
                             ext = os.path.splitext(e.name)[1].lower()
                             if ext in IMAGE_EXTS:
                                 images += 1
@@ -13154,14 +13866,18 @@ def stats_view() -> dict:
     with IDX_LOCK:
         building = IDX["building"]
         done, total = IDX["done"], IDX["total"]
-        snap = list(IDX["map"].items())
-        key = (IDX_GEN[0], IDX.get("built_at") or 0.0, len(snap), building)
+        key = (IDX_GEN[0], IDX.get("built_at") or 0.0, len(IDX["map"]), building)
     now = time.time()
     with _STATS_CACHE_LOCK:
         c = _STATS_CACHE
         if c["val"] is not None and c["key"] == key and now - c["at"] < _STATS_CACHE_TTL:
             # 进度三元组换成现值：重算它们零成本，重算整表才是贵的
             return dict(c["val"], building=building, done=done, total=total)
+    with IDX_LOCK:
+        building = IDX["building"]
+        done, total = IDX["done"], IDX["total"]
+        snap = list(IDX["map"].items())
+        key = (IDX_GEN[0], IDX.get("built_at") or 0.0, len(snap), building)
     if not snap:
         return {"building": building, "done": done, "total": total, "count": 0}
     days, models, samplers, dims = {}, {}, {}, {}
@@ -13246,12 +13962,9 @@ def _save_json(path: Path, obj) -> bool:
 
 
 def load_recent() -> list:
-    """最近使用 [{path, action, time}]，最新在前。"""
+    """最近使用 [{path, action, time}]，最新在前（按 mtime+size 走缓存）。"""
     out = []
-    try:
-        data = json.loads(RECENT_FILE.read_text("utf-8"))
-    except (OSError, ValueError):
-        return out
+    data = _cached_json(RECENT_FILE, None)
     if isinstance(data, list):
         for e in data:
             if isinstance(e, dict) and e.get("path"):
@@ -13318,11 +14031,8 @@ def recent_clear() -> dict:
 
 
 def load_marks() -> dict:
-    """标记表 {路径: {state, updated}}。"""
-    try:
-        data = json.loads(MARKS_FILE.read_text("utf-8"))
-    except (OSError, ValueError):
-        return {}
+    """标记表 {路径: {state, updated}}（按 mtime+size 走缓存）。"""
+    data = _cached_json(MARKS_FILE, None)
     out = {}
     if isinstance(data, dict):
         for k, v in data.items():
@@ -13662,6 +14372,7 @@ def batch_export(paths: list, dest: str) -> dict:
 # 4xx 访问日志的分钟窗口（5xx 不限流）。见 Handler.log_message 的说明。
 HTTP_4XX_PER_MIN = 60
 HTTP_4XX = {"min": 0, "n": 0, "drop": 0}
+_HTTP_4XX_LOCK = threading.Lock()
 
 
 class _HeadSink:
@@ -13749,16 +14460,19 @@ class Handler(BaseHTTPRequestHandler):
             log("[http] " + msg)
             return
         now = int(time.time() // 60)
-        if HTTP_4XX["min"] != now:
-            if HTTP_4XX["drop"]:
-                log("[http] 上一分钟另有 %d 条 4xx 未逐条记录（已限流）" % HTTP_4XX["drop"])
-            HTTP_4XX["min"] = now
-            HTTP_4XX["n"] = 0
-            HTTP_4XX["drop"] = 0
-        if HTTP_4XX["n"] >= HTTP_4XX_PER_MIN:
-            HTTP_4XX["drop"] += 1
-            return
-        HTTP_4XX["n"] += 1
+        dropped = 0
+        with _HTTP_4XX_LOCK:
+            if HTTP_4XX["min"] != now:
+                dropped = HTTP_4XX["drop"]
+                HTTP_4XX["min"] = now
+                HTTP_4XX["n"] = 0
+                HTTP_4XX["drop"] = 0
+            if HTTP_4XX["n"] >= HTTP_4XX_PER_MIN:
+                HTTP_4XX["drop"] += 1
+                return
+            HTTP_4XX["n"] += 1
+        if dropped:
+            log("[http] 上一分钟另有 %d 条 4xx 未逐条记录（已限流）" % dropped)
         log("[http] " + msg)
 
     # ---- helpers -------------------------------------------------------
@@ -13844,8 +14558,8 @@ class Handler(BaseHTTPRequestHandler):
             return False
         for part in (self.headers.get("Cookie") or "").split(";"):
             k, _, v = part.strip().partition("=")
-            if k == "cmv_token":
-                return bool(v) and v.isascii() and secrets.compare_digest(v, tok)
+            if k == "cmv_token" and bool(v) and v.isascii() and secrets.compare_digest(v, tok):
+                return True
         return False
 
     _LAN_GATE = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
@@ -13916,6 +14630,7 @@ c.focus();
         "/api/file", "/api/thumb", "/api/dirinfo", "/api/dupes", "/api/stats",
         "/api/recent_view", "/api/marks_view", "/api/templates",
         "/api/hidden",                                 # 2026-11-09 补齐（隐藏名单只读）
+        "/api/exclude",                                # 忽略文件/路径规则只读
     })
     LAN_POST_PATHS = frozenset({
         "/api/lan/pair", "/api/meta_batch", "/api/dims", "/api/export",
@@ -14411,6 +15126,14 @@ c.focus();
                                    "root": _hidden_root_key(root),
                                    "dirs": hidden_list(),
                                    "max": HIDDEN_MAX})
+            if u.path == "/api/exclude":          # 忽略文件/中间产物通配符规则
+                root = STATE.get("root") or ""
+                rules = exclude_list()
+                return self._json({"ok": True,
+                                   "root": _hidden_root_key(root),
+                                   "rules": rules,
+                                   "presets": _exclude_presets_view(rules),
+                                   "max": EXCLUDE_MAX})
             if u.path == "/api/list":
                 return self.api_list(qs)
             if u.path == "/api/search":
@@ -14660,7 +15383,7 @@ c.focus();
                                        % type(ex).__name__}, 500)
             if u.path == "/api/trash_thumb":        # 回收站缩略图（路径服务端拼接，免穿越）
                 key = qs.get("key", [""])[0]
-                if not re.fullmatch(r"\d+_[0-9a-f]{6}", key):
+                if not re.fullmatch(r"(?:\d+_[0-9a-f]{6}|[0-9a-f]{32})", key):
                     return self._json({"error": "bad key"}, 400)
                 # 2026-11-05 P2：与「还原 / 彻底删除」统一口径 —— 旧代码这里仍是
                 # `glob(key + ".*")`，无扩展名文件（README）永远 404：列表里有条目、
@@ -14690,8 +15413,9 @@ c.focus();
         path = qs.get("path", [""])[0] or STATE["root"]
         recursive = qs.get("rec", ["0"])[0] == "1"
         hid = hidden_snapshot()          # 隐藏名单快照（整表按 mtime 缓存，取一次用到底）
+        exc = exclude_snapshot()         # 忽略文件/中间产物规则快照
         p = Path(path)
-        if not p.is_dir() or not inside_root(p):
+        if is_solo_path(p) or not p.is_dir() or not inside_root(p):
             return self._json({"error": "目录不存在或在根目录之外"}, 400)
         dirs, items = [], []
         # P1（2026-11-15）：递归模式下子目录卡片上的 n 由下面的栈遍历**顺带累计**，
@@ -14744,7 +15468,7 @@ c.focus();
             #    「新图还是方格」原样复发（2026-11-04 实测 3002 张夹具时踩到）。
             _e = _idxmap.get(sp)
             _head = (_idx_ready and _e is None
-                     and ext in (".png", ".jpg", ".jpeg")
+                     and (ext in (".png", ".jpg", ".jpeg") or ext in _VIDEO_META_KIND)
                      and _head_left[0] > 0)
             _w, _h = dims_of(sp, _idxmap, head=_head, st=st)
             if _head:
@@ -14764,13 +15488,16 @@ c.focus();
             # 2026-10-22：子目录与文件**同一趟 scandir**收掉。
             # 原先非递归分支要 os.scandir 两次（先列目录、再列文件），1 万文件的目录上
             # 等于把整个目录项多读一遍；DirEntry 本身带类型，不需要二次 stat。
+            _root_real = os.path.realpath(str(Path(STATE["root"]))) if STATE.get("root") else os.path.realpath(str(p))
             with os.scandir(p) as it:
                 for e in it:
                     try:
                         if e.is_dir():
                             # 2026-11-08：隐藏名单里的子目录连卡片都不出 —— 用户既然
                             # 不想在软件里看到它，留一张「点得进去」的卡片就白隐藏了。
-                            if _hid_hit(hid, e.path):
+                            if _hid_hit(hid, e.path) or _exc_dir_hit(exc, e.path):
+                                continue
+                            if not _subdir_inside_root(os.path.realpath(e.path), _root_real):
                                 continue
                             if recursive:
                                 # 计数交给下面的栈遍历回填（见 _dirpos 说明）
@@ -14779,11 +15506,13 @@ c.focus();
                             else:
                                 # 非递归只数直接子文件，本来就是一趟 scandir，不用改
                                 dirs.append({"name": e.name, "path": e.path,
-                                             "n": _dir_media_count(e.path)})
+                                             "n": _dir_media_count(e.path, exc)})
                             continue
                         if recursive:
                             continue     # ⚠️ 递归模式的文件由下面的栈统一走（含根目录），
                                          # 这里再收一次会把根目录的文件算两遍（实测 2.86MB→5.34MB）
+                        if _exc_hit(exc, e.path, e.name):
+                            continue
                         ext = os.path.splitext(e.name)[1].lower()
                         t = media_type(ext)
                         if t:
@@ -14808,13 +15537,15 @@ c.focus();
                                     if e.is_dir():
                                         # 2026-11-08：隐藏目录整棵剪掉 —— 不压栈 ⇒
                                         # 里面的文件一个都不会被 stat / 打包。
-                                        if depth < 10 and not _hid_hit(hid, e.path):
+                                        if depth < 10 and not _hid_hit(hid, e.path) and not _exc_dir_hit(exc, e.path):
                                             rp = os.path.realpath(e.path)
-                                            if rp not in visited:
+                                            if rp not in visited and _subdir_inside_root(rp, _root_real):
                                                 visited.add(rp)
                                                 parent_of[e.path] = cur
                                                 cnt.setdefault(e.path, 0)
                                                 stack.append((e.path, depth + 1))
+                                        continue
+                                    if _exc_hit(exc, e.path, e.name):
                                         continue
                                     ext = os.path.splitext(e.name)[1].lower()
                                     t = media_type(ext)
@@ -14840,7 +15571,7 @@ c.focus();
                         # （典型是 junction 指向本树里的另一处，被全局 visited 剪掉）。
                         # 旧实现是从它自己出发独立计数，会照常给出数字；这里退回旧路径，
                         # 保证「常规树零开销、边角树结果不变」。
-                        dirs[i]["n"] = _count_media(Path(sp), hid)
+                        dirs[i]["n"] = _count_media(Path(sp), hid, exc)
         except OSError as ex:
             return self._json({"error": str(ex)}, 500)
         # hidden_self：当前所在目录本身就在隐藏名单里（从收藏 / 历史 / 地址栏进来的）。
@@ -15178,10 +15909,32 @@ c.focus();
             self.close_connection = True
             return self._json({"error": "forbidden host"}, 403)
         u = urllib.parse.urlparse(self.path)
+        has_cl = self.headers.get("Content-Length") is not None
+        # 先做来源 / 类型 / 鉴权 / 远程只读四道轻量闸门，再消费 body：
+        # 避免未鉴权连接把 64MB 请求体灌进内存后才收到 401/403。
+        # 提前拒绝带 body 的请求时显式 close_connection，防止 keep-alive 残留字节串流。
+        if not self._same_origin(u.path):
+            if has_cl:
+                self.close_connection = True
+            return self._json({"error": "forbidden"}, 403)
+        if u.path not in self.JSON_EXEMPT_PATHS:
+            ct = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ct != "application/json":
+                if has_cl:
+                    self.close_connection = True
+                return self._json({"error": "forbidden"}, 403)
+        qs = urllib.parse.parse_qs(u.query)
+        if u.path != "/api/lan/pair" and not self._auth_ok():
+            if has_cl:
+                self.close_connection = True
+            return self._json({"error": "unauthorized"}, 401)
+        if self._remote_readonly() and u.path not in self.LAN_POST_PATHS:
+            if has_cl:
+                self.close_connection = True
+            return self._json({"error": "远程只读：这一步需要在电脑上操作",
+                               "readonly": True}, 403)
         # ε-12（§6.3）：POST body 全局上限（各端点 rfile.read 前的统一闸门）。
-        # 超限时**不读 body** 并断开连接 —— keep-alive 下残留 body 若不处理，
-        # 会被下一次请求当成请求行解析出乱码；close_connection 让服务端直接关。
-        if self.headers.get("Content-Length") is not None:
+        if has_cl:
             try:
                 _cl = int(self.headers.get("Content-Length") or 0)
             except ValueError:
@@ -15193,48 +15946,24 @@ c.focus();
                     % (_cl, MAX_BODY_BYTES, u.path))
                 return self._json(
                     {"error": "body 超过 %d MB 上限" % (MAX_BODY_BYTES >> 20)}, 413)
-            # ε-14（§6.8）：body 在此**统一消费** —— 此前 /api/restart、/api/activate
-            # 等不读 body 的路由会把 keep-alive 连接上的残留字节留给下一个请求，
-            # 被当成请求行解析出乱码（HTTP/1.1 复用连接的必踩坑）。
-            # 各分支改从 self._post_body 取，不再各自 rfile.read。
             self._post_body = self._read_body(_cl)
             if self._post_body is None:
-                # B9-P2-7：声明长度大于实发字节 ⇒ 预算内没读满。半截 body 绝不能再
-                # 留给下一个请求（会被当成请求行解析出乱码），直接断连。
                 self.close_connection = True
                 return self._json({"error": "读取请求体超时或长度不符"}, 400)
         else:
             self._post_body = b""
-        # CSRF 防护：跨站请求必带 Origin 头，同源 POST 的 Origin 与 Host 一致
-        if not self._same_origin(u.path):
-            return self._json({"error": "forbidden"}, 403)
-        # 对读 JSON body 的写操作端点强制 application/json，
-        # 杜绝 text/plain 简单请求绕过 CORS 预检。
-        #
-        # B9-P2-2（2026-10-18）：改成**默认要求、显式豁免**。
-        # 原先是白名单制（列 18 个），新增写端点忘了登记 ⇒ 悄悄少一层纵深防御，
-        # 而且没有任何信号。现在反过来：**不在豁免清单里就必须是 JSON** ——
-        # 漏登记的后果变成「前端立刻 403」（可见），而不是「少了第二道闸」。
-        # 豁免清单只收两类：
-        #   ① 完全不读 body（只用 query / 空 body）；
-        #   ② 读 body 但不是 JSON —— 目前只有 /api/solo（收原始图片字节，
-        #      Content-Type 由 api_solo() 自己按 SOLO_CTYPES 校验）。
-        if u.path not in self.JSON_EXEMPT_PATHS:
-            ct = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-            if ct != "application/json":
-                return self._json({"error": "forbidden"}, 403)
-        qs = urllib.parse.parse_qs(u.query)
-        # 配对是「用 6 位码换令牌」本身，必须允许**裸访问** —— 会用它的正是还没
-        # 凭证的设备。只开这一条缝：其余端点照旧要令牌，且它只发只读令牌。
-        # 本机（环回 + 环回 Host）不需要令牌，理由同 do_GET：桌面壳拿不到令牌。
-        # 跨站写请求另有 _same_origin() 拦着，这里放行不会给恶意页面开口子。
-        if u.path != "/api/lan/pair" and not self._auth_ok():
-            return self._json({"error": "unauthorized"}, 401)
-        # 远程（手机）只读：与 GET 同一张拒绝名单。
-        if self._remote_readonly() and u.path not in self.LAN_POST_PATHS:
-            return self._json({"error": "远程只读：这一步需要在电脑上操作",
-                               "readonly": True}, 403)
         try:
+            if u.path == "/api/shutdown":
+                # 仅限桌面壳通过共享密钥触发的本机优雅退出：让 main() finally 运行并清掉 _MEI*
+                tok = self.headers.get("X-CMV-Shell-Token") or ""
+                if (not self._local_direct() or not SHELL_TOKEN
+                        or not tok.isascii() or not secrets.compare_digest(tok, SHELL_TOKEN)):
+                    return self._json({"error": "forbidden"}, 403)
+                httpd = _SRV.get("httpd")
+                self._json({"ok": True})
+                if httpd is not None:
+                    threading.Thread(target=httpd.shutdown, daemon=True).start()
+                return
             if u.path in ("/api/lora-links", "/api/lora-links/open"):
                 if not self._local_direct():
                     return self._json({"error": "请在本机操作"}, 403)
@@ -15425,6 +16154,8 @@ c.focus();
                 if not raw.strip():
                     return self._json({"error": "bad request"}, 400)
                 p = Path(raw)
+                if is_solo_path(p):
+                    return self._json({"error": _SOLO_WRITE_ERROR}, 400)
                 if not p.is_file() or not inside_root(p):
                     return self._json({"error": "not found or outside root"}, 404)
                 r = save_copy_bytes(p, mode, self._post_body or b"")
@@ -15852,6 +16583,30 @@ c.focus();
                 # 不该触发一次全库遍历。
                 r["reindex"] = _hidden_reindex() if (r.get("ok") and r.get("changed")) else False
                 return self._json(r)
+            if u.path == "/api/exclude":          # 忽略文件/路径通配符规则：add / remove / clear / preset
+                if self._remote_readonly():
+                    return self._json({"error": "远程只读模式下不能修改忽略规则"}, 403)
+                try:
+                    d = json.loads(self._post_body.decode("utf-8"))
+                except Exception:
+                    return self._json({"error": "bad request"}, 400)
+                if not isinstance(d, dict):
+                    return self._json({"error": "bad request"}, 400)
+                op = str(d.get("op") or "").strip().lower()
+                if op == "add":
+                    r = exclude_add(d.get("patterns") if isinstance(d.get("patterns"), list)
+                                    else str(d.get("pattern") or ""))
+                elif op == "remove":
+                    r = exclude_remove(d.get("patterns") if isinstance(d.get("patterns"), list)
+                                       else str(d.get("pattern") or ""))
+                elif op == "clear":
+                    r = exclude_clear()
+                elif op == "preset":
+                    r = exclude_preset(str(d.get("id") or ""), bool(d.get("on", True)))
+                else:
+                    return self._json({"error": "unknown op"}, 400)
+                r["reindex"] = _hidden_reindex() if (r.get("ok") and r.get("changed")) else False
+                return self._json(r)
             if u.path == "/api/fav":
                 body = self._post_body
                 try:
@@ -15877,6 +16632,9 @@ c.focus();
                     ok = add_preset_cat(cat)
                     return self._json({"ok": ok, "cats": fav_cats()})
                 if op == "del_cat":                      # 删除分类（空分类直接删 / 带去向）
+                    if self._remote_readonly():
+                        return self._json({"error": "远程只读：管理收藏分类需要在电脑上操作",
+                                           "readonly": True}, 403)
                     # 2026-11-08：新增 mode。缺省仍是 "reject"（只删空分类）——
                     # 旧的 /api/fav {"op":"del_cat"} 调用行为一字不变。
                     mode = str(d.get("mode") or "reject").strip().lower()
@@ -15886,6 +16644,9 @@ c.focus();
                     r["cats"] = fav_cats()
                     return self._json(r)
                 if op == "rename_cat":                   # 分类改名（撞名即合并）
+                    if self._remote_readonly():
+                        return self._json({"error": "远程只读：管理收藏分类需要在电脑上操作",
+                                           "readonly": True}, 403)
                     old = str(d.get("cat") or "")
                     new = str(d.get("to") or "")
                     # 长度在校验函数里也挡了一道；这里先给 400，与 add_cat 同口径
@@ -15941,6 +16702,9 @@ c.focus();
                     return self._json({"error": "bad request"}, 400)
                 op = str(d.get("op") or "").strip().lower()
                 if op == "clear":
+                    if self._remote_readonly():
+                        return self._json({"error": "远程只读：清空最近记录需要在电脑上操作",
+                                           "readonly": True}, 403)
                     return self._json(recent_clear())
                 # 空串必须先挡住：`Path('').resolve()` 等于进程 cwd（源码模式是工程目录），
                 # 是个真实存在的路径 —— 旧代码会当合法路径一路走下去，报出与用户输入
@@ -16041,18 +16805,27 @@ c.focus();
                     cur = tags_set(target, d.get("tags") or [])
                     return self._json({"ok": True, "tags": cur, "tags_all": tag_stats()})
                 if op == "rename":
+                    if self._remote_readonly():
+                        return self._json({"error": "远程只读：全局标签管理需要在电脑上操作",
+                                           "readonly": True}, 403)
                     r = tag_rename(str(d.get("from") or ""), str(d.get("to") or ""))
                     if not r.get("ok"):
                         return self._json(r, 400)
                     r["tags_all"] = tag_stats()
                     return self._json(r)
                 if op == "delete":
+                    if self._remote_readonly():
+                        return self._json({"error": "远程只读：全局标签管理需要在电脑上操作",
+                                           "readonly": True}, 403)
                     r = tag_delete(str(d.get("tag") or ""))
                     if not r.get("ok"):
                         return self._json(r, 400)
                     r["tags_all"] = tag_stats()
                     return self._json(r)
                 if op == "prune":
+                    if self._remote_readonly():
+                        return self._json({"error": "远程只读：全局标签管理需要在电脑上操作",
+                                           "readonly": True}, 403)
                     # R13（2026-11-15）：左栏「N 个标签已失效」的清理出口。
                     # 只删 tags.json 里的记录，不动任何文件；root 不可读 / 触发安全阀
                     # 一律 409 + error 文案，前端原样 toast（api() 见到 error 就抛）。
@@ -16300,8 +17073,26 @@ class QuietServer(ThreadingHTTPServer):
     """
     _active = 0
     _active_lock = threading.Lock()
+    _max_workers = 64
+
+    def __init__(self, *args, **kwargs):
+        self._req_sem = threading.BoundedSemaphore(self._max_workers)
+        super().__init__(*args, **kwargs)
 
     def process_request(self, request, client_address):
+        if not self._req_sem.acquire(timeout=2.0):
+            try:
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json; charset=utf-8\r\n"
+                    b"Connection: close\r\n"
+                    b"Content-Length: 31\r\n\r\n"
+                    b'{"error":"server busy, retry"}'
+                )
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
         with self._active_lock:
             self._active += 1
         try:
@@ -16309,6 +17100,7 @@ class QuietServer(ThreadingHTTPServer):
         except Exception:
             with self._active_lock:          # 线程没起成：立刻把账减回去
                 self._active -= 1
+            self._req_sem.release()
             raise
 
     def process_request_thread(self, request, client_address):
@@ -16317,6 +17109,7 @@ class QuietServer(ThreadingHTTPServer):
         finally:
             with self._active_lock:
                 self._active -= 1
+            self._req_sem.release()
 
     def handle_error(self, request, client_address):
         pass
@@ -16376,8 +17169,9 @@ def _dir_usage(d: Path) -> dict:
 # 迁移清单：CMV 自己的数据。edge-profile 刻意不在列 —— 那是浏览器配置（可再生、体积大），
 # 搬到新位置只会让「切换」变得又慢又占地方。
 DATA_FILES = ("settings.json", "favorites.json", "tags.json",
-              "recent.json", "marks.json", "prompt_index.json", "nsfw_manual.json")
-DATA_SUBDIRS = ("thumbs", "trash")
+              "recent.json", "marks.json", "prompt_index.json", "nsfw_manual.json",
+              "dhash_cache.json", "lora-links-cache.json")
+DATA_SUBDIRS = ("thumbs", "trash", "nsfw_index", "models/nsfw")
 
 
 def datadir_for(mode: str) -> Path:
@@ -16823,11 +17617,8 @@ _STDOUT_IS_SINK = [False]    # True = stdout 已换成 _StdoutLogSink（无控�
 
 
 def log_path() -> Path:
-    """日志落点：exe 同目录的 cmv-data\\logs\\cmv.log（与数据目录同处，便携）。"""
-    base = Path(os.environ.get("LOCALAPPDATA") or Path.home())
-    if getattr(sys, "frozen", False):
-        base = Path(sys.executable).parent
-    return base / "cmv-data" / "logs" / "cmv.log"
+    """日志落点：跟随当前 DATA_DIR（普通模式在 %LOCALAPPDATA%\\ComfyMediaViewer\\logs，便携模式随 cmv-data）。"""
+    return DATA_DIR / "logs" / "cmv.log"
 
 
 # ---- stdout 日志的非阻塞出口（B8-P2-8，2026-10-18）-----------------------
@@ -17204,9 +17995,9 @@ def restart_self(httpd=None, delay: float = 0.4, in_shell: bool = None):
         #    （在非套接字上操作）—— 回滚根本救不回来。所以只能靠「延后关闭」
         #    来保证失败时监听毫发无伤。
         try:
-            # P1-35：壳内不脱离（保持父子关系，壳才能按 pid 杀树）；
+            # P1-35：壳内不脱离（保持父子关系，壳才能按 pid 杀树），同时保留 CREATE_NO_WINDOW；
             #        独立运行才用 DETACHED_PROCESS 脱离父进程。
-            flags = 0 if in_shell else (0x00000008 if _IS_WIN else 0)
+            flags = (0x08000000 if _IS_WIN else 0) if in_shell else (0x00000008 if _IS_WIN else 0)
             # V2.12.6：env 必须过一遍 _restart_env() —— 直接继承 os.environ 会把
             #         `_MEIPASS2` / `_PYI_*` 带给新进程，新 bootloader 于是认为
             #         「已解包」，既不解包也不删目录，旧 _MEI 从此永久残留（成因 ②）。
@@ -17628,6 +18419,7 @@ def _port_listening(port: int) -> bool:
 # httpd 会被「开关手机访问」换绑，所以不能再让各处捕获 main() 里的局部变量。
 _SRV = {"httpd": None, "host": "127.0.0.1", "port": 0, "switching": False}
 _LAN_IP_CACHE = {"ip": "", "at": 0.0}
+_LAN_IP_LOCK = threading.Lock()
 
 
 _LAN_NETWORKS = tuple(map(ipaddress.IPv4Network, (
@@ -17646,8 +18438,9 @@ def _is_lan_ip(value: str) -> bool:
 def _lan_ip(force: bool = False) -> str:
     """优先选择局域网 IPv4 地址，忽略 VPN 常用的 198.18.0.0/15。"""
     now = time.monotonic()
-    if not force and _LAN_IP_CACHE["at"] and now - _LAN_IP_CACHE["at"] < 30:
-        return _LAN_IP_CACHE["ip"]
+    with _LAN_IP_LOCK:
+        if not force and _LAN_IP_CACHE["at"] and now - _LAN_IP_CACHE["at"] < 30:
+            return _LAN_IP_CACHE["ip"]
     ip = ""
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
@@ -17666,7 +18459,8 @@ def _lan_ip(force: bool = False) -> str:
                       candidates[0] if candidates else "")
         except OSError:
             pass
-    _LAN_IP_CACHE.update(ip=ip, at=now)
+    with _LAN_IP_LOCK:
+        _LAN_IP_CACHE.update(ip=ip, at=now)
     return ip
 
 
@@ -18000,6 +18794,8 @@ def main():
                     help="程序目录（便携模式的标记与数据落点挂在这上面）。桌面壳把后端 exe "
                          "释放到别处运行时会传它，以还原用户真正放程序的那个目录；"
                          "普通直启不用传。环境变量 CMV_EXE_DIR 优先级更高")
+    ap.add_argument("--strict-port", action="store_true",
+                    help="严格绑定指定端口，被占用时立即失败而非自动后移（桌面壳专用）")
     args = ap.parse_args()
     # 上次进程可能在多表替换中途退出。先核对备份，再接受任何写操作。
     if (DATA_DIR / root_migration.PENDING).exists():
@@ -18116,7 +18912,7 @@ def main():
         if REMEMBER_ROOTS:
             add_root(STATE["root"])   # 记入常用目录（下次免传）；--no-remember 时跳过
         host = "0.0.0.0" if _lan_on else "127.0.0.1"
-        httpd = (QuietServer((host, args.port), Handler) if _handoff
+        httpd = (QuietServer((host, args.port), Handler) if (_handoff or args.strict_port)
                  else _make_server(host, args.port, Handler))
         # LAN 换绑要能在运行期替换 httpd，所以登记到模块级而不是只留在局部变量
         _SRV.update(httpd=httpd, host=("0.0.0.0" if _lan_on else "127.0.0.1"),
@@ -18184,9 +18980,10 @@ def main():
         _t.daemon = True   # ε-13（§6.6）：非守护会拖住进程退出；Timer 构造器不收 daemon 关键字
         _t.start()
     tray_icon = None
-    # 2026-11-07：手机访问模式下也要有托盘 —— 原先这里 `if not args.lan` 直接不建，
-    # 结果是「开了手机访问就找不到退出入口」（桌面壳还没有窗口按钮可点）。
-    tray_icon = _start_tray(httpd, url)
+    # 桌面壳模式下窗口生命周期由 Tauri 管理，不再另起重复的 Python 托盘图标（避免幽灵图标与误杀后端）。
+    _in_shell = bool(_APP_DIR_OVERRIDE) or bool(SHELL_TOKEN)
+    if not _in_shell:
+        tray_icon = _start_tray(httpd, url)
     if tray_icon is not None:
         globals()["_TRAY_ICON"] = tray_icon   # ε-13（§6.6）：登记给 restart_self 清理用
     try:

@@ -495,7 +495,8 @@ $("#btnCopy").onclick=async()=>{
    那种做法点了不会有文件落盘（界面却提示「已导出」，用户找不到文件）。改由后端
    /api/export_save 弹系统「另存为」框直接写盘，web / 桌面两端行为一致、位置可控。 */
 function tmplDialog(list, cb, okLabel){
-  const old=document.getElementById("catInputMask"); if(old) old.remove();
+  const old=document.getElementById("catInputMask");
+  if(old){ if(typeof old._dismiss==="function") old._dismiss(); else old.remove(); }
   const m=document.createElement("div"); m.id="catInputMask";
   const ordered=[...list].sort((a,b)=>(b.compatible?1:0)-(a.compatible?1:0));
   m.innerHTML='<div id="catInputBox"><div class="cit">选择 ComfyUI 工作流模板</div>'+
@@ -503,7 +504,10 @@ function tmplDialog(list, cb, okLabel){
     '<select style="width:100%">'+ordered.map(t=>`<option value="${esc(t.id)}">${t.compatible?"✓ ":"· "}${esc(t.name)}</option>`).join("")+'</select>'+
     '<div class="cbtns"><button class="cancel">取消</button><button class="ok">'+esc(okLabel||"导出")+'</button></div></div>';
   document.body.appendChild(m);
-  const close=()=>m.remove();
+  const onKey=e=>{ if(e.key==="Escape"){ e.preventDefault(); close(); } };
+  const close=()=>{ document.removeEventListener("keydown", onKey, true); m.remove(); };
+  m._dismiss=close;
+  document.addEventListener("keydown", onKey, true);
   m.querySelector(".cancel").onclick=close;
   m.querySelector(".ok").onclick=()=>{ const v=m.querySelector("select").value; close(); cb(v); };
   m.addEventListener("click",e=>{ if(e.target===m) close(); });
@@ -760,8 +764,7 @@ async function dirPicker(){
     }
     tree.innerHTML=h;
     tree.querySelectorAll(".dprow").forEach(row=>{
-      row.onclick=()=>{ browseTo(row.dataset.p); };       // 单击进入（树切换视图），符合直觉
-      row.ondblclick=()=>{ browseTo(row.dataset.p); };    // 双击同样进入
+      row.onclick=()=>{ browseTo(row.dataset.p); };       // 单击进入（避免 onclick+ondblclick 连发 3 次请求）
     });
   }
   // 交互
@@ -856,6 +859,24 @@ document.addEventListener("keydown",e=>{
     if(!inp){ renderTagPanel(); }
     const inp2=document.getElementById("tagInput");
     if(inp2) inp2.focus();
+  }
+  if(!e.ctrlKey && !e.metaKey && !e.altKey){
+    if(e.key==="s"||e.key==="S"){                     // 快捷收藏/取消收藏 (S)
+      const bf=$("#btnFav"); if(bf && !S.solo){ e.preventDefault(); bf.click(); return; }
+    }
+    if(e.key==="c"||e.key==="C"){                     // 快捷复制正向提示词 (C)
+      const cp = $("#btnCopy") && $("#btnCopy").dataset.cp;
+      if(cp){ e.preventDefault(); copyText(cp, $("#btnCopy")); return; }
+    }
+    if(e.key==="z"||e.key==="Z"){                     // 图片快速切 100% ⇄ 适应 (Z)
+      const im=stage.querySelector("img");
+      if(im){ e.preventDefault(); im.dispatchEvent(new MouseEvent("dblclick",{bubbles:true})); return; }
+    }
+    if(!S.solo && /^[0-4]$/.test(e.key)){             // 快捷工作标记：1待处理/2待发布/3待比较/4待删除/0清除
+      const map={"0":"none","1":"review","2":"publish","3":"compare","4":"delete"};
+      const it=lbItem();
+      if(it && typeof setMark==="function"){ e.preventDefault(); setMark(it, map[e.key]); return; }
+    }
   }
   const v=stage.querySelector("video");               // 视频快捷键
   if(!v) return;

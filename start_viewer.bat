@@ -9,7 +9,7 @@ rem  NOTE: keep this file ASCII-only - cmd.exe parses .bat in the ANSI codepage,
 rem        so non-ASCII comments can break command parsing.
 rem ================================================
 setlocal
-set "PY=%CMV_PYTHON%"
+set "PY=%CMV_PYTHON:"=%"
 if not defined PY if exist "%~dp0python_embeded\python.exe"    set "PY=%~dp0python_embeded\python.exe"
 if not defined PY if exist "%~dp0python\python.exe"            set "PY=%~dp0python\python.exe"
 if not defined PY if exist "%~dp0..\python_embeded\python.exe" set "PY=%~dp0..\python_embeded\python.exe"

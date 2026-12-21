@@ -724,6 +724,239 @@ class RequestBoundaries(unittest.TestCase):
         self.assertIs(json.loads(response)["readonly"], False)
         self.assertEqual(self.request("/api/sysinfo", remote=True)[0], 403)
 
+    def test_trash_thumb_accepts_32hex_dupe_keys_and_rejects_bad_keys(self):
+        key = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        stored = self.trash / (key + ".png")
+        stored.write_bytes(b"\x89PNG\r\n\x1a\ntrashimg")
+        thumb = self.trash / (key + ".thumb.jpg")
+        thumb.write_bytes(b"\xff\xd8\xff\xe0jpgdata")
+        self.trash_index.write_text(json.dumps({key: {"orig": str(self.photo), "stored": stored.name}}), encoding="utf-8")
+        with patch.object(server, "thumb_for", return_value=thumb):
+            code, headers, body = self.request(f"/api/trash_thumb?key={key}")
+        self.assertEqual(code, 200)
+        self.assertEqual(body, b"\xff\xd8\xff\xe0jpgdata")
+        self.assertEqual(headers["Content-Type"], "image/jpeg")
+        for bad in ("../escape", "short", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.request(f"/api/trash_thumb?key={bad}")[0], 400)
+
+    def test_post_rejects_auth_origin_and_ct_before_reading_body(self):
+        cases = [
+            ("unauth_remote", dict(remote=True, paired=False,
+                                   headers={"Content-Type": "application/json", "Content-Length": "999999999"}), 401),
+            ("cross_origin", dict(headers={"Content-Type": "application/json",
+                                           "Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site",
+                                           "Content-Length": "999999999"}), 403),
+            ("bad_ct", dict(headers={"Content-Type": "text/plain", "Content-Length": "999999999"}), 403),
+        ]
+        for label, opts, expected in cases:
+            with self.subTest(case=label):
+                code, _, _ = self.request("/api/fav", b'{"op":"set"}', **opts)
+                self.assertEqual(code, expected)
+
+    def test_multi_cookie_auth_scans_all_cmv_token_cookies(self):
+        code, _, _ = self.request(
+            "/api/fav", {"path": str(self.photo), "on": True},
+            remote=True, paired=False,
+            headers={"Cookie": "other=1; cmv_token=stale; cmv_token=paired"},
+        )
+        self.assertEqual(code, 200)
+        code_bad, _, _ = self.request(
+            "/api/fav", {"path": str(self.photo), "on": True},
+            remote=True, paired=False,
+            headers={"Cookie": "cmv_token=stale; cmv_token=wrong"},
+        )
+        self.assertEqual(code_bad, 401)
+
+    def test_paired_lan_blocked_from_destructive_subops_but_allowed_single_writes(self):
+        destructive = [
+            ("/api/fav", {"op": "del_cat", "cat": "picked"}),
+            ("/api/fav", {"op": "rename_cat", "old": "a", "new": "b"}),
+            ("/api/recent", {"op": "clear"}),
+            ("/api/tags", {"op": "rename", "old": "a", "new": "b"}),
+            ("/api/tags", {"op": "delete", "tag": "a"}),
+            ("/api/tags", {"op": "prune"}),
+        ]
+        for route, body in destructive:
+            with self.subTest(route=route, op=body["op"]):
+                code, _, resp = self.request(route, body, remote=True)
+                self.assertEqual(code, 403)
+                self.assertTrue(json.loads(resp)["readonly"])
+        code, _, _ = self.request("/api/tags", {"op": "add", "path": str(self.photo), "tag": "ok"}, remote=True)
+        self.assertEqual(code, 200)
+
+    def test_shutdown_requires_local_direct_and_shell_token(self):
+        called = threading.Event()
+        fake_srv = SimpleNamespace(shutdown=called.set)
+        with patch.dict(server._SRV, {"httpd": fake_srv}):
+            self.assertEqual(self.request("/api/shutdown", {}, remote=True,
+                                          headers={"X-CMV-Shell-Token": "test-shell-key"})[0], 403)
+            self.assertEqual(self.request("/api/shutdown", {}, headers={"X-CMV-Shell-Token": "wrong"})[0], 403)
+            self.assertEqual(self.request("/api/shutdown", {})[0], 403)
+            self.assertFalse(called.is_set())
+            code, _, resp = self.request("/api/shutdown", {}, headers={"X-CMV-Shell-Token": "test-shell-key"})
+            self.assertEqual(code, 200)
+            self.assertTrue(json.loads(resp)["ok"])
+            self.assertTrue(called.wait(2.0))
+
+    def test_solo_paths_blocked_in_api_list_and_save_copy(self):
+        from urllib.parse import quote
+        solo_img = self.solo / "temp.png"
+        solo_img.write_bytes(b"\x89PNG\r\n\x1a\nsolo")
+        code, _, _ = self.request("/api/list?" + urlencode({"path": str(self.solo)}))
+        self.assertEqual(code, 400)
+        code, _, body = self.request(
+            "/api/save_copy", b"\x89PNG\r\n\x1a\nfake",
+            headers={"Content-Type": "image/png", "X-CMV-Src": quote(str(solo_img)), "X-CMV-Mode": "encrypt"},
+        )
+        self.assertEqual(code, 400)
+        self.assertEqual(json.loads(body)["error"], server._SOLO_WRITE_ERROR)
+
+    def test_find_dupes_mih_matches_bruteforce_above_threshold(self):
+        # 构造 300 张图触发多索引鸽巢分桶（len(similar) > 256），验证与暴力 O(N²) 完全等价
+        sub = self.gallery / "mih"
+        sub.mkdir()
+        hashes = {}
+        for i in range(300):
+            p = sub / f"img_{i:03d}.png"
+            p.write_bytes(f"unique-content-{i:03d}".encode("ascii"))
+            # 基准分散哈希 + 若干刻意构造的距离 1..6 相似对
+            base = ((i * 0x9E3779B97F4A7C15) ^ 0x517CC1B727220A95) & ((1 << 64) - 1)
+            if i == 10:
+                base = hashes[str(sub / "img_005.png")] ^ 0b101        # dist = 2
+            elif i == 20:
+                base = hashes[str(sub / "img_005.png")] ^ 0b100        # dist = 1 to 005, 1 to 010
+            elif i == 50:
+                base = hashes[str(sub / "img_040.png")] ^ 0x010101010101  # dist = 6 across bands
+            elif i == 120:
+                base = hashes[str(sub / "img_100.png")] ^ (1 << 63)    # dist = 1 high bit
+            hashes[str(p)] = base
+
+        for near in (3, 6):
+            with self.subTest(near=near):
+                with patch.object(server, "_dh_map", return_value={}), \
+                        patch.object(server, "_dh_store"), \
+                        patch.object(server, "_dh_save"), \
+                        patch.object(server, "_dhash", side_effect=lambda p: hashes[str(p)]):
+                    res = server.find_dupes(sub, recursive=False, limit=1000, near=near)
+                # 暴力参考实现
+                ref_groups = []
+                for h in sorted(hashes.values()):
+                    for g in ref_groups:
+                        if max((k ^ h).bit_count() for k in g) <= near:
+                            g.append(h)
+                            break
+                    else:
+                        ref_groups.append([h])
+                expected = sorted(sorted(g) for g in ref_groups if len(g) > 1)
+                got = sorted(
+                    sorted(hashes[item["path"]] for item in grp["items"])
+                    for grp in res["groups"]
+                )
+                self.assertEqual(got, expected)
+                self.assertTrue(expected)
+
+    def test_exclude_rules_filter_list_index_search_dupes_and_presets(self):
+        # 模拟 MiniMax H3 插件缓存树与项目成片目录，验证方案二精细过滤且绝不删盘上文件
+        clip = self.gallery / "amiaomiao-h3-clips" / "Early_09d" / "clip_01"
+        uploads = self.gallery / "amiaomiao-h3-video-uploads" / "S1" / "files"
+        final_dir = self.gallery / "Early" / "Clips"
+        for d in (clip, uploads, final_dir):
+            d.mkdir(parents=True)
+        files = {
+            "f1": clip / "first_frame_一采.png",
+            "t1": clip / "tail_frame_一采.png",
+            "pv": clip / "preview.png",
+            "f2": clip / "first_frame_二采.png",
+            "t2": clip / "tail_frame_二采.png",
+            "v2dup": clip / "video_二采.mp4",
+            "upv": uploads / "vid001.mp4",
+            "upc": uploads / "vid001_cover.jpg",
+            "final": final_dir / "09d-second_00001-audio.mp4",
+        }
+        for k, fp in files.items():
+            fp.write_bytes(b"\x89PNG\r\n\x1a\n" + k.encode("ascii"))
+
+        # 远程只读不允许改忽略规则
+        code_ro, _, body_ro = self.request("/api/exclude", {"op": "preset", "id": "h3_intermediates", "on": True}, remote=True)
+        self.assertEqual(code_ro, 403)
+        self.assertTrue(json.loads(body_ro)["readonly"])
+
+        # 本机启用 MiniMax H3 预设
+        with patch.object(server, "_hidden_reindex", return_value=True):
+            code, _, body = self.request("/api/exclude", {"op": "preset", "id": "h3_intermediates", "on": True})
+        self.assertEqual(code, 200)
+        res = json.loads(body)
+        self.assertTrue(res["ok"] and res["changed"])
+        self.assertTrue(any(p["id"] == "h3_intermediates" and p["on"] for p in res["presets"]))
+
+        # GET /api/list?rec=1 仅保留完整二采首尾帧与项目成片（以及原本的 self.photo）
+        code, _, body = self.request("/api/list?rec=1")
+        self.assertEqual(code, 200)
+        listed = {Path(it["path"]).resolve() for it in json.loads(body)["items"]}
+        self.assertIn(files["f2"].resolve(), listed)
+        self.assertIn(files["t2"].resolve(), listed)
+        self.assertIn(files["final"].resolve(), listed)
+        for hidden_k in ("f1", "t1", "pv", "v2dup", "upv", "upc"):
+            self.assertNotIn(files[hidden_k].resolve(), listed)
+            self.assertTrue(files[hidden_k].is_file())  # 绝不删盘上原文件
+
+        # 自定义通配符添加与移除，以及 media_census / _index_builder 同口径过滤
+        with patch.object(server, "_hidden_reindex", return_value=True):
+            code, _, _ = self.request("/api/exclude", {"op": "add", "pattern": "*_二采.png"})
+        self.assertEqual(code, 200)
+        code, _, body = self.request("/api/list?rec=1")
+        listed2 = {Path(it["path"]).resolve() for it in json.loads(body)["items"]}
+        self.assertNotIn(files["f2"].resolve(), listed2)
+        self.assertIn(files["final"].resolve(), listed2)
+
+        # 清空恢复
+        with patch.object(server, "_hidden_reindex", return_value=True):
+            code, _, body = self.request("/api/exclude", {"op": "clear"})
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["rules"], [])
+        code, _, body = self.request("/api/list?rec=1")
+        listed3 = {Path(it["path"]).resolve() for it in json.loads(body)["items"]}
+        self.assertIn(files["f1"].resolve(), listed3)
+
+    def test_video_dims_parses_mp4_head_tail_rotation_and_webm(self):
+        def box(kind: bytes, payload: bytes) -> bytes:
+            return struct.pack(">I", 8 + len(payload)) + kind + payload
+
+        def make_mp4(w: int, h: int, *, moov_at_tail: bool = False, rotated: bool = False) -> bytes:
+            mat = struct.pack(">iiiiiiiii", 0, 0x10000, 0, -0x10000, 0, 0, 0, 0, 0x40000000) if rotated \
+                else struct.pack(">iiiiiiiii", 0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000)
+            tkhd = bytes(40) + mat + struct.pack(">II", w << 16, h << 16)
+            moov = box(b"moov", box(b"trak", box(b"tkhd", tkhd)))
+            ftyp = box(b"ftyp", b"isom\x00\x00\x02\x00")
+            mdat = box(b"mdat", b"\x00" * (600 * 1024 if moov_at_tail else 64))
+            return ftyp + (mdat + moov if moov_at_tail else moov + mdat)
+
+        def ebml(eid: bytes, payload: bytes) -> bytes:
+            n = len(payload)
+            assert n < 127
+            return eid + bytes([0x80 | n]) + payload
+
+        v_head = self.gallery / "wide_head.mp4"
+        v_tail = self.gallery / "wide_tail.mp4"
+        v_rot = self.gallery / "portrait_rot.mov"
+        v_webm = self.gallery / "clip.webm"
+        v_head.write_bytes(make_mp4(1280, 720, moov_at_tail=False))
+        v_tail.write_bytes(make_mp4(1920, 1080, moov_at_tail=True))
+        v_rot.write_bytes(make_mp4(1920, 1080, rotated=True))
+        vid_el = ebml(b"\xe0", ebml(b"\xb0", struct.pack(">H", 1600)) + ebml(b"\xba", struct.pack(">H", 900)))
+        v_webm.write_bytes(ebml(b"\x18\x53\x80\x67", ebml(b"\x16\x54\xae\x6b", ebml(b"\xae", vid_el))))
+
+        code, _, body = self.request("/api/dims", {
+            "paths": [str(v_head), str(v_tail), str(v_rot), str(v_webm)],
+        })
+        self.assertEqual(code, 200)
+        dims = json.loads(body)
+        self.assertEqual(dims[str(v_head)], [1280, 720])
+        self.assertEqual(dims[str(v_tail)], [1920, 1080])
+        self.assertEqual(dims[str(v_rot)], [1080, 1920])
+        self.assertEqual(dims[str(v_webm)], [1600, 900])
+
 
 class Parsers(unittest.TestCase):
     def test_dual_output_negative_prompt(self):
@@ -1142,6 +1375,64 @@ class WebSocketTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     ws_client.ws_connect("ws://127.0.0.1:9999/test")
             self.assertTrue(socket_.closed)
+
+    def test_ipv6_url_accept_validation_and_frame_size_limit(self):
+        import base64
+        import socket
+
+        class CapturingSocket:
+            def __init__(self, accept_mode):
+                self.accept_mode = accept_mode
+                self.sent = b""
+                self.buf = b""
+                self.closed = False
+
+            def sendall(self, data):
+                self.sent += data
+                if b"\r\n\r\n" in self.sent and not self.buf:
+                    key = ""
+                    for line in self.sent.decode("latin-1").split("\r\n"):
+                        if line.lower().startswith("sec-websocket-key:"):
+                            key = line.split(":", 1)[1].strip()
+                    if self.accept_mode == "valid":
+                        acc = base64.b64encode(hashlib.sha1(
+                            (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")
+                        ).digest()).decode("ascii")
+                    else:
+                        acc = "bad-accept-value"
+                    self.buf = (
+                        f"HTTP/1.1 101 Switching Protocols\r\n"
+                        f"Upgrade: websocket\r\nSec-WebSocket-Accept: {acc}\r\n\r\n"
+                    ).encode("ascii")
+
+            def recv(self, size):
+                chunk, self.buf = self.buf[:size], self.buf[size:]
+                return chunk
+
+            def settimeout(self, timeout):
+                pass
+
+            def close(self):
+                self.closed = True
+
+        seen_addr = []
+        good = CapturingSocket("valid")
+        with patch.object(socket, "create_connection",
+                          side_effect=lambda addr, timeout=None: (seen_addr.append(addr), good)[1]):
+            conn = ws_client.ws_connect("ws://[::1]:8188/ws?clientId=1")
+        self.assertEqual(seen_addr[0], ("::1", 8188))
+        self.assertIn(b"Host: [::1]:8188\r\n", good.sent)
+
+        # 超限帧（64-bit length > MAX_WS_FRAME_BYTES）必须被拒绝
+        good.buf = b"\x82\x7f" + struct.pack("!Q", ws_client.MAX_WS_FRAME_BYTES + 1)
+        with self.assertRaises(RuntimeError):
+            ws_client.ws_recv(conn)
+
+        bad = CapturingSocket("invalid")
+        with patch.object(socket, "create_connection", return_value=bad):
+            with self.assertRaises(RuntimeError):
+                ws_client.ws_connect("ws://127.0.0.1:8188/ws")
+        self.assertTrue(bad.closed)
 
 
 if __name__ == "__main__":

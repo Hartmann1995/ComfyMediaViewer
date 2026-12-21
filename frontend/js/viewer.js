@@ -1409,67 +1409,83 @@ function renderMetaDarkroom(j,it){
       if(singleItem) body+='<div class="st-list st-solo">'+singleItem+'</div>';
     }
     const _pTitle = P.positive_partial ? "正向提示词（不完整）" : "正向提示词";
+    let stagePrompts = "";
+    if(Array.isArray(P.models)){
+      for(const st of P.models){
+        if(!st || typeof st!=="object") continue;
+        const sg = st.stage || "";
+        if(st.positive && st.positive !== P.positive) stagePrompts += metaFold("第 "+sg+" 段正向提示词", st.positive, 0, "pos");
+        if(st.negative && st.negative !== P.negative) stagePrompts += metaFold("第 "+sg+" 段负向提示词", st.negative, 0, "neg");
+      }
+    }
     body += (P.positive
         ? metaFold(_pTitle,P.positive,1,"pos")+metaRuntimePrompt(P)
         : metaRuntimePrompt(P))
-      + metaFold("负向提示词",P.negative,0,"neg") + loraBox;
+      + metaFold("负向提示词",P.negative,0,"neg") + stagePrompts + loraBox;
     if(body) h+='<section class="mcard"><div class="k mh"><span>生成参数'
       +(P.source?' · '+esc(P.source):"")+'</span>'
       +(wfMeta?'<span class="wf-pill wf-'+esc(wfMeta[1])+'">'+esc(wfMeta[0])+'</span>':"")
       +'</div>'+body+'</section>';
   }
-  /* ③ 原始数据 */
+  /* ③ 原始数据（懒格式化：仅点开 <details> 时才跑 JSON.stringify，翻大型工作流零卡顿） */
   let raw="";
   const rawKeys=["prompt","workflow"];
   for(const k of rawKeys){
     if(m[k]==null) continue;
-    let pretty=m[k];
-    try{ pretty=JSON.stringify(JSON.parse(m[k]),null,2); }catch(e){}
-    raw+='<details><summary>'+k+'（原始 JSON）</summary><pre>'+esc(pretty)+'</pre></details>';
+    raw+='<details class="raw-json" data-rawk="'+esc(k)+'"><summary>'+k+'（原始 JSON）</summary><pre></pre></details>';
   }
   if(m.parameters) raw+='<details><summary>parameters（原始文本）</summary><pre>'+esc(m.parameters)+'</pre></details>';
   for(const k in m){ if(rawKeys.includes(k)||k==="IHDR"||k==="parameters") continue;
     raw+='<div class="k">'+esc(k)+'</div><pre>'+esc(String(m[k]).slice(0,2000))+'</pre>'; }
   if(raw) h+='<section class="mcard"><div class="k mh">原始数据</div>'+raw+'</section>';
-  /* 用 += 而非 =：总览是任何文件都该看到的，不能被一句空态文案冲掉。
-     E5-7（2026-09-23）：**「读失败」与「本来就没有」必须分开说** —— 此前两种情形都打
-     「没有内嵌生成信息」，把「我们读不到」讲成了「这张图本来就没有配方」（与事实相反）。
-     服务端在 png_meta 读失败时登记旁路状态，API 回带 metaError；这里据此换一句话。 */
-  /* 2026-11-08：空态从一行灰字（.row，与「大小 / 修改时间」同级）升格为 .mnote 黄框。
-     理由：这一句是「这张图没有配方」—— 属于**结论**而不是一条元信息，平铺在总览下面
-     会被当成普通字段略过；同一套 .mnote 已在「提示词读不出来的四种成因」里用熟，
-     颜色 / 左边线 / 圆角都走既有令牌，不新增视觉语言。读失败那条同步升级为红框（.bad），
-     保持「同样是读不到」看起来是同一类东西。 */
   if(!hasGenMeta(j)) h+= (j && j.metaError)
     ? '<div class="mnote bad"><b>元数据读取失败</b><span class="sub">'+esc(j.metaError)
       +' —— 文件可能正被其它程序占用，稍后可重试</span></div>'
     : '<div class="mnote"><b>这张图没有内嵌生成信息</b>'
       +'<span class="sub">提示词 / 模型 / 参数都不在文件里 —— 截图、二次导出或压缩转发会把它们剥掉</span></div>';
   meta.innerHTML=h;
+  meta.querySelectorAll("details.raw-json").forEach(det=>{
+    det.addEventListener("toggle", ()=>{
+      if(!det.open || det.dataset.fmt) return;
+      det.dataset.fmt="1";
+      const k=det.dataset.rawk, pre=det.querySelector("pre");
+      if(!pre || m[k]==null) return;
+      let pretty=m[k];
+      try{ pretty=JSON.stringify(JSON.parse(m[k]),null,2); }catch(_){}
+      pre.textContent=pretty;
+    });
+  });
   bindLoraLinks(meta, P);
   /* 折叠按钮：状态写回全局记忆（切图沿用） */
   meta.querySelectorAll(".mfbtn").forEach(b=>b.onclick=()=>{
     const box=b.closest(".mfold"); if(!box) return;
     const on=box.classList.toggle("open"); META_FOLD=on;
     b.textContent=on?"收起":"展开";
-    /* 2026-11-07：缓存块是**按字符**折叠的（不靠 max-height），点开要把预览换成全文。
-       别的折叠块没有 data-full，这里取到 null 就跳过 —— 原行为一个字节都不变。 */
     const pre=box.querySelector("pre[data-full]");
     if(pre) pre.textContent = on ? pre.dataset.full : pre.dataset.prev;
   });
   $("#btnOpen").style.display=m.prompt?"":"none";
   $("#btnDlWF").style.display=m.prompt?"":"none";
-  // 「复制 prompt」复制的是解析后的正向提示词 → 没有它就别显示（避免给出会报错的死按钮）。
   const _pos=((P&&P.positive)||"").trim();
   $("#btnCopy").dataset.cp=_pos;
-  setIcoLabel($("#btnCopy"), "copy", "复制提示词");   /* 批次 B：图标槽从 ICO 取，取代旧的字符勾 */
-  /* 2026-10-31：显隐不再单看「有没有提示词」，还要看详情面板收没收起
-     （面板展开时右侧已有「复制正向提示词」）。mvLbSyncCopy 内部顺带重算顶栏收纳 ——
-     上面刚改过 #btnOpen / #btnDlWF 的 display，多算一次正好把「⋯」同步过来。 */
+  setIcoLabel($("#btnCopy"), "copy", "复制提示词");
   mvLbSyncCopy();
-  /* V14：两个复制入口都走 copyText，成功后由它给触发元素一次成功色微反馈 */
+  /* V14：单击复制；按住 Alt 点击模型 / 采样器 / LoRA 直接按该项筛选图库 */
   meta.querySelectorAll("a.cp").forEach(a=>a.onclick=()=>copyText(a.dataset.cp, a));
-  meta.querySelectorAll(".cpv").forEach(el=>el.onclick=()=>copyText(el.dataset.cp, el));  // 参数逐项点击复制
+  meta.querySelectorAll(".cpv").forEach(el=>el.onclick=e=>{
+    if(e && e.altKey && !S.solo && typeof filterByMeta==="function"){
+      const rawVal = String(el.dataset.cp||"").trim();
+      if(el.classList.contains("lora-nm")){
+        const clean = rawVal.replace(/\s*\([^)]*\)\s*$/,"").trim();
+        if(clean){ closeLb(); filterByMeta("lora", clean); return; }
+      }else if(el.classList.contains("sp")){
+        if(rawVal){ closeLb(); filterByMeta("sampler", rawVal); return; }
+      }else if(el.classList.contains("st-model") || (el.closest(".mdl") && el.previousElementSibling && el.previousElementSibling.textContent==="模型")){
+        if(rawVal){ closeLb(); filterByMeta("model", rawVal); return; }
+      }
+    }
+    copyText(el.dataset.cp, el);
+  });
 }
 
 /* ============================================================
@@ -1675,65 +1691,79 @@ function renderMetaClassic(j,it){
        —— 只显示那半截而不解释，用户会当成全部；标题也标「（不完整）」，免得
        「复制正向提示词」被当成本图配方拿去重跑。 */
     const _pTitle = P.positive_partial ? "正向提示词（不完整）" : "正向提示词";
+    let stagePrompts = "";
+    if(Array.isArray(P.models)){
+      for(const st of P.models){
+        if(!st || typeof st!=="object") continue;
+        const sg = st.stage || "";
+        if(st.positive && st.positive !== P.positive) stagePrompts += legacyMetaFold("第 "+sg+" 段正向提示词", st.positive, 0);
+        if(st.negative && st.negative !== P.negative) stagePrompts += legacyMetaFold("第 "+sg+" 段负向提示词", st.negative, 0);
+      }
+    }
     body += (P.positive
         ? legacyMetaFold(_pTitle,P.positive,1)+metaRuntimePrompt(P)
         : metaRuntimePrompt(P))
-      + legacyMetaFold("负向提示词",P.negative) + loraBox;
+      + legacyMetaFold("负向提示词",P.negative) + stagePrompts + loraBox;
     if(body) h+='<section class="mcard"><div class="k mh">生成参数'
       +(P.source?' · '+esc(P.source):"")+'</div>'+body+'</section>';
   }
-  /* ③ 原始数据 */
+  /* ③ 原始数据（懒格式化） */
   let raw="";
   const rawKeys=["prompt","workflow"];
   for(const k of rawKeys){
     if(m[k]==null) continue;
-    let pretty=m[k];
-    try{ pretty=JSON.stringify(JSON.parse(m[k]),null,2); }catch(e){}
-    raw+='<details><summary>'+k+'（原始 JSON）</summary><pre>'+esc(pretty)+'</pre></details>';
+    raw+='<details class="raw-json" data-rawk="'+esc(k)+'"><summary>'+k+'（原始 JSON）</summary><pre></pre></details>';
   }
   if(m.parameters) raw+='<details><summary>parameters（原始文本）</summary><pre>'+esc(m.parameters)+'</pre></details>';
   for(const k in m){ if(rawKeys.includes(k)||k==="IHDR"||k==="parameters") continue;
     raw+='<div class="k">'+esc(k)+'</div><pre>'+esc(String(m[k]).slice(0,2000))+'</pre>'; }
   if(raw) h+='<section class="mcard"><div class="k mh">原始数据</div>'+raw+'</section>';
-  /* 用 += 而非 =：总览是任何文件都该看到的，不能被一句空态文案冲掉。
-     E5-7（2026-09-23）：**「读失败」与「本来就没有」必须分开说** —— 此前两种情形都打
-     「没有内嵌生成信息」，把「我们读不到」讲成了「这张图本来就没有配方」（与事实相反）。
-     服务端在 png_meta 读失败时登记旁路状态，API 回带 metaError；这里据此换一句话。 */
-  /* 2026-11-08：空态从一行灰字（.row，与「大小 / 修改时间」同级）升格为 .mnote 黄框。
-     理由：这一句是「这张图没有配方」—— 属于**结论**而不是一条元信息，平铺在总览下面
-     会被当成普通字段略过；同一套 .mnote 已在「提示词读不出来的四种成因」里用熟，
-     颜色 / 左边线 / 圆角都走既有令牌，不新增视觉语言。读失败那条同步升级为红框（.bad），
-     保持「同样是读不到」看起来是同一类东西。 */
   if(!hasGenMeta(j)) h+= (j && j.metaError)
     ? '<div class="mnote bad"><b>元数据读取失败</b><span class="sub">'+esc(j.metaError)
       +' —— 文件可能正被其它程序占用，稍后可重试</span></div>'
     : '<div class="mnote"><b>这张图没有内嵌生成信息</b>'
       +'<span class="sub">提示词 / 模型 / 参数都不在文件里 —— 截图、二次导出或压缩转发会把它们剥掉</span></div>';
   meta.innerHTML=h;
+  meta.querySelectorAll("details.raw-json").forEach(det=>{
+    det.addEventListener("toggle", ()=>{
+      if(!det.open || det.dataset.fmt) return;
+      det.dataset.fmt="1";
+      const k=det.dataset.rawk, pre=det.querySelector("pre");
+      if(!pre || m[k]==null) return;
+      let pretty=m[k];
+      try{ pretty=JSON.stringify(JSON.parse(m[k]),null,2); }catch(_){}
+      pre.textContent=pretty;
+    });
+  });
   bindLoraLinks(meta, P);
-  /* 折叠按钮：状态写回全局记忆（切图沿用） */
   meta.querySelectorAll(".mfbtn").forEach(b=>b.onclick=()=>{
     const box=b.closest(".mfold"); if(!box) return;
     const on=box.classList.toggle("open"); META_FOLD=on;
     b.textContent=on?"收起":"展开";
-    /* 2026-11-07：缓存块是**按字符**折叠的（不靠 max-height），点开要把预览换成全文。
-       别的折叠块没有 data-full，这里取到 null 就跳过 —— 原行为一个字节都不变。 */
     const pre=box.querySelector("pre[data-full]");
     if(pre) pre.textContent = on ? pre.dataset.full : pre.dataset.prev;
   });
   $("#btnOpen").style.display=m.prompt?"":"none";
   $("#btnDlWF").style.display=m.prompt?"":"none";
-  // 「复制 prompt」复制的是解析后的正向提示词 → 没有它就别显示（避免给出会报错的死按钮）。
   const _pos=((P&&P.positive)||"").trim();
   $("#btnCopy").dataset.cp=_pos;
-  setIcoLabel($("#btnCopy"), "copy", "复制提示词");   /* 批次 B：图标槽从 ICO 取，取代旧的字符勾 */
-  /* 2026-10-31：显隐不再单看「有没有提示词」，还要看详情面板收没收起
-     （面板展开时右侧已有「复制正向提示词」）。mvLbSyncCopy 内部顺带重算顶栏收纳 ——
-     上面刚改过 #btnOpen / #btnDlWF 的 display，多算一次正好把「⋯」同步过来。 */
+  setIcoLabel($("#btnCopy"), "copy", "复制提示词");
   mvLbSyncCopy();
-  /* V14：两个复制入口都走 copyText，成功后由它给触发元素一次成功色微反馈 */
   meta.querySelectorAll("a.cp").forEach(a=>a.onclick=()=>copyText(a.dataset.cp, a));
-  meta.querySelectorAll(".cpv").forEach(el=>el.onclick=()=>copyText(el.dataset.cp, el));  // 参数逐项点击复制
+  meta.querySelectorAll(".cpv").forEach(el=>el.onclick=e=>{
+    if(e && e.altKey && !S.solo && typeof filterByMeta==="function"){
+      const rawVal = String(el.dataset.cp||"").trim();
+      if(el.classList.contains("lora-nm")){
+        const clean = rawVal.replace(/\s*\([^)]*\)\s*$/,"").trim();
+        if(clean){ closeLb(); filterByMeta("lora", clean); return; }
+      }else if(el.classList.contains("sp")){
+        if(rawVal){ closeLb(); filterByMeta("sampler", rawVal); return; }
+      }else if(el.classList.contains("st-model") || (el.closest(".mdl") && el.previousElementSibling && el.previousElementSibling.textContent==="模型")){
+        if(rawVal){ closeLb(); filterByMeta("model", rawVal); return; }
+      }
+    }
+    copyText(el.dataset.cp, el);
+  });
 }
 
 /* 皮肤分派：只在这一处决定「谁来画详情栏」。 */
@@ -1962,70 +1992,233 @@ function bindZoom(img){
   }
 }
 
-/* ---------------- 并排对比（批量模式下 2-4 张）---------------- */
+/* ---------------- 并排对比（批量模式下 2-4 张图片）+ 同步缩放 + 配方 Diff ---------------- */
+let cmpSync = true, cmpPaths = [], cmpZooms = [], cmpMetaSeq = 0;
+
+function _cmpLookupItem(p){
+  return (S.view||[]).find(x=>x&&x.path===p) || (S.items||[]).find(x=>x&&x.path===p) || {path:p, name:p.split(/[\\/]/).pop(), type:"image"};
+}
+function _cmpIsBlurred(p){
+  const it = _cmpLookupItem(p);
+  return typeof isNsfw==="function" && isNsfw(it) && NSFW_MODE!=="show" && !NSFW_REVEAL.has(p);
+}
+function _cmpClamp(st, el){
+  const r = el.getBoundingClientRect();
+  const baseW = r.width / (st.s || 1), baseH = r.height / (st.s || 1);
+  const maxX = Math.max(0, (st.s - 1) * baseW * 0.5 + 40);
+  const maxY = Math.max(0, (st.s - 1) * baseH * 0.5 + 40);
+  st.tx = Math.max(-maxX, Math.min(maxX, st.tx));
+  st.ty = Math.max(-maxY, Math.min(maxY, st.ty));
+}
 function bindCmpZoom(img){
-  const st={s:1,tx:0,ty:0};
-  const fitW=img.getBoundingClientRect().width||1;
-  const fit=img.naturalWidth? Math.max(1,img.naturalWidth/fitW):4;
-  const apply=()=>{ img.style.transform=`translate(${st.tx}px,${st.ty}px) scale(${st.s})`; };
-  img.onwheel=e=>{ e.preventDefault();
+  const st={s:1,tx:0,ty:0,img,fit:4};
+  const calcFit=()=>{
+    const r = img.parentElement ? img.parentElement.getBoundingClientRect() : img.getBoundingClientRect();
+    const w = r.width || 1;
+    st.fit = img.naturalWidth ? Math.max(1, img.naturalWidth / w) : 4;
+  };
+  calcFit();
+  const applyOne=(o)=>{ _cmpClamp(o, o.img); o.img.style.transform=`translate(${o.tx}px,${o.ty}px) scale(${o.s})`; };
+  const syncAll=()=>{
+    if(cmpSync){
+      for(const o of cmpZooms){ o.s=st.s; o.tx=st.tx; o.ty=st.ty; applyOne(o); }
+    }else{
+      applyOne(st);
+    }
+  };
+  cmpZooms.push(st);
+  img.onwheel=e=>{ e.preventDefault(); calcFit();
     const r=img.getBoundingClientRect();
     const dx=e.clientX-(r.left+r.width/2), dy=e.clientY-(r.top+r.height/2);
-    const ns=Math.min(Math.max(8,fit), Math.max(1, st.s*(e.deltaY<0?1.2:1/1.2)));
-    st.tx=dx*(1-ns/st.s)+st.tx*ns/st.s; st.ty=dy*(1-ns/st.s)+st.ty*ns/st.s; st.s=ns; apply(); };
+    const ns=Math.min(Math.max(8,st.fit), Math.max(1, st.s*(e.deltaY<0?1.2:1/1.2)));
+    st.tx=dx*(1-ns/st.s)+st.tx*ns/st.s; st.ty=dy*(1-ns/st.s)+st.ty*ns/st.s; st.s=ns; syncAll(); };
   let drag=null;
-  img.onmousedown=e=>{ if(st.s>1.001){ drag={x:e.clientX,y:e.clientY,tx:st.tx,ty:st.ty};
-    img.classList.add("grabbing"); e.preventDefault(); } };
-  _zoomDrags.set(img, {
-    move:e=>{ if(!drag) return;
-      st.tx=drag.tx+(e.clientX-drag.x); st.ty=drag.ty+(e.clientY-drag.y); apply(); },
-    up:()=>{ if(drag){ drag=null; img.classList.remove("grabbing"); } }
-  });
-  img.ondblclick=()=>{ st.s=st.s>1.05?1:fit; st.tx=0; st.ty=0; apply(); };
+  img.onpointerdown=e=>{ if(st.s>1.001){ drag={x:e.clientX,y:e.clientY,tx:st.tx,ty:st.ty};
+    img.classList.add("grabbing"); try{ img.setPointerCapture(e.pointerId); }catch(_){} e.preventDefault(); } };
+  img.onpointermove=e=>{ if(!drag) return;
+    st.tx=drag.tx+(e.clientX-drag.x); st.ty=drag.ty+(e.clientY-drag.y); syncAll(); };
+  img.onpointerup=img.onpointercancel=()=>{ if(drag){ drag=null; img.classList.remove("grabbing"); } };
+  img.ondblclick=()=>{ calcFit(); st.s=st.s>1.05?1:st.fit; st.tx=0; st.ty=0; syncAll(); };
 }
+
+function _cmpPromptDiffHtml(texts, idx){
+  const split = s => String(s||"").split(/[,，\n]+/).map(x=>x.trim()).filter(Boolean);
+  const lists = texts.map(split);
+  const sets = lists.map(a=>new Set(a.map(x=>x.toLowerCase())));
+  const mine = lists[idx];
+  if(!mine.length) return '<span class="cd-tok-same">—</span>';
+  const unique = [], shared = [];
+  for(const tok of mine){
+    const low = tok.toLowerCase();
+    const inAll = sets.every(s=>s.has(low));
+    if(inAll) shared.push(tok); else unique.push(tok);
+  }
+  const parts = unique.map(t=>'<span class="cd-tok-add">'+esc(t)+'</span>');
+  if(shared.length) parts.push('<span class="cd-tok-same">（另有 '+shared.length+' 个相同词条）</span>');
+  return parts.join("") || '<span class="cd-tok-same">完全一致</span>';
+}
+
+async function loadCmpDiff(paths){
+  const box = $("#cmpDiff"), btn = $("#cmpDiffBtn");
+  if(!box) return;
+  const seq = ++cmpMetaSeq;
+  box.innerHTML = '<div class="cd-sum">正在解析 '+paths.length+' 张图片的配方差异…</div>';
+  if(btn) btn.textContent = "配方对比";
+  const metas = await Promise.all(paths.map(p=>
+    api("/api/meta?p="+encodeURIComponent(p)).catch(()=>null)
+  ));
+  if(seq !== cmpMetaSeq || !$("#cmp").classList.contains("on")) return;
+  const parsed = metas.map(j => (j && j.parsed) || {});
+  const fields = [
+    ["模型", p => p.model || ""],
+    ["采样器", p => p.sampler || ""],
+    ["调度器", p => p.scheduler || ""],
+    ["步数", p => p.steps!=null ? String(p.steps) : ""],
+    ["CFG", p => p.cfg!=null ? String(p.cfg) : ""],
+    ["Seed", p => p.seed!=null ? String(p.seed) : ""],
+    ["Denoise", p => p.denoise!=null ? String(p.denoise) : ""],
+    ["Guidance", p => p.guidance!=null ? String(p.guidance) : ""],
+    ["尺寸", p => p.size_out || p.size || ""],
+    ["LoRA", p => (p.loras||[]).join("；")],
+    ["正向提示词", p => p.positive || "", true],
+    ["负向提示词", p => p.negative || "", true],
+  ];
+  const diffRows = [], sameNames = [];
+  for(const [label, fn, isPrompt] of fields){
+    const vals = parsed.map(fn);
+    if(vals.every(v=>!v)) continue;
+    const allSame = vals.every(v=>v===vals[0]);
+    if(allSame){ sameNames.push(label); continue; }
+    diffRows.push({label, vals, isPrompt});
+  }
+  if(btn) btn.textContent = diffRows.length ? `配方对比 (${diffRows.length} 项差异)` : "配方对比 (一致)";
+  if(!diffRows.length){
+    box.innerHTML = '<div class="cd-sum">'+(sameNames.length
+      ? `已对比 ${sameNames.length} 项生成参数，完全一致（${esc(sameNames.join(" / "))}）`
+      : '所选图片无内嵌生成参数可对比')+'</div>';
+    return;
+  }
+  let h = '<div class="cd-sum"><b>差异项：'+diffRows.length+'</b>'
+    +(sameNames.length ? ' · 相同项（已折叠）：'+esc(sameNames.join(" / ")) : '')+'</div>';
+  h += '<table class="cd-tbl"><thead><tr><th class="cd-k">参数</th>'
+    + paths.map((p,i)=>'<th>#'+(i+1)+' '+esc(p.split(/[\\/]/).pop())+'</th>').join("")
+    + '</tr></thead><tbody>';
+  for(const row of diffRows){
+    h += '<tr class="cd-diff"><th class="cd-k">'+esc(row.label)+'</th>';
+    for(let i=0;i<row.vals.length;i++){
+      if(row.isPrompt) h += '<td>'+_cmpPromptDiffHtml(row.vals, i)+'</td>';
+      else h += '<td>'+esc(row.vals[i] || "—")+'</td>';
+    }
+    h += '</tr>';
+  }
+  h += '</tbody></table>';
+  box.innerHTML = h;
+}
+
 function openCmp(){
-  const paths=[...batchSel];
-  if(paths.length<2||paths.length>4){ toast("并排对比需选中 2-4 张（当前 "+paths.length+" 张）","err"); return; }
+  const rawPaths=[...batchSel];
+  const paths = rawPaths.filter(p => _cmpLookupItem(p).type === "image");
+  if(paths.length !== rawPaths.length) toast("对比模式仅支持图片，已自动跳过视频");
+  if(paths.length<2||paths.length>4){ toast("并排对比需选中 2-4 张图片（当前 "+paths.length+" 张）","err"); return; }
+  cmpPaths = paths;
+  cmpZooms = [];
   exitWipe();                                   // 若残留滑块模式，先复位回并排
   const g=$("#cmpGrid"); g.innerHTML="";
-  $("#cmpN").textContent=`对比 ${paths.length} 张 · 每格：滚轮缩放 / 拖拽 / 双击 100%↔适应`;
+  $("#cmpN").textContent=`对比 ${paths.length} 张 · 滚轮缩放 / 拖拽 / 双击 100%↔适应`;
   g.style.gridTemplateColumns = paths.length===3 ? "repeat(3,1fr)" : "repeat(2,1fr)";
   for(const p of paths){
-    const cell=document.createElement("div"); cell.className="cp";
+    const it = _cmpLookupItem(p);
+    const cell=document.createElement("div"); cell.className="cp"; cell.dataset.p=p;
+    if(_cmpIsBlurred(p)) cell.classList.add("cmp-nsfw");
     const im=new Image(); im.src=fileURL(p);   // 带版本号：刚被替换过的图不拿旧缓存
     im.onload=()=>bindCmpZoom(im);
+    im.onerror=()=>{ cap.textContent=(p.split(/[\\/]/).pop()||"")+"（加载失败）"; };
+    const acts=document.createElement("div"); acts.className="cp-acts";
+    if(cell.classList.contains("cmp-nsfw")){
+      const eb=document.createElement("button"); eb.type="button"; eb.className="cp-act";
+      eb.textContent="揭开"; eb.onclick=e=>{ e.stopPropagation();
+        const rev=cell.classList.toggle("cmp-nsfw");
+        eb.textContent=rev?"揭开":"遮挡";
+      };
+      acts.appendChild(eb);
+    }
+    const fb=document.createElement("button"); fb.type="button"; fb.className="cp-act"+(it.fav?" on":"");
+    fb.textContent=it.fav?"★ 已收藏":"☆ 收藏";
+    fb.onclick=async e=>{ e.stopPropagation();
+      if(typeof toggleFav==="function"){
+        await toggleFav(it, fb);
+        fb.classList.toggle("on", !!it.fav);
+        fb.textContent=it.fav?"★ 已收藏":"☆ 收藏";
+      }
+    };
+    acts.appendChild(fb);
+    const db=document.createElement("button"); db.type="button"; db.className="cp-act del";
+    db.textContent="删图";
+    db.onclick=e=>{ e.stopPropagation();
+      if(typeof confirmDelete==="function"){
+        confirmDelete(it, ()=>{
+          batchSel.delete(p);
+          if(typeof updateBatchBar==="function") updateBatchBar();
+          const left = cmpPaths.filter(x=>x!==p);
+          if(left.length>=2){ openCmp(); } else { closeCmp(); }
+        });
+      }
+    };
+    acts.appendChild(db);
     const cap=document.createElement("div"); cap.className="cpc";
     cap.textContent=p.split(/[\\/]/).pop();
-    cell.append(im,cap); g.appendChild(cell);
+    cell.append(im,acts,cap); g.appendChild(cell);
   }
-  $("#cmpWipe").style.display = paths.length===2 ? "" : "none";   // 恰好 2 张才提供滑块模式
+  $("#cmpWipe").style.display = paths.length===2 ? "" : "none";
+  if($("#cmpSwap")) $("#cmpSwap").style.display = "none";
+  if($("#cmpSync")){ $("#cmpSync").style.display = ""; $("#cmpSync").classList.toggle("on", cmpSync); $("#cmpSync").setAttribute("aria-pressed", String(cmpSync)); }
+  if($("#cmpDiff")){ $("#cmpDiff").hidden = true; }
+  if($("#cmpDiffBtn")){ $("#cmpDiffBtn").classList.remove("on"); $("#cmpDiffBtn").setAttribute("aria-pressed","false"); }
   if(!$("#cmp").classList.contains("on")){
     cmpFocusBack=(document.activeElement && document.activeElement!==document.body)
       ? document.activeElement : null;
   }
   $("#cmp").classList.add("on");
+  loadCmpDiff(paths);
   { const x=$("#cmpExit"); if(x && !document.getElementById("cmp").contains(document.activeElement)) x.focus(); }
 }
 let cmpFocusBack=null;   // G2·V16③：对比层的触发点
-function closeCmp(){ exitWipe(); $("#cmp").classList.remove("on"); $("#cmpGrid").innerHTML="";
-  /* 2026-11-05 P2：对比层里的 img 注册过拖拽处理器（`_zoomDrags`），closeCmp 把 DOM
-     清掉后这些 img 已断连，但 Map 仍持有它们直到下一次 mousemove 才被 `_dispatchDrags`
-     顺手删。这里显式清一遍，别把已断连的元素留在闭包表里。 */
+function closeCmp(){
+  cmpMetaSeq++;
+  exitWipe();
+  $("#cmp").classList.remove("on");
+  const g=$("#cmpGrid");
+  if(g){
+    for(const im of g.querySelectorAll("img")){ im.removeAttribute("src"); }
+    g.innerHTML="";
+  }
+  cmpZooms = []; cmpPaths = [];
+  if($("#cmpDiff")) $("#cmpDiff").hidden = true;
   for(const img of [..._zoomDrags.keys()]) if(!img.isConnected) _zoomDrags.delete(img);
-  if(window.mvSyncInert) window.mvSyncInert();             // 先解冻再归还（同 #lb）
+  if(window.mvSyncInert) window.mvSyncInert();
   if(cmpFocusBack && cmpFocusBack.isConnected && cmpFocusBack.focus) cmpFocusBack.focus();
-  cmpFocusBack=null; }
+  cmpFocusBack=null;
+}
 
-/* ---------------- 滑块擦除对比（2 张图重叠，拖分隔线看细节差异） ---------------- */
+if($("#cmpSync")) $("#cmpSync").onclick=()=>{
+  cmpSync = !cmpSync;
+  $("#cmpSync").classList.toggle("on", cmpSync);
+  $("#cmpSync").setAttribute("aria-pressed", String(cmpSync));
+};
+if($("#cmpDiffBtn")) $("#cmpDiffBtn").onclick=()=>{
+  const box=$("#cmpDiff"); if(!box) return;
+  const open = box.hidden;
+  box.hidden = !open;
+  $("#cmpDiffBtn").classList.toggle("on", open);
+  $("#cmpDiffBtn").setAttribute("aria-pressed", String(open));
+};
+
+/* ---------------- 滑块擦除对比（2 张图重叠，支持鼠标 + 触屏 + A⇄B 互换） ---------------- */
 const wipe={a:null,b:null,x:50,z:{s:1,tx:0,ty:0,fit:4},hDrag:false};
 function applyWipe(){
   const t=`translate(${wipe.z.tx}px,${wipe.z.ty}px) scale(${wipe.z.s})`;
   $("#wipeA").style.transform=t;
   $("#wipeB").style.transform=t;
-  /* 裁切写在**不参与 transform** 的 #wipeBClip 上，不写在被 scale 的 #wipeB 上：
-     clip-path 按元素本地坐标裁、裁完再整体过 transform ⇒ 挂在图片上时那条裁切边会随
-     缩放一起平移放大，和按 stage 百分比定死的 #wipeHandle 错位（用户 2026-10-09 报的
-     「放大后滑块和画面里的分割线对不上」）。下移到裁切层后两者共用 stage 宽这个基宽，恒重合。 */
   $("#wipeBClip").style.clipPath=`inset(0 0 0 ${wipe.x}%)`;   // B 只露出分隔线右侧
   $("#wipeHandle").style.left=wipe.x+"%";
 }
@@ -2034,12 +2227,16 @@ function wipeFit(){
   if(A.naturalWidth) wipe.z.fit=Math.max(1,A.naturalWidth/w);
 }
 function openWipe(pa, pb){
-  const A=$("#wipeA"), B=$("#wipeB");
+  const A=$("#wipeA"), B=$("#wipeB"), stg=$("#wipeStage");
   $("#cmpGrid").style.display="none";
   $("#wipeWrap").classList.add("on");
   setIcoLabel($("#cmpWipe"), "gridTable", "并排模式");
+  if($("#cmpSwap")) $("#cmpSwap").style.display="";
+  if($("#cmpSync")) $("#cmpSync").style.display="none";
   wipe.a=pa; wipe.b=pb; wipe.x=50; wipe.z={s:1,tx:0,ty:0,fit:4};
   A.classList.add("draggable"); B.classList.add("draggable");
+  stg.classList.toggle("cmp-nsfw-a", _cmpIsBlurred(pa));
+  stg.classList.toggle("cmp-nsfw-b", _cmpIsBlurred(pb));
   A.src=fileURL(pa);
   B.src=fileURL(pb);
   A.onload=B.onload=()=>{ wipeFit(); if(wipe.z.s<=1.001) applyWipe(); };
@@ -2051,35 +2248,46 @@ function openWipe(pa, pb){
 function exitWipe(){
   if(!wipe.a) return;
   wipe.a=wipe.b=null; wipe.hDrag=false;
-  const A=$("#wipeA"), B=$("#wipeB");
+  const A=$("#wipeA"), B=$("#wipeB"), stg=$("#wipeStage");
   A.removeAttribute("src"); B.removeAttribute("src");   // 释放原图请求/内存
   A.style.transform=""; B.style.transform="";
+  stg.classList.remove("cmp-nsfw-a","cmp-nsfw-b");
   $("#wipeBClip").style.clipPath="";                    // 裁切层也要复位，否则残留一条裁切窗口
   A.classList.remove("draggable","grabbing"); B.classList.remove("draggable","grabbing");
   $("#cmpGrid").style.display="";
   $("#wipeWrap").classList.remove("on");
+  if($("#cmpSwap")) $("#cmpSwap").style.display="none";
+  if($("#cmpSync")) $("#cmpSync").style.display="";
   setIcoLabel($("#cmpWipe"), "swap", "滑块模式");
 }
+if($("#cmpSwap")) $("#cmpSwap").onclick=()=>{
+  if(!wipe.a || !wipe.b) return;
+  openWipe(wipe.b, wipe.a);
+};
 $("#cmpWipe").onclick=()=>{
   if(wipe.a){                                   // 滑块 → 并排
     exitWipe();
-    $("#cmpN").textContent=`对比 ${[...batchSel].length} 张 · 每格：滚轮缩放 / 拖拽 / 双击 100%↔适应`;
+    $("#cmpN").textContent=`对比 ${cmpPaths.length} 张 · 滚轮缩放 / 拖拽 / 双击 100%↔适应`;
     return;
   }
-  const paths=[...batchSel];
-  if(paths.length!==2){ toast("滑块对比需要正好选中 2 张","err"); return; }
-  openWipe(paths[0], paths[1]);
+  if(cmpPaths.length!==2){ toast("滑块对比需要正好选中 2 张图片","err"); return; }
+  openWipe(cmpPaths[0], cmpPaths[1]);
 };
 
 const wStage=$("#wipeStage");
-$("#wipeHandle").onmousedown=e=>{ wipe.hDrag=true; e.preventDefault(); e.stopPropagation(); };
-window.addEventListener("mousemove",e=>{          // 拖分隔线（handle 之外继续跟随）
+$("#wipeHandle").onpointerdown=e=>{
+  wipe.hDrag=true;
+  try{ $("#wipeHandle").setPointerCapture(e.pointerId); }catch(_){}
+  e.preventDefault(); e.stopPropagation();
+};
+window.addEventListener("pointermove",e=>{          // 鼠标与触屏共用拖动分隔线
   if(!wipe.hDrag) return;
   const r=wStage.getBoundingClientRect();
   wipe.x=Math.max(0, Math.min(100, (e.clientX-r.left)/r.width*100));
   applyWipe();
 });
-window.addEventListener("mouseup",()=>wipe.hDrag=false);
+window.addEventListener("pointerup",()=>wipe.hDrag=false);
+window.addEventListener("pointercancel",()=>wipe.hDrag=false);
 wStage.onwheel=e=>{
   if(!wipe.a) return;
   e.preventDefault();
@@ -2089,22 +2297,25 @@ wStage.onwheel=e=>{
   z.tx=dx*(1-ns/z.s)+z.tx*ns/z.s; z.ty=dy*(1-ns/z.s)+z.ty*ns/z.s; z.s=ns;
   applyWipe();
 };
-let wDrag=null;                                    // 放大后拖拽平移（两图同步）
+let wDrag=null;                                    // 放大后拖拽平移（两图同步，支持鼠标+触屏）
 for(const im of [$("#wipeA"), $("#wipeB")]){
-  im.onmousedown=e=>{
+  im.onpointerdown=e=>{
     if(!wipe.a || wipe.z.s<=1.001) return;
     wDrag={x:e.clientX,y:e.clientY,tx:wipe.z.tx,ty:wipe.z.ty};
     $("#wipeA").classList.add("grabbing"); $("#wipeB").classList.add("grabbing");
+    try{ im.setPointerCapture(e.pointerId); }catch(_){}
     e.preventDefault();
   };
-}
-_zoomDrags.set(wStage,{                           // 复用共享拖拽调度，断连自动清理
-  move:e=>{ if(!wDrag) return;
+  im.onpointermove=e=>{
+    if(!wDrag) return;
     wipe.z.tx=wDrag.tx+(e.clientX-wDrag.x); wipe.z.ty=wDrag.ty+(e.clientY-wDrag.y);
-    applyWipe(); },
-  up:()=>{ if(!wDrag) return; wDrag=null;
-    $("#wipeA").classList.remove("grabbing"); $("#wipeB").classList.remove("grabbing"); }
-});
+    applyWipe();
+  };
+  im.onpointerup=im.onpointercancel=()=>{
+    if(!wDrag) return; wDrag=null;
+    $("#wipeA").classList.remove("grabbing"); $("#wipeB").classList.remove("grabbing");
+  };
+}
 wStage.ondblclick=()=>{
   if(!wipe.a) return;
   if(wipe.z.s>1.05) wipe.z={s:1,tx:0,ty:0,fit:wipe.z.fit};

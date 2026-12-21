@@ -7,12 +7,14 @@ from pathlib import Path
 import secrets
 import shutil
 import stat
+import sys
 import tempfile
 import time
 
 from root_migration import TABLES
 
 CRITICAL = ("settings.json", *TABLES)
+CANCELED_EXIT_CODE = 42
 
 
 def _digest(path):
@@ -105,7 +107,11 @@ def select(flag, configured, default, ask=_ask):
     if answer == 7 and available:
         write_flag(flag, dict(cfg, selected_for=str(flag.parent)))
         return configured
-    raise SystemExit("已取消便携目录选择，原数据未改动")
+    try:
+        sys.stderr.write("已取消便携目录选择，原数据未改动\n")
+    except Exception:
+        pass
+    raise SystemExit(CANCELED_EXIT_CODE)
 
 
 def _regular(path):

@@ -79,7 +79,11 @@ function updateBatchBar(){
   $("#bDel").disabled=busy||!n;
   $("#bExp").disabled=busy||!n;
   $("#bTag").disabled=busy;
-  $("#bCmp").disabled=busy||!(n>=2&&n<=4);   // 对比仅 2-4 张可用
+  const imgSelCount = [...batchSel].filter(p=>{
+    const it = (S.view||[]).find(x=>x&&x.path===p) || (S.items||[]).find(x=>x&&x.path===p);
+    return !it || it.type==="image";
+  }).length;
+  $("#bCmp").disabled=busy||!(imgSelCount>=2&&imgSelCount<=4);   // 对比仅 2-4 张图片可用
 }
 grid.addEventListener("contextmenu",e=>{
   if(e.target.closest(".card")) return;                // 卡片上的右键留给收藏菜单

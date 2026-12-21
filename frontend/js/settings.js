@@ -955,8 +955,32 @@ function navFold(closing){
   /* 起点一律取「当前视觉位置」：动画中途反向时 rect 已含没走完的位移，这样能无缝续上。 */
   const lOld=l.getBoundingClientRect().left;
   const tOld=t.getBoundingClientRect().left;
-  const olds=(g && g.children.length)
-    ? Array.prototype.map.call(g.children,el=>el.getBoundingClientRect()) : [];
+  const lim = window.innerHeight + 200;
+  const olds = [];
+  if(g && g.children.length){
+    /* 避免对 10k 张离屏卡片调用 getBoundingClientRect 击穿 content-visibility:auto：
+       用二分跳过远在视口上方的卡片，碰到远在视口下方的卡片即停，仅测视口附近可见项。 */
+    const kids = g.children;
+    const gw = document.getElementById("gridwrap");
+    const st = gw ? gw.scrollTop : 0;
+    const vh = gw ? gw.clientHeight : window.innerHeight;
+    let lo = 0, hi = kids.length;
+    if(kids.length > 160 && !document.body.classList.contains("jf")){
+      while(lo < hi){
+        const mid = (lo + hi) >> 1;
+        if((kids[mid].offsetTop || 0) + (kids[mid].offsetHeight || 0) < st - 300) lo = mid + 1;
+        else hi = mid;
+      }
+    }
+    olds.length = kids.length;
+    for(let i = Math.max(0, lo - 12); i < kids.length; i++){
+      const el = kids[i];
+      if(kids.length > 160 && !document.body.classList.contains("jf") && (el.offsetTop || 0) > st + vh + 300) break;
+      const r = el.getBoundingClientRect();
+      olds[i] = r;
+      if(r.top > lim && !document.body.classList.contains("jf")) break;
+    }
+  }
   _navStop();
   t.innerHTML=ico(closing?"chevronRight":"chevronLeft");
   /* 当帧提交布局（这一次重排）：侧栏/把手/网格位置全部到位，再用 transform 补偿回原处放开。
@@ -1724,13 +1748,18 @@ function syncCardMark(path, state){
    此前 loadStats 对每个已标记路径各扫一遍网格 = O(标记数 × 卡片数)，索引构建期每 2 秒一次。 */
 function syncAllCardMarks(){
   const g=$("#grid"); if(!g) return;
-  for(const el of g.querySelectorAll("[data-p]")) syncCardMarkEl(el, MARK_MAP[el.dataset.p]);
+  let viewMap = null;
+  if(LIST_VIEW){
+    viewMap = new Map();
+    for(const x of (S.view || [])) if(x && x.path) viewMap.set(x.path, x);
+  }
+  for(const el of g.querySelectorAll("[data-p]")) syncCardMarkEl(el, MARK_MAP[el.dataset.p], viewMap);
 }
-function syncCardMarkEl(el, state){
+function syncCardMarkEl(el, state, viewMap){
   const path=el.dataset.p;
   if(LIST_VIEW){
     const cell=el.querySelector(".lv-tags"); if(!cell) return;
-    const it=(S.view||[]).find(x=>x.path===path);
+    const it = viewMap ? viewMap.get(path) : (S.view||[]).find(x=>x.path===path);
     fillLvTags(cell, it||{path, tags:[]});   // V4：标记走图标，不再回写 ⚑ 字符
     return;
   }
@@ -1770,7 +1799,11 @@ function buildFilm(){
   const film=$("#lbFilm"); if(!film) return;
   if(!lb.classList.contains("on")) return;
   const idx=curIdx(), v=curList();
-  if(S.solo && v.length<2){ film.innerHTML=""; return; } if(idx<0||!v) return;
+  if(S.solo && v.length<2){
+    if(typeof mvReleaseVideos==="function") mvReleaseVideos(film);
+    film.innerHTML=""; return;
+  }
+  if(idx<0||!v) return;
   const start=Math.max(0,idx-8), end=Math.min(v.length,idx+12);
   let h='<div class="fsp"></div>';
   for(let i=start;i<end;i++){
@@ -1798,6 +1831,7 @@ function buildFilm(){
     h+='<div class="f'+(i===idx?" on":"")+nsfwCls+revCls+'" data-i="'+i+'" data-p="'+esc(it.path)+'" data-tip="'+esc(it.name)+'">'+med+'</div>';
   }
   h+='<div class="fsp"></div>';
+  if(typeof mvReleaseVideos==="function") mvReleaseVideos(film);
   film.innerHTML=h;
   film.querySelectorAll(".f").forEach(el=>el.onclick=()=>{ const n=+el.dataset.i; if(!isNaN(n)) openLb(n, !!S.solo); });
   centerFilmOn();
@@ -1861,20 +1895,11 @@ window.addEventListener("pageshow", ()=>{
 /* 9. 包装 openLb:打开大图时刷新维度 + 胶片条 + 详情面板默认开 */
 const _openLbOrig=window.openLb;
 window.openLb=function(i, solo){     // ⚠️ 第二个参数必须透传：丢了它单图会被当库内条目打开
-  /* 2026-11-15：只在**大图原本关着**（= 真正的一次打开）时才把详情面板撑开。
-     原先每次调用都无条件 toggleSide(false)，而翻页（←/→、点胶片条）也走 openLb
-     ⇒ 用户嫌挤按 P 收起面板，按 → 看下一张时它又滑出来，再收再翻再出来，
-     明确的「收起」意图被每一次翻页覆盖。首次打开仍保持「默认展开」不变。 */
-  if(!lb.classList.contains("on")) toggleSide(false);
+  /* 宽屏首次打开默认展开详情栏；≤620px 窄屏（手机）底部抽屉会盖住 58% 画面，首次打开默认收起。 */
+  if(!lb.classList.contains("on")) toggleSide(window.innerWidth <= 620);
   const dim=$("#lbDim");
   if(dim) dim.textContent="";        // 先清掉上一张的尺寸：加载期间宁可空着，也别张冠李戴
   const r=_openLbOrig(i, solo), session=lbSession;
-  /* 2026-11-15：#lbDim（文件名后面的分辨率位）此前**永远是空的** ——
-     原代码在 `_openLbOrig()` 返回的那一刻同步去读 `S.curMeta`，而 openLb 在第一个
-     `await` 之前就已把 `S.curMeta` 置成 null（viewer.js:750 的神骨架占位），
-     真正赋值要等 /api/meta 回来（:754）⇒ 同步读到的必然是 null。
-     改成等 promise 落定后再填，落定后再核一次会话，避免快速翻页时把 A 的尺寸贴到 B 上
-     （与 openLb 内部丢弃迟到响应用的是同一个判据）。 */
   if(r && typeof r.then==="function"){
     r.then(()=>{
       const d=$("#lbDim"); if(!d) return;
@@ -1883,18 +1908,24 @@ window.openLb=function(i, solo){     // ⚠️ 第二个参数必须透传：丢
       d.textContent=ih||"";
     }).catch(()=>{});
   }
+  /* 同步 _prevIdx：避免 _lightTick 在 350ms 后对同一张图再重建一次胶片条 */
+  _prevIdx = curIdx();
   setTimeout(()=>{
     if(!lbItem(session)) return;
+    _prevIdx = curIdx();
     buildFilm();
-    if(!S.solo) prepCardTags();
   },120);
   return r;
 };
-/* 关大图时清胶片 */
+/* 关大图时清胶片（先释放 <video> 连接避免占满连接池） */
 const _closeLbOrig=window.closeLb;
 window.closeLb=function(){
   const r=_closeLbOrig();
-  const film=$("#lbFilm"); if(film) film.innerHTML="";
+  const film=$("#lbFilm");
+  if(film){
+    if(typeof mvReleaseVideos==="function") mvReleaseVideos(film);
+    film.innerHTML="";
+  }
   return r;
 };
 
@@ -1953,7 +1984,7 @@ window.closeLb=function(){
     const b=panel.querySelector(".set-body"); if(b) b.scrollTop=0;
     if(name==="data") syncSysinfo();   // 切到数据页即取一次真值（F26：进度/占用/缓存）
     if(name==="nsfw") nsfwLoadStatus(); // 切到内容安全页取一次真值（引擎/档位/阈值/进度）
-    if(name==="behave") loadHiddenDirs();  // 2026-11-08：隐藏名单的真值只在服务端
+    if(name==="behave"){ loadHiddenDirs(); loadExcludeRules(); }  // 隐藏目录与文件忽略规则的真值只在服务端
   }
   for(const t of tabs) t.onclick=()=>showTab(t.dataset.tab);
 
@@ -1984,6 +2015,10 @@ window.closeLb=function(){
      不在打开抽屉时预拉：绝大多数会话不会看这一块。切到「行为」页再拉。
      ⚠️ 隐藏是**服务端**行为 —— 索引 / 搜索 / 统计 / 查重一起跳过。所以「恢复」之后
         必须重扫（后端已做），前端这边只要把列表与数字重取一次。 */
+  let _hidCount=0, _excCount=0;
+  function _syncHideBadge(){
+    const rhb=$("#recHideBtn"); if(rhb) rhb.dataset.on = (_hidCount || _excCount) ? "1" : "0";
+  }
   async function loadHiddenDirs(){
     const box=$("#hidList"); if(!box) return;
     let j=null;
@@ -1995,7 +2030,7 @@ window.closeLb=function(){
     const dirs=Array.isArray(j.dirs)?j.dirs:[];
     const rootTxt=j.root||"";
     /* 左栏那个入口顺手点亮/熄灭：名单非空时用户得能一眼看出「有东西被藏起来了」 */
-    const rhb=$("#recHideBtn"); if(rhb) rhb.dataset.on = dirs.length ? "1" : "0";
+    _hidCount=dirs.length; _syncHideBadge();
     const hc=$("#hidClear"); if(hc) hc.disabled = !dirs.length;
     box.innerHTML="";
     if(!dirs.length){
@@ -2043,6 +2078,82 @@ window.closeLb=function(){
     }catch(e){ toastErr("恢复失败", String((e&&e.message)||e)); }
     hc.disabled=false;
   };
+
+  /* ---- 忽略文件/中间产物规则（glob，按根目录保存）---- */
+  async function _postExclude(payload, okMsg){
+    try{
+      const r=await api("/api/exclude",{method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify(payload)});
+      if(r && r.ok && !r.error){
+        if(okMsg) toast(okMsg,"ok");
+        if(r.changed) refreshAfterHiddenChange();
+        await loadExcludeRules();
+        return true;
+      }
+      toastErr("更新忽略规则失败",(r&&(r.reason||r.error))||"服务端未返回原因");
+    }catch(e){ toastErr("更新忽略规则失败", String((e&&e.message)||e)); }
+    return false;
+  }
+  async function loadExcludeRules(){
+    const box=$("#excList"), pbox=$("#excPresets"); if(!box) return;
+    let j=null;
+    try{ j=await api("/api/exclude"); }catch(e){ j={error:String((e&&e.message)||e)}; }
+    if(!j || j.error){
+      box.innerHTML='<div class="set-row"><span>规则读取失败</span><b></b></div>';
+      return;
+    }
+    const rules=Array.isArray(j.rules)?j.rules:[];
+    const presets=Array.isArray(j.presets)?j.presets:[];
+    _excCount=rules.length; _syncHideBadge();
+    const ec=$("#excClear"); if(ec) ec.disabled = !rules.length;
+    if(pbox){
+      pbox.innerHTML="";
+      for(const pr of presets){
+        const b=document.createElement("button");
+        b.type="button"; b.className="exc-pre"+(pr.on?" on":"");
+        b.setAttribute("aria-pressed", String(!!pr.on));
+        b.setAttribute("data-tip", pr.desc||"");
+        b.textContent=(pr.on?"✓ ":"+ ")+pr.label;
+        b.onclick=async()=>{
+          b.disabled=true;
+          await _postExclude({op:"preset", id:pr.id, on:!pr.on},
+            pr.on ? ("已关闭预设："+pr.label) : ("已启用预设："+pr.label));
+          b.disabled=false;
+        };
+        pbox.appendChild(b);
+      }
+    }
+    box.innerHTML="";
+    if(!rules.length){
+      const row=document.createElement("div"); row.className="set-row";
+      const sp=document.createElement("span"); sp.textContent="未设置文件忽略规则";
+      row.appendChild(sp); row.appendChild(document.createElement("b"));
+      box.appendChild(row); return;
+    }
+    for(const pat of rules){
+      const row=document.createElement("div"); row.className="set-row";
+      const sp=document.createElement("span"); sp.textContent=pat; sp.setAttribute("data-tip", pat);
+      const b=document.createElement("b");
+      const btn=document.createElement("button");
+      btn.className="sm"; btn.type="button"; btn.textContent="移除";
+      btn.onclick=async()=>{ btn.disabled=true; await _postExclude({op:"remove", pattern:pat}, "已移除忽略规则"); };
+      b.appendChild(btn); row.appendChild(sp); row.appendChild(b);
+      box.appendChild(row);
+    }
+  }
+  window.loadExcludeRules=loadExcludeRules;
+  const eInp=$("#excInp"), eAdd=$("#excAdd"), eClr=$("#excClear");
+  const submitExc=async()=>{
+    if(!eInp) return;
+    const pat=eInp.value.trim(); if(!pat) return;
+    if(eAdd) eAdd.disabled=true;
+    const ok=await _postExclude({op:"add", pattern:pat}, "已添加忽略规则："+pat);
+    if(ok) eInp.value="";
+    if(eAdd) eAdd.disabled=false;
+  };
+  if(eAdd) eAdd.onclick=submitExc;
+  if(eInp) eInp.onkeydown=e=>{ if(e.key==="Enter"){ e.preventDefault(); submitExc(); } };
+  if(eClr) eClr.onclick=async()=>{ eClr.disabled=true; await _postExclude({op:"clear"}, "已清空全部忽略规则"); eClr.disabled=false; };
 
   /* 最近使用：清空（单条移除在网格右键菜单里，见 removeRecent） */
   const rc=$("#recentClear");
@@ -2723,6 +2834,11 @@ window.closeLb=function(){
       [["P"],          "详情面板"],
       [["F"],          "底部预览栏"],
       [["T"],          "聚焦标签输入"],
+      [["S"],          "收藏 / 取消收藏"],
+      [["C"],          "复制正向提示词"],
+      [["Z"],          "图片 100% ⇄ 适应窗口"],
+      [["1","4"],      "快速标记（待处理/待发布/待比较/待删除，0 清除）"],
+      [["Alt+点"],     "详情栏点模型 / 采样器 / LoRA 直接按该项筛图"],
       [["Del"],        "删除当前图"],
       /* 2026-11-09：像素快查。手势没有任何可见痕迹，这条是最后的兜底说明 ——
          左下角还有一颗常驻按钮（点一下即可，不必按键）。 */
@@ -3012,9 +3128,15 @@ window.closeLb=function(){
   let nsfwFails = 0;
   let nsfwScanning = false;
   let nsfwWasBuilding = false;
+  let nsfwInFlight = false;
+  let nsfwGen = 0;
   async function nsfwLoadStatus(quiet){
+    if(quiet && (nsfwInFlight || document.hidden)) return null;
+    const myGen = ++nsfwGen;
+    nsfwInFlight = true;
     try{
       const j = await api("/api/nsfw/status");
+      if(myGen !== nsfwGen) return null;
       nsfwFails = 0;
       const justFinished = nsfwWasBuilding && !j.building;   // 扫描刚结束的那一拍
       nsfwScanning = !!j.building;
@@ -3027,21 +3149,19 @@ window.closeLb=function(){
       if(justFinished) nsfwReloadAfterScan();
       return j;
     }catch(e){
+      if(myGen !== nsfwGen) return null;
       nsfwFails++;
       if(nsfwScanning && nsfwFails < 12){
         if(!pollTimer) pollTimer = setInterval(()=>{ nsfwLoadStatus(true); }, 800);
         return null;                      // 扫描还在跑：这次没拿到就下一拍再拿
       }
-      /* F3-P2-1（2026-10-19）：失败计数越过上限后，`pollTimer` 还在跑 —— 上面那两处
-         `if(!pollTimer) pollTimer=setInterval(...)` 已经把它挂上，而本分支原来**没有
-         clearInterval**，且每个 tick 都带 quiet=true（不再弹 toast）⇒ 这条 800ms 轮询
-         再无任何出口，直到某次请求成功或页面重载。表现为「扫描早结束了，界面还在
-         每 0.8 秒发一次请求 + 重绘」。 */
       if(pollTimer){ clearInterval(pollTimer); pollTimer = null; }
       NSFW_INFO = null;
       syncStatusUI(); syncProgUI();
       if(!quiet) toast("内容安全状态读取失败：" + (e.message || e), "err");
       return null;
+    }finally{
+      nsfwInFlight = false;
     }
   }
   window.nsfwLoadStatus = nsfwLoadStatus;
@@ -3103,6 +3223,7 @@ window.closeLb=function(){
           headers:{"Content-Type":"application/json"},
           body:JSON.stringify({nsfw_threshold:v})});
         if(r && r.ok){
+          nsfwGen++;
           NSFW_INFO = Object.assign({}, NSFW_INFO || {}, {threshold:r.nsfw_threshold});
           const tv = $("#nsfwThrVal"); if(tv) tv.textContent = r.nsfw_threshold.toFixed(2);
           toast("阈值 " + r.nsfw_threshold.toFixed(2) + " 已生效（无需重新检测）");
@@ -3121,6 +3242,7 @@ window.closeLb=function(){
       const r = await api("/api/prefs", {method:"POST",
         headers:{"Content-Type":"application/json"}, body:JSON.stringify({nsfw_model:id})});
       if(r && r.ok){
+        nsfwGen++;
         NSFW_INFO = Object.assign({}, NSFW_INFO || {}, {model:id});
         toast("已切换到 " + id + " 档，需要重新检测");
         nsfwRunScan(true);
@@ -3252,28 +3374,47 @@ window.closeLb=function(){
   const btn=document.getElementById("lanTgl");
   if(!btn) return;
   const $=id=>document.getElementById(id);
-  let busy=false, codeLeft=0, codeTimer=null;
+  let busy=false, codeLeft=0, codeTimer=null, codeLoading=false;
 
   function stopTimer(){ if(codeTimer){ clearInterval(codeTimer); codeTimer=null; } }
+  function panelVisible(){
+    const mask = $("setMask");
+    if(!mask || !mask.classList) return true;   // 兼容无完整 DOM 的单测桩
+    return mask.classList.contains("on") && !document.hidden;
+  }
 
-  function paintLeft(){
+  function paintLeft(allowReload){
     const el=$("lanCodeLeft");
     const s=Math.max(0, codeLeft|0);
     if(el) el.textContent = Math.floor(s/60)+":"+String(s%60).padStart(2,"0");
-    if(s<=0){ stopTimer(); loadCode(false); }
+    if(s<=0){
+      stopTimer();
+      if(allowReload && panelVisible()) loadCode(false);
+    }
   }
 
   async function loadCode(rotate){
-    if(!$("lanCode")) return;
-    const j = rotate
-      ? await api("/api/lan/code",{method:"POST"}).catch(()=>null)
-      : await api("/api/lan/code").catch(()=>null);
-    if(!j || j.error || !j.code) return;          // 远程访问等情况下静默（面板已隐藏）
-    $("lanCode").textContent = j.code;
-    codeLeft = Number(j.left)||0;
-    stopTimer();
-    paintLeft();
-    codeTimer = setInterval(()=>{ codeLeft--; paintLeft(); }, 1000);
+    if(!$("lanCode") || codeLoading) return;
+    codeLoading = true;
+    try{
+      const j = rotate
+        ? await api("/api/lan/code",{method:"POST"}).catch(()=>null)
+        : await api("/api/lan/code").catch(()=>null);
+      if(!j || j.error || !j.code) return;          // 远程访问等情况下静默（面板已隐藏）
+      $("lanCode").textContent = j.code;
+      codeLeft = Math.max(0, Number(j.left)||0);
+      stopTimer();
+      paintLeft(false);                             // 首帧禁止同步递归，防止 left<=0 死循环
+      if(codeLeft > 0){
+        codeTimer = setInterval(()=>{
+          if(!panelVisible()){ stopTimer(); return; }
+          codeLeft--;
+          paintLeft(true);
+        }, 1000);
+      }
+    }finally{
+      codeLoading = false;
+    }
   }
 
   function chip(ro){

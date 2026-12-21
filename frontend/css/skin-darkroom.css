@@ -1222,7 +1222,6 @@ html[data-skin="darkroom"] #batchBar{
   bottom:calc(var(--bot-h) + var(--sp-3));
   transform:translateX(-50%);
   z-index:var(--z-raise);
-  display:none;
   background:var(--surface-glass);
   border:1px solid var(--border2);
   border-radius:var(--r-lg);
@@ -2325,7 +2324,6 @@ html[data-skin="darkroom"] #vidBar{
   bottom:var(--sp-4);
   transform:translateX(-50%);
   z-index:var(--z-vbar);
-  display:none;
   width:max-content;
   max-width:calc(100% - var(--sp-3));
   flex-wrap:wrap;

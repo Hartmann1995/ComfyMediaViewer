@@ -110,6 +110,12 @@
 .set-row span{flex:1 1 auto;min-width:0;color:var(--tx3);
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .set-row b{flex:none;color:var(--tx);font-weight:var(--fw-semi);font-variant-numeric:var(--num)}
+.exc-presets{display:flex;flex-wrap:wrap;gap:var(--sp-1)}
+.exc-pre{height:calc(28px*var(--fsx));padding:0 var(--sp-2);font-size:var(--fs-meta);
+  background:var(--panel2);border:1px solid var(--border);border-radius:var(--r-pill);
+  color:var(--tx2);cursor:pointer;transition:background-color var(--dur-fast),border-color var(--dur-fast),color var(--dur-fast)}
+.exc-pre:hover{background:var(--panel3);border-color:var(--border2);color:var(--tx)}
+.exc-pre.on{background:var(--ac-soft);border-color:var(--ac);color:var(--ac-tx)}
 
 /* ---- F26 索引进度条 ----
    三态而非一条空槽：进行中（.building，蓝，且建索引期间面板会跟着刷）/

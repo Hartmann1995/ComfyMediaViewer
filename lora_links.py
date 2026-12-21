@@ -257,9 +257,30 @@ class Resolver:
             return stamp
         return None
 
+    def _load_cache_locked(self, directory):
+        path = directory / 'lora-links-cache.json'
+        key = str(path)
+        try:
+            st = path.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            mem = getattr(self, '_cache_mem', None)
+            if mem is not None:
+                mem.pop(key, None)
+            return {}
+        mem = getattr(self, '_cache_mem', None)
+        if mem is None:
+            mem = self._cache_mem = {}
+        hit = mem.get(key)
+        if hit is not None and hit[0] == sig:
+            return hit[1]
+        data = read_json(path)
+        mem[key] = (sig, data)
+        return data
+
     def _cache_get(self, directory, key):
         with self.cache_lock:
-            item = read_json(directory / 'lora-links-cache.json').get(key)
+            item = self._load_cache_locked(directory).get(key)
             stamp = self._cache_time(item)
             if stamp is not None and time.time() - stamp < 7 * 86400:
                 return item.get('value')
@@ -267,17 +288,34 @@ class Resolver:
     def _cache_set(self, directory, key, value):
         with self.cache_lock:
             path = directory / 'lora-links-cache.json'
-            cache = {k: item for k, item in read_json(path).items()
+            cache = {k: item for k, item in self._load_cache_locked(directory).items()
                      if self._cache_time(item) is not None}
             cache[key] = {'time': time.time(), 'value': value}
             cache = dict(sorted(cache.items(), key=lambda kv: kv[1]['time'])[-2000:])
+            tmp = None
             try:
                 directory.mkdir(parents=True, exist_ok=True)
-                tmp = path.with_suffix('.tmp')
-                tmp.write_text(json.dumps(cache, ensure_ascii=False), encoding='utf-8')
+                tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                with tmp.open('w', encoding='utf-8') as fh:
+                    fh.write(json.dumps(cache, ensure_ascii=False))
+                    fh.flush()
+                    os.fsync(fh.fileno())
                 tmp.replace(path)
+                try:
+                    st = path.stat()
+                    if not hasattr(self, '_cache_mem'):
+                        self._cache_mem = {}
+                    self._cache_mem[str(path)] = ((st.st_mtime_ns, st.st_size), cache)
+                except OSError:
+                    pass
             except OSError:
                 pass
+            finally:
+                if tmp is not None:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
     def _lookup(self, digest, directory, fallback):
         cached = self._cache_get(directory, 'hash:' + digest)

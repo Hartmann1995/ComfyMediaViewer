@@ -262,14 +262,36 @@
   background:var(--panel);border-bottom:1px solid var(--border)}
 /* V4 批次 2：对比条按钮的图标槽 */
 #cmpBar button{display:inline-flex;align-items:center;gap:calc(6px*var(--fsx))}
+#cmpBar button.on{background:var(--ac-soft);border-color:var(--ac);color:var(--ac-tx)}
 #cmpBar .ic{font-size:0;display:flex;align-items:center;justify-content:center}
 #cmpBar .iico{width:calc(15px*var(--fsx));height:calc(15px*var(--fsx))}
-#cmpN{color:var(--tx2);font-size:var(--fs-ui);flex:1;min-width:0}
+#cmpN{color:var(--tx2);font-size:var(--fs-ui);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #cmpGrid{flex:1;display:grid;gap:var(--sp-2);padding:var(--sp-2);min-height:0}
 #cmpGrid .cp{position:relative;overflow:hidden;background:var(--canvas);border-radius:var(--r-lg);min-height:0}
 #cmpGrid .cp img{width:100%;height:100%;object-fit:contain;display:block;cursor:grab;
   user-select:none;-webkit-user-drag:none}
 #cmpGrid .cp img.grabbing{cursor:grabbing}
+#cmpGrid .cp.cmp-nsfw img,#wipeStage.cmp-nsfw-a #wipeA,#wipeStage.cmp-nsfw-b #wipeB{filter:blur(24px) saturate(.7)}
+#cmpGrid .cp .cp-acts{position:absolute;top:var(--sp-2);right:var(--sp-2);display:flex;gap:calc(4px*var(--fsx));z-index:var(--z-cap)}
+#cmpGrid .cp .cp-act{height:calc(26px*var(--fsx));padding:0 calc(8px*var(--fsx));border-radius:var(--r-pill);
+  background:rgba(var(--ovl-rgb),.72);border:1px solid rgba(255,255,255,.16);color:var(--ovl-tx);
+  font-size:var(--fs-meta);cursor:pointer;display:inline-flex;align-items:center;gap:calc(4px*var(--fsx));backdrop-filter:blur(6px)}
+#cmpGrid .cp .cp-act:hover{background:rgba(var(--ovl-rgb),.9);border-color:var(--ac2)}
+#cmpGrid .cp .cp-act.on{background:var(--ac);border-color:var(--ac);color:#fff}
+#cmpGrid .cp .cp-act.del:hover{background:var(--err);border-color:var(--err);color:#fff}
+body.ro #cmpGrid .cp .cp-act.del{display:none !important}
+#cmpDiff{flex:none;max-height:36vh;overflow:auto;background:var(--panel);border-top:1px solid var(--border);
+  padding:var(--sp-2) var(--pad-page);font-size:var(--fs-sm);color:var(--tx)}
+#cmpDiff .cd-sum{display:flex;align-items:center;gap:var(--sp-2);margin-bottom:var(--sp-2);color:var(--tx2);font-size:var(--fs-meta)}
+#cmpDiff .cd-tbl{width:100%;border-collapse:collapse;table-layout:fixed}
+#cmpDiff .cd-tbl th,#cmpDiff .cd-tbl td{padding:calc(4px*var(--fsx)) var(--sp-2);border-bottom:1px solid var(--hairline);
+  text-align:left;vertical-align:top;word-break:break-word;font-size:var(--fs-meta);line-height:1.45}
+#cmpDiff .cd-tbl th.cd-k{width:calc(88px*var(--fsx));color:var(--tx3);font-weight:var(--fw-med);white-space:nowrap}
+#cmpDiff .cd-tbl thead th{color:var(--tx);font-weight:var(--fw-semi);border-bottom:1px solid var(--border)}
+#cmpDiff .cd-diff{background:rgba(var(--ac-rgb,59,107,224),.07)}
+#cmpDiff .cd-tok-add{display:inline-block;padding:0 4px;margin:1px 2px 1px 0;border-radius:3px;
+  background:rgba(34,197,94,.2);color:#86efac;border:1px solid rgba(34,197,94,.35)}
+#cmpDiff .cd-tok-same{color:var(--tx3);font-size:var(--fs-micro)}
 /* 2026-11-05 P2：压图文字必须用 `--ovl-tx`（恒白）+ 压图渐变令牌。
    旧写法 `color:var(--tx)` 在**亮色主题**下是深色（#161A22），而
    `html[data-theme="light"] #lb` 只重映射了 `--lb-bg` / `--lb-top-bg`、没管 `--tx`

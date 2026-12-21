@@ -146,7 +146,7 @@
      2026-11-04 修正：原来是「最多 3 次、递增等待」⇒ 重试额度会在索引就绪前用光
      （真实库 1 万多张首建可能十几秒），结果一直排成方图。改成**连续未命中计数**：
      补上就一直补，连续 12 轮一条都补不到才停（那些是真拿不到，如损坏文件）。 */
-  let coverMiss = 0, coverBusy = false;
+  let coverMiss = 0, coverBusy = false, coverTimer = 0, coverGen = 0;
 
   /* 缺尺寸的条目 —— **只看已经渲染到 DOM 的卡片**。
      ⚠️ 这里踩过一个坑（2026-11-04 用户反馈「刚打开卡几秒、文件夹也不显示」）：
@@ -163,7 +163,7 @@
     if(!g) return [];
     const out = [], seen = new Set();
     const take = (it)=>{
-      if(!it || it.type !== "image" || (it.w > 0 && it.h > 0)) return;
+      if(!it || (it.type !== "image" && it.type !== "video") || (it.w > 0 && it.h > 0)) return;
       if(!it.path || seen.has(it.path)) return;
       seen.add(it.path); out.push(it);
     };
@@ -188,15 +188,18 @@
   }
 
   function coverDims(){
+    if(coverTimer){ clearTimeout(coverTimer); coverTimer = 0; }
     if(coverBusy || !active()) return;
     const miss = missingDims();
     if(!miss.length) return;
     const paths = miss.map(it => it.path);
     if(typeof api !== "function") return;
+    const myView = S.view, myGen = coverGen;
     coverBusy = true;
     api("/api/dims", {method:"POST", headers:{"Content-Type":"application/json"},
                       body: JSON.stringify({paths})}).then(j=>{
       coverBusy = false;
+      if(myGen !== coverGen || myView !== S.view || !active()) return;
       if(!j || typeof j !== "object" || j.error){ maybeCover(); return; }
       let hit = 0;
       for(const it of miss){
@@ -207,14 +210,18 @@
       coverMiss = 0;                         // 有进账就重置：滚动到新的一段还能继续补
       invalidate();
       relayout(0);                 // 只重排已在 DOM 的卡片，不回顶
-    }).catch(()=>{ coverBusy = false; maybeCover(); });
+    }).catch(()=>{
+      coverBusy = false;
+      if(myGen === coverGen && myView === S.view && active()) maybeCover();
+    });
   }
 
   function maybeCover(){
     if(!missingDims().length) return;
     if(coverMiss >= 12) return;              // 连续 12 轮零命中：再试也一样，停手
     coverMiss++;
-    setTimeout(coverDims, Math.min(6000, 700 + 900 * coverMiss));
+    if(coverTimer) clearTimeout(coverTimer);
+    coverTimer = setTimeout(coverDims, Math.min(6000, 700 + 900 * coverMiss));
   }
 
   function reapply(){
@@ -250,6 +257,10 @@
     if(!dirty && viewRef === S.view && Math.abs(W - lastW) < 0.5) return;
 
     const isNew = (viewRef !== S.view);
+    if(isNew){
+      coverGen++;
+      if(coverTimer){ clearTimeout(coverTimer); coverTimer = 0; }
+    }
     if(dirty) off = hasBack ? 1 : 0;
     originX = g.offsetLeft; originY = g.offsetTop;
     try{
@@ -439,11 +450,24 @@
   const _gw = document.getElementById("gridwrap");
   if(_gw) _gw.addEventListener("scroll", onScroll, {passive:true});
 
+  function updateDim(it, w, h){
+    if(!it || !(w > 0 && h > 0)) return;
+    const prevR = (it.w > 0 && it.h > 0) ? (it.w / it.h) : 0;
+    const nextR = w / h;
+    it.w = w; it.h = h;
+    if(!active()) return;
+    if(!prevR || Math.abs(prevR - nextR) / Math.max(prevR, nextR) > 0.02){
+      invalidate();
+      relayout(60);
+    }
+  }
+
   window.jfActive      = active;
   window.jfBegin       = begin;
   window.jfPlaceCard   = place;
   window.jfInvalidate  = invalidate;
   window.jfRelayout    = relayout;
+  window.jfUpdateDim   = updateDim;
   /* 同步版：侧栏收放要在当帧就换列宽（延时版会让卡片滑完动画才缩一次）。 */
   window.jfRelayoutNow = relayoutNow;
   window.jfViewMode    = viewMode;

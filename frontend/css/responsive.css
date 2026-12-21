@@ -44,7 +44,8 @@ body.nav-open #navBack{display:block}
     overflow:hidden;white-space:nowrap}
   #crumbs a,#crumbs span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
   #top>#btnUp{display:none}
-  #qmode{display:none}
+  /* 窄屏保留紧凑搜索范围切换，不再彻底藏掉文件名搜索入口 */
+  #qmode{max-width:calc(68px*var(--fsx));padding-inline:var(--sp-1) calc(16px*var(--fsx));font-size:var(--fs-sm)}
   #gridwrap{padding:var(--sp-3)}
   /* F7-P2-3（2026-10-20）：≤900px 时批量条内容宽 535~796px、可视宽只有 340~463px，
      尾部的「删除所选」「退出批量」被挤出可视区（横向滚动很难够到这两个最常用按钮）。
@@ -138,3 +139,32 @@ body.nav-open #navBack{display:block}
   /* B11（2026-10-27）：原有一条 `#perPage{font-size:var(--fs-meta)}` —— 与全局
      `#bot select` 的取值完全相同，且选择器权重更低（1,0,0 < 1,0,1），从未生效。 */
 }
+
+/* ---------- 局域网 / 手机远程只读模式（body.ro）----------
+   与服务端白名单保持视觉一致：隐藏仅本机可用的写操作与主机资源管理器入口，
+   避免远程用户点完才看到 403 报错。 */
+body.ro #btnTrash,
+body.ro #btnDel,
+body.ro #btnComfy,
+body.ro #btnOpenDir,
+body.ro #bDel,
+body.ro #bExp,
+body.ro #rootBtn,
+body.ro #recHideBtn,
+body.ro #tagManage,
+body.ro #setRestart,
+body.ro #setReindex,
+body.ro #setOpenData,
+body.ro #setClearThumb,
+body.ro #setClearSolo,
+body.ro #setRescan,
+body.ro #nsfwScan,
+body.ro #nsfwRescan,
+body.ro #nsfwClearManual,
+body.ro #excPresets,
+body.ro #excInp,
+body.ro #excAdd,
+body.ro #excClear,
+body.ro #excList button,
+body.ro .qacts [data-act="open"],
+body.ro .qacts [data-act="del"]{display:none !important}
