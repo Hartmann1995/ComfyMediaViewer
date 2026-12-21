@@ -291,8 +291,17 @@ const ico = (name, cls) =>
    于是「收藏 / 取消收藏」这类状态切换只要换图标名，不会把文字或 svg 冲掉。 */
 function setIcoLabel(btn, name, label, cls){
   if(!btn) return;
-  btn.innerHTML = (name ? '<span class="ic">' + ico(name, cls) + '</span>' : '') + (label || '');
+  const txt = (typeof esc === "function") ? esc(label || "") : String(label || "").replace(/[&<>"']/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  btn.innerHTML = (name ? '<span class="ic">' + ico(name, cls) + '</span>' : '') + txt;
 }
+/* 释放容器内残留 <video> 的解码器与连接，避免 innerHTML 清空后持续占满 HTTP/1.1 并发连接池 */
+function releaseContainerVideos(el){
+  if(!el || !el.querySelectorAll) return;
+  for(const v of el.querySelectorAll("video")){
+    try{ v.pause(); v.removeAttribute("src"); v.load(); }catch(_){}
+  }
+}
+window.mvReleaseVideos = releaseContainerVideos;
 
 function fmtTime(ts){ const d=new Date(ts*1000),p=x=>String(x).padStart(2,"0");
   return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; }
@@ -329,7 +338,8 @@ function _toastAvoidTop(){
 }
 function syncToastLift(){
   const root=document.documentElement;
-  if(!document.getElementById("toastStack")) return;      // 没弹过 toast ⇒ 无需预留
+  const box=document.getElementById("toastStack");
+  if(!box || !box.childElementCount){ root.style.removeProperty("--toast-bottom"); return; }
   const top=_toastAvoidTop();
   if(top==null){ root.style.removeProperty("--toast-bottom"); return; }
   const fsx=parseFloat(getComputedStyle(root).getPropertyValue("--fsx"))||1;
@@ -337,7 +347,11 @@ function syncToastLift(){
     Math.max(0, window.innerHeight-top+8*fsx).toFixed(1)+"px");
 }
 window.mvSyncToastLift=syncToastLift;
-window.addEventListener("resize", syncToastLift, {passive:true});
+let _toastLiftRaf=0;
+window.addEventListener("resize", ()=>{
+  if(_toastLiftRaf) return;
+  _toastLiftRaf=requestAnimationFrame(()=>{ _toastLiftRaf=0; syncToastLift(); });
+}, {passive:true});
 /* --fsx（字号档）写在 documentElement 的内联样式上 ⇒ 观察 style 属性即可。
    ⚠️ 本回调会写 --toast-bottom（同样是 style 变更）⇒ 用「--fsx 值比对」收口：
       第二次进来发现字号没变就直接 return，不会自激成死循环。 */
@@ -763,6 +777,7 @@ async function load(path, opts={}){
          一大片可滚空白，用户以为图还在下面加载。clearBoxHeight 早就有，只是
          这条失败分支一直没调。 */
       try{ if(typeof window.jfClearBox === "function") window.jfClearBox(); }catch(_){}
+      releaseContainerVideos(grid);
       grid.innerHTML = "";
       const box = emptyState("无法打开这个目录",
         S.loadErr.msg + (want ? "（" + want + "）" : ""),
@@ -940,7 +955,7 @@ function attachTips(){
     if(tid){ clearTimeout(tid); tid = 0; }
     const ns = pend; pend = []; for(const n of ns) label(n);
   };
-  window.__mvTipsObs = new MutationObserver(muts => {
+  const _tipsObs = new MutationObserver(muts => {
     for(const m of muts){
       if(m.type === "attributes"){ label(m.target); continue; }   // data-tip 被改 → 立刻同步可访问名
       for(const n of m.addedNodes) if(n.nodeType === 1) pend.push(n);
@@ -949,10 +964,12 @@ function attachTips(){
       raf = requestAnimationFrame(flush);
       tid = setTimeout(flush, 60);
     }
-  }).observe(document.body || document.documentElement,
+  });
+  _tipsObs.observe(document.body || document.documentElement,
              /* ⚠️ attributeFilter 只盯 data-tip：自己写 aria-label 不会把观察器再触发一轮（不自激）。
                 childList 只收「新增节点」，setAttribute 不改结构 ⇒ 也不会滚成死循环。 */
              {childList:true, subtree:true, attributes:true, attributeFilter:["data-tip"]});
+  window.__mvTipsObs = _tipsObs;
   const show = (t, x, y) => {
     if(cur === t) return;                 // 仍在同一元素内（如移到它的图标上）不重建，避免闪
     const txt = t.getAttribute("data-tip");
@@ -1159,10 +1176,16 @@ function attachInert(){
     _rafId = requestAnimationFrame(flush);
     _tid = setTimeout(flush, 60);
   };
-  window.__mvInertObs = new MutationObserver(schedule).observe(document.body || document.documentElement,
-    /* ⚠️ 只盯 class：我们只写 inert，不在过滤列表里 ⇒ 不会自激。
-       `hidden` 不必观察 —— 四个浮层的开合状态一律走 `.on`。 */
-    {childList:true, subtree:true, attributes:true, attributeFilter:["class"]});
+  /* 收窄观察范围：只盯 body 直接子节点的增删与 class，外加 4 个常驻浮层自身的 class，
+     避免全树 subtree:true 在卡片逐张加载/切换 .cmv-ld/.sel/.copied 时高频空跑。 */
+  const _inertObs = new MutationObserver(schedule);
+  const _body = document.body || document.documentElement;
+  _inertObs.observe(_body, {childList:true, attributes:true, attributeFilter:["class"]});
+  for(const id of ["lb", "cmp", "setMask", "hintMask"]){
+    const el = $id(id);
+    if(el) _inertObs.observe(el, {attributes:true, attributeFilter:["class"]});
+  }
+  window.__mvInertObs = _inertObs;
   /* G2·V16③：把 sync 暴露出去 —— 关闭浮层时必须**同步**解冻，不能等 MutationObserver 的
      下一拍：触发元素就在被冻结的 #content/#main 里，`inert` 子树的元素聚焦不了，
      归还焦点会静默失败（实测：settings 的 lastFocus 逻辑照跑，焦点仍回到 BODY）。 */

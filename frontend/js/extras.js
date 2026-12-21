@@ -157,7 +157,10 @@ $("#btnDupes").onclick=()=>{
         if(!current() || id!==scanId || JSON.stringify(selected)!==JSON.stringify(selection(use))){
           toast("查重选择已变化，请重新扫描","err"); return;
         }
-        delPaths({scan_id:id, request_id:crypto.randomUUID(),
+        const reqId = (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")
+          ? crypto.randomUUID()
+          : (Date.now().toString(16) + "-" + Math.random().toString(16).slice(2) + "-" + Math.random().toString(16).slice(2));
+        delPaths({scan_id:id, request_id:reqId,
           kind:similar?"reviewed_similar":"exact",groups:selected});
       });
   };
@@ -282,7 +285,114 @@ $("#btnDupes").onclick=()=>{
 };
 
 /* ---------------- 元数据筛选面板 ---------------- */
-function resetMetaFilters(){ $("#fModel").value=""; $("#fSampler").value=""; $("#fDim").value=""; }
+function resetMetaFilters(){
+  $("#fModel").value=""; LORA_FILTER=[]; LORA_OPTIONS=[];
+  if(typeof closeLoraMenu==="function") closeLoraMenu();
+  if(typeof syncLoraBtn==="function") syncLoraBtn();
+  $("#fSampler").value=""; $("#fDim").value="";
+}
+let _loraMenuClose=null;
+function closeLoraMenu(){
+  const m=document.getElementById("fLoraMenu"); if(m) m.remove();
+  const btn=$("#fLoraBtn"); if(btn) btn.setAttribute("aria-expanded","false");
+  if(_loraMenuClose){ _loraMenuClose(); _loraMenuClose=null; }
+}
+function openLoraMenu(){
+  const existing=document.getElementById("fLoraMenu");
+  if(existing){ closeLoraMenu(); return; }
+  const btn=$("#fLoraBtn"); if(!btn) return;
+  if(!S.metaMap && typeof loadMetaMap==="function") loadMetaMap().then(()=>{ if(document.getElementById("fLoraMenu")) _renderLoraList(); });
+  const menu=document.createElement("div");
+  menu.id="fLoraMenu"; menu.setAttribute("role","listbox"); menu.setAttribute("aria-multiselectable","true");
+  menu.innerHTML=
+    '<div class="lm-hd">'
+    +'<input class="lm-q" type="search" placeholder="搜索 LoRA 名称…" autocomplete="off">'
+    +'<button type="button" class="sm lm-mode" data-tip="切换多选匹配方式：同时包含(AND) / 任一满足(OR)">'+(LORA_MODE==="or"?"任一":"同时")+'</button>'
+    +'<button type="button" class="sm lm-clr">清空</button>'
+    +'</div><div class="lm-list"></div>';
+  document.body.appendChild(menu);
+  btn.setAttribute("aria-expanded","true");
+  const r=btn.getBoundingClientRect();
+  const mw=Math.min(340, Math.max(240, window.innerWidth-24));
+  menu.style.width=mw+"px";
+  menu.style.left=Math.max(8, Math.min(r.left, window.innerWidth-mw-8))+"px";
+  const spaceBelow=window.innerHeight-r.bottom-12;
+  if(spaceBelow>=220 || spaceBelow>=r.top){
+    menu.style.top=(r.bottom+4)+"px";
+  }else{
+    menu.style.bottom=(window.innerHeight-r.top+4)+"px";
+  }
+  const qInp=menu.querySelector(".lm-q");
+  const modeBtn=menu.querySelector(".lm-mode");
+  const clrBtn=menu.querySelector(".lm-clr");
+  const listEl=menu.querySelector(".lm-list");
+  function _renderLoraList(){
+    const kw=(qInp.value||"").trim().toLowerCase();
+    modeBtn.textContent=LORA_MODE==="or"?"任一":"同时";
+    modeBtn.classList.toggle("on", LORA_MODE==="or");
+    clrBtn.disabled=!LORA_FILTER.length;
+    const items = LORA_OPTIONS.filter(([nm])=>!kw || nm.toLowerCase().includes(kw));
+    if(!items.length){
+      listEl.innerHTML='<div class="lm-empty">'+(LORA_OPTIONS.length?"无匹配的 LoRA":"当前目录无 LoRA 记录")+'</div>';
+      return;
+    }
+    listEl.innerHTML="";
+    const frag=document.createDocumentFragment();
+    for(const [nm, n] of items){
+      const on=LORA_FILTER.includes(nm);
+      const short=_loraShortName(nm);
+      const dir=nm.length>short.length ? nm.slice(0, nm.length-short.length).replace(/[\\/]+$/,"") : "";
+      const row=document.createElement("div");
+      row.className="lmi"+(on?" on":"");
+      row.setAttribute("role","option"); row.setAttribute("aria-selected", String(on));
+      row.title=nm;
+      row.innerHTML='<span class="lm-chk">'+(on?"✓":"")+'</span>'
+        +'<span class="lm-tx"><span class="lm-nm">'+esc(short)+'</span>'
+        +(dir?'<span class="lm-dir">'+esc(dir)+'</span>':"")+'</span>'
+        +'<span class="lm-n">'+n+'</span>';
+      row.onclick=()=>{
+        const i=LORA_FILTER.indexOf(nm);
+        if(i>=0) LORA_FILTER.splice(i,1); else LORA_FILTER.push(nm);
+        syncLoraBtn();
+        _renderLoraList();
+        applyFilter();
+      };
+      frag.appendChild(row);
+    }
+    listEl.appendChild(frag);
+  }
+  qInp.oninput=_renderLoraList;
+  modeBtn.onclick=()=>{
+    LORA_MODE = (LORA_MODE==="or" ? "and" : "or");
+    syncLoraBtn();
+    _renderLoraList();
+    if(LORA_FILTER.length>1) applyFilter();
+  };
+  clrBtn.onclick=()=>{
+    if(!LORA_FILTER.length) return;
+    LORA_FILTER=[];
+    syncLoraBtn();
+    _renderLoraList();
+    applyFilter();
+  };
+  _renderLoraList();
+  qInp.focus();
+  const onDocClick=e=>{ if(!menu.contains(e.target) && !btn.contains(e.target)) closeLoraMenu(); };
+  const onKey=e=>{ if(e.key==="Escape"){ e.stopPropagation(); closeLoraMenu(); btn.focus(); } };
+  const onResize=()=>closeLoraMenu();
+  setTimeout(()=>{
+    document.addEventListener("mousedown", onDocClick);
+    document.addEventListener("keydown", onKey, true);
+    window.addEventListener("resize", onResize);
+  }, 0);
+  _loraMenuClose=()=>{
+    document.removeEventListener("mousedown", onDocClick);
+    document.removeEventListener("keydown", onKey, true);
+    window.removeEventListener("resize", onResize);
+  };
+}
+if($("#fLoraBtn")) $("#fLoraBtn").onclick=openLoraMenu;
+
 async function loadMetaMap(){
   /* E6-4：这是**附属数据加载** —— 只快照 viewGen、**不 ++**。
      它没有资格作废权威视图加载（若这里也 ++，用户切目录后 load() 的结果会被
@@ -297,8 +407,8 @@ async function loadMetaMap(){
   if(tagFilterActive && S.tagView) for(const it of S.tagView){
     if(!seen.has(it.path)){ seen.add(it.path); pool.push(it); }
   }
-  const imgs=pool.filter(i=>i.type==="image");
-  const paths=imgs.map(i=>i.path);                 // 不再截断：服务端优先走提示词索引（覆盖全量）
+  const imgs=pool.filter(i=>i.type==="image"||i.type==="video");
+  const paths=imgs.map(i=>i.path);                 // 覆盖图片与视频：服务端优先走提示词索引
   if(!paths.length) return "empty";
   let j;
   try{
@@ -310,33 +420,42 @@ async function loadMetaMap(){
   S.metaMap=j;
   /* ε-11 §6.4：现场解析超限的截断信号（哨兵键 __meta_truncated，见 server.py meta_batch） */
   if(j.__meta_truncated) toast("有 "+j.__meta_truncated+" 个文件的元数据未解析（超出单次上限），筛选维度可能不全");
-  const models={},samplers={},dims={};
+  const models={},loras={},samplers={},dims={};
   for(const k in S.metaMap){ const m=S.metaMap[k];
     if(typeof m!=="object"||!m) continue;          // ε-11：跳过哨兵键等非条目
     if(m.model) models[m.model]=(models[m.model]||0)+1;
+    if(Array.isArray(m.loras)) for(const ln of m.loras) if(ln) loras[ln]=(loras[ln]||0)+1;
     if(m.sampler) samplers[m.sampler]=(samplers[m.sampler]||0)+1;
     if(m.w&&m.h){ const d=m.w+"x"+m.h; dims[d]=(dims[d]||0)+1; } }
+  const clipOpt=v=>{ const s=String(v||""); return s.length>42 ? s.slice(0,18)+"…"+s.slice(-22) : s; };
   const fill=(sel,map,label)=>{
+    if(!sel) return;
     const cur=sel.value;
     sel.innerHTML=`<option value="">${label}（全部）</option>`
       +Object.entries(map).sort((a,b)=>b[1]-a[1])
-        .map(([v,n])=>`<option value="${esc(v)}">${esc(v)} (${n})</option>`).join("");
+        .map(([v,n])=>`<option value="${esc(v)}" title="${esc(v)}">${esc(clipOpt(v))} (${n})</option>`).join("");
     if([...sel.options].some(o=>o.value===cur)) sel.value=cur;
   };
-  fill($("#fModel"),models,"模型"); fill($("#fSampler"),samplers,"采样器"); fill($("#fDim"),dims,"尺寸");
+  fill($("#fModel"),models,"模型");
+  LORA_OPTIONS=Object.entries(loras).sort((a,b)=>b[1]-a[1]);
+  if(LORA_FILTER.length) LORA_FILTER=LORA_FILTER.filter(x=>x in loras);
+  if(typeof syncLoraBtn==="function") syncLoraBtn();
+  fill($("#fSampler"),samplers,"采样器"); fill($("#fDim"),dims,"尺寸");
   return "ok";
 }
-/* 模型 / 采样器 / 分辨率三个下拉常驻左栏「生成参数」区（H4 · 2026-10-06 由「筛选」迁入，
-   H1 · 2026-10-07 该区由「工作流类型」更名为「生成参数」并加子标题；三者与该区同属
-   「生成参数」维度，此前挂在「筛选」分区时跨了 收藏/标签/格式 三个区）。
-   ⚠️ 下面只按 **id** 取元素，所以 H4 的搬迁 / H1 的改序对这里零影响。 */
-["#fModel","#fSampler","#fDim"].forEach(s=>$(s).onchange=applyFilter);
-/* 从统计面板点某一行 → 直接按模型/采样器/尺寸筛选网格 */
+["#fModel","#fSampler","#fDim"].forEach(s=>{ const el=$(s); if(el) el.onchange=applyFilter; });
+/* 从统计面板或大图详情栏点某一行 → 直接按模型/LoRA/采样器/尺寸筛选网格 */
 async function filterByMeta(kind, value){
-  const sel = kind==="model"?"#fModel":kind==="sampler"?"#fSampler":"#fDim";
-  /* E6-4：`loadMetaMap` 现在会在「权威视图已切换」时返回 "stale" —— 那时这份
-     元数据属于**上一个目录**，按它设下拉与筛选只会把用户带到错误的视图上。 */
   if(!S.metaMap){ if(await loadMetaMap()==="stale") return; }
+  if(kind==="lora"){
+    if(!LORA_FILTER.includes(value)) LORA_FILTER.push(value);
+    if(!LORA_OPTIONS.some(([nm])=>nm===value)) LORA_OPTIONS.unshift([value, 0]);
+    if(typeof syncLoraBtn==="function") syncLoraBtn();
+    applyFilter();
+    toast(`已添加 LoRA 筛选：${_loraShortName(value)}`,"ok");
+    return;
+  }
+  const sel = kind==="model"?"#fModel":kind==="sampler"?"#fSampler":"#fDim";
   const el=$(sel); if(!el) return;
   if(![...el.options].some(o=>o.value===value)){
     const o=document.createElement("option"); o.value=value; o.textContent=value; el.appendChild(o);
@@ -567,10 +686,10 @@ $("#btnStats").onclick=()=>{
         g+=`<i class="lv${lv(n)}" data-tip="${k} · ${n?n+" 张":"无产出"}"></i>`;
       }
       return '<div class="heat">'
-        +`<div class="heatHead">每日产出<span class="hsub">${md(ds[0])} ~ ${md(ds[ds.length-1])}，最近 ${weeks} 周</span></div>`
+        +`<div class="heatHead">每日产出<span class="hsub">${esc(md(ds[0]))} ~ ${esc(md(ds[ds.length-1]))}，最近 ${weeks} 周</span></div>`
         +'<div class="heatBody">'
           +'<div class="heatDow" aria-hidden="true"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>'
-          +`<div class="heatGrid" role="img" aria-label="每日出图热力图：${ds[0]} 至 ${ds[ds.length-1]}，共 ${rows.length} 天有产出">${g}</div>`
+          +`<div class="heatGrid" role="img" aria-label="每日出图热力图：${esc(ds[0])} 至 ${esc(ds[ds.length-1])}，共 ${rows.length} 天有产出">${g}</div>`
         +'</div>'
         +'<div class="heatLegend">少<i style="background:var(--bg)"></i><i class="lv1"></i><i class="lv2"></i><i class="lv3"></i><i class="lv4"></i>多</div>'
         +'</div>';
@@ -635,7 +754,7 @@ async function pollDir(){
   if(!autoOn || favMode || batchOn || document.hidden || S.solo) return;
   if($("#cmp").classList.contains("on")) return;          // 对比视图另有状态，不打扰
   if($("#qmode").value==="prompt" && $("#q").value.trim()) return;   // 搜索中不打扰
-  if($("#fModel").value||$("#fSampler").value||$("#fDim").value) return;   // 筛选分析中不打扰
+  if($("#fModel").value||LORA_FILTER.length||$("#fSampler").value||$("#fDim").value) return;   // 筛选分析中不打扰
   const t=Date.now(); if(t-_pollAt<1200) return; _pollAt=t;
   /* 审计 F1-P1-2：轮询是「附属加载」，没有作废别人的权力（state.js 定下 viewGen 单向权威）。
      但**必须**在 await 之后确认「这次问的还是现在这个目录」—— 否则慢盘上往返一次

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ComfyUI Media Viewer V2.13.11</title>
+<title>ComfyUI Media Viewer V2.14.0</title>
 <link rel="icon" href="data:,">
   <!-- 皮肤：必须在样式表之前同步执行，否则暗房皮肤会先闪一帧经典版。
        只做一件事：把 localStorage 里记住的 mv.skin 落到 <html data-skin>，不依赖任何模块。 -->
@@ -33,7 +33,7 @@
 <!-- Tauri 桌面模式：自定义标题栏（融入 UI 的暗色顶栏 + 三个窗口按钮）。仅在 Tauri 内显示，浏览器里隐藏。 -->
 <div id="tauri-bar" hidden>
   <!-- 品牌标（取景框）。侧栏 #sideBrand 里还有一个同形副本 —— 两处 path 必须一起改。 -->
-  <div class="tb-brand"><span class="tb-cube" role="img" aria-label="ComfyMediaViewer"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6V3.5a1 1 0 0 1 1-1H6M12 2.5h2.5a1 1 0 0 1 1 1V6M15.5 12v2.5a1 1 0 0 1-1 1H12M6 15.5H3.5a1 1 0 0 1-1-1V12"/><rect class="cube-core" x="6" y="6" width="6" height="6" rx="1"/></svg></span><span class="tb-name">MediaViewer<span class="tb-ver">V2.13.11</span></span></div>
+  <div class="tb-brand"><span class="tb-cube" role="img" aria-label="ComfyMediaViewer"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6V3.5a1 1 0 0 1 1-1H6M12 2.5h2.5a1 1 0 0 1 1 1V6M15.5 12v2.5a1 1 0 0 1-1 1H12M6 15.5H3.5a1 1 0 0 1-1-1V12"/><rect class="cube-core" x="6" y="6" width="6" height="6" rx="1"/></svg></span><span class="tb-name">MediaViewer<span class="tb-ver">V2.14.0</span></span></div>
   <div class="tb-spacer"></div>
   <div class="tb-ctrls">
     <button class="tb-btn tb-min" data-act="minimize" data-tip="最小化" aria-label="最小化">
@@ -83,9 +83,9 @@
     </select>
     <span class="qwrap">
       <span class="qico" aria-hidden="true"></span>
-      <input id="q" type="search" placeholder="搜索提示词/模型/LoRA…（支持 tag: fav: type: 等语法）"
-        data-tip="搜索语法：tag:风景  model:SDXL  sampler:DPM++  size:1024x1024  fav:true  type:image  after:2026-09-01  before:2026-09-09  name:关键字  wf:full"
-        title="搜索语法：tag:风景  model:SDXL  sampler:DPM++  size:1024x1024  fav:true  type:image  after:2026-09-01  before:2026-09-09  name:关键字  wf:full">
+      <input id="q" type="search" placeholder="搜索提示词/模型/LoRA…（支持 lora: tag: -排除 等语法）"
+        data-tip="搜索语法：tag:风景  lora:名称  model:SDXL  sampler:DPM++  size:1024x1024  fav:true  type:image  after:2026-09-01  before:2026-09-09  name:关键字  wf:full  加 - 前缀排除（如 -nsfw -lora:xxx）"
+        title="搜索语法：tag:风景  lora:名称  model:SDXL  sampler:DPM++  size:1024x1024  fav:true  type:image  after:2026-09-01  before:2026-09-09  name:关键字  wf:full  加 - 前缀排除">
       <kbd class="qkbd" aria-hidden="true">/</kbd>
     </span>
   </div>
@@ -125,7 +125,7 @@
     <!-- 品牌标：两套皮肤共用同一个取景框图标（同一个品牌不该长两副样子）。
          尺寸与配色由皮肤各自定：classic 22px（layout.css 基样式）、darkroom 20px
          （skin-darkroom.css 覆盖）。⚠️ 标题栏 #tauri-bar 里还有一个同形副本。 -->
-    <div id="sideBrand"><span class="cube" role="img" aria-label="ComfyMediaViewer"><svg class="cube-ico" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6V3.5a1 1 0 0 1 1-1H6M12 2.5h2.5a1 1 0 0 1 1 1V6M15.5 12v2.5a1 1 0 0 1-1 1H12M6 15.5H3.5a1 1 0 0 1-1-1V12"/><rect class="cube-core" x="6" y="6" width="6" height="6" rx="1"/></svg></span><span class="nm">MediaViewer<span class="ver">V2.13.11</span></span></div>
+    <div id="sideBrand"><span class="cube" role="img" aria-label="ComfyMediaViewer"><svg class="cube-ico" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6V3.5a1 1 0 0 1 1-1H6M12 2.5h2.5a1 1 0 0 1 1 1V6M15.5 12v2.5a1 1 0 0 1-1 1H12M6 15.5H3.5a1 1 0 0 1-1-1V12"/><rect class="cube-core" x="6" y="6" width="6" height="6" rx="1"/></svg></span><span class="nm">MediaViewer<span class="ver">V2.14.0</span></span></div>
     <div class="lsec grp-first grp-lead" id="posSec" data-grp="nav">
       <h4><span>位置</span><span class="lh-note" id="posCnt"></span><span class="secar"></span></h4>
       <!-- A 方案（2026-10-07 · 用户要求）：位置区去重。
@@ -196,6 +196,13 @@
         </select>
         <div class="subh">模型</div>
         <select id="fModel" data-tip="按模型筛选（来自提示词索引）" title="模型"><option value="">模型（全部）</option></select>
+        <div class="subh">LoRA</div>
+        <div id="fLoraWrap" class="rs-wrap">
+          <button id="fLoraBtn" type="button" class="rs-btn" aria-haspopup="listbox" aria-expanded="false" data-tip="按 LoRA 多选筛选（支持搜索与 AND/OR 切换）">
+            <span class="rs-txt"><span class="rs-name" id="fLoraLbl">LoRA（全部）</span><span class="rs-hint" id="fLoraCnt"></span></span>
+            <span class="rs-car" aria-hidden="true">▾</span>
+          </button>
+        </div>
         <div class="subh">采样器</div>
         <select id="fSampler" data-tip="按采样器筛选（来自提示词索引）" title="采样器"><option value="">采样器（全部）</option></select>
         <div class="subh">尺寸</div>
@@ -525,6 +532,18 @@
                   data-tip="把当前根目录下的隐藏条目全部恢复">全部恢复</button>
           <div class="set-gh">在首页的子文件夹卡片上右键 →「不再显示此文件夹」即可加入。名单按根目录保存；改名后的目录需要重新加入。</div>
         </section>
+        <section class="set-grp" id="excGrp">
+          <div class="set-gl">忽略文件与中间产物<span class="set-gd">不进列表 / 索引 / 搜索 / 查重，不删磁盘文件</span></div>
+          <div class="exc-presets" id="excPresets"></div>
+          <div class="set-ctl-row">
+            <input id="excInp" type="text" style="flex:1 1 auto;min-width:0" placeholder="通配符规则，如 *_一采.png 或 amiaomiao-h3-clips/**/preview.png" aria-label="忽略文件通配符规则">
+            <button id="excAdd" class="sm" type="button">添加</button>
+          </div>
+          <div class="set-rows" id="excList"><div class="set-row"><span>加载中…</span><b></b></div></div>
+          <button id="excClear" class="sm set-wide" type="button"
+                  data-tip="清空当前根目录下的全部文件忽略规则">全部清空</button>
+          <div class="set-gh">不含斜杠按文件名匹配（如 <code>*_一采.png</code>），含斜杠按相对路径匹配（<code>**</code> 跨多层目录）。只控制图库可见性，不会删除磁盘文件。</div>
+        </section>
         <!-- 2026-11-11：最近使用此前只能自动累积（满 200 条挤掉最旧的），界面上
              既删不了单条、也没有清空入口 —— 后端 op:clear 一直没人调用。 -->
         <section class="set-grp">
@@ -832,6 +851,9 @@
 <div id="cmp" role="dialog" aria-modal="true" aria-label="并排对比">
   <div id="cmpBar">
     <span id="cmpN"></span>
+    <button id="cmpSync" class="sm on" type="button" aria-pressed="true" data-tip="同步缩放与平移：并排对比时所有格子联动缩放拖拽">同步缩放</button>
+    <button id="cmpDiffBtn" class="sm" type="button" aria-pressed="false" data-tip="展开/收起配方差异对比（高亮不同的模型、LoRA、参数与提示词）">配方对比</button>
+    <button id="cmpSwap" class="sm" type="button" style="display:none" data-tip="互换滑块左右两张图">A ⇄ B</button>
     <button id="cmpWipe" class="sm" data-tip="两张图重叠，拖动分隔线对比细节" style="display:none"><span class="ic"></span>滑块模式</button>
     <button id="cmpExit"><span class="ic"></span>退出对比 (Esc)</button>
   </div>
@@ -839,10 +861,6 @@
   <div id="wipeWrap">
     <div id="wipeStage">
       <img id="wipeA" alt="">
-      <!-- B 的「只露右半边」裁切必须落在这层**不参与缩放**的容器上：
-           clip-path 是先按元素本地坐标裁、裁完再整体过 transform —— 挂在被 scale 的
-           图片上时，裁切边会跟着图一起放大/平移，而拖动的滑块是按 stage 百分比定死的，
-           于是放大后「滑块」与「画面里的分割线」就错开了。 -->
       <div id="wipeBClip"><img id="wipeB" alt=""></div>
       <div id="wipeHandle"><span class="knob"></span></div>
       <div id="wipeLblA" class="wlbl"></div>
@@ -850,6 +868,7 @@
     </div>
     <div id="wipeHint">拖动分隔线对比 ｜ 滚轮缩放（两图同步）｜ 拖拽平移 ｜ 双击 100%↔适应 ｜ ←/→ 微调</div>
   </div>
+  <div id="cmpDiff" hidden></div>
 </div>
 
 <!-- 快捷键速查面板（V17）—— 替代原先「一行 nowrap」的 ⌨ 提示条。

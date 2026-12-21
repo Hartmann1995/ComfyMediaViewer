@@ -920,6 +920,17 @@ function _card(i){
         md.addEventListener("error", fin, {once:true});
         ldQueue(d);              // 兜底：事件万一丢失，6s 后无条件摘除（全局单例）
       }
+      if(md.tagName==="VIDEO"){
+        const syncVidDim=()=>{
+          const vw=md.videoWidth, vh=md.videoHeight;
+          if(!(vw>0 && vh>0)) return;
+          const dimEl=d.querySelector("[data-dim]");
+          if(dimEl && !dimEl.textContent) dimEl.textContent=vw+"×"+vh;
+          if(window.jfUpdateDim) window.jfUpdateDim(it, vw, vh);
+        };
+        if(md.videoWidth>0 && md.videoHeight>0) syncVidDim();
+        else md.addEventListener("loadedmetadata", syncVidDim, {once:true});
+      }
     }
   }
   return d;
@@ -975,7 +986,11 @@ function showCatMenu(x, y, it, star){
     document.addEventListener("contextmenu", closeCatMenu, {once:true});
   }, 0);
 }
-function closeCatMenu(){ const m=document.getElementById("catMenu"); if(m) m.remove(); }
+function closeCatMenu(){
+  document.removeEventListener("click", closeCatMenu);
+  document.removeEventListener("contextmenu", closeCatMenu);
+  const m=document.getElementById("catMenu"); if(m) m.remove();
+}
 
 /* ---------------- 通用小菜单 / 复制 / 下载 / 删除（卡片右键与悬停按钮共用） ---------------- */
 /* V14：复制成功的微反馈 —— 触发元素短暂变成功色（只动 color / border-color，不重排）。 */

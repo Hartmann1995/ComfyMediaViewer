@@ -166,15 +166,50 @@ function nsfwPaintCard(path){
   }
 }
 
+/* 侧栏 LoRA 多选状态（支持多选 + AND/OR 切换，彻底摆脱原生 <select> 被超长路径撑破屏幕的问题） */
+let LORA_FILTER = [];
+let LORA_MODE = "and";
+let LORA_OPTIONS = [];
+function _loraShortName(s){
+  const parts = String(s||"").split(/[\\/]/);
+  return parts[parts.length-1] || String(s||"");
+}
+function syncLoraBtn(){
+  const btn = $("#fLoraBtn"), lbl = $("#fLoraLbl"), cnt = $("#fLoraCnt");
+  if(!btn || !lbl) return;
+  if(!LORA_FILTER.length){
+    lbl.textContent = "LoRA（全部）";
+    if(cnt) cnt.textContent = LORA_OPTIONS.length ? String(LORA_OPTIONS.length) : "";
+    btn.classList.remove("on");
+    btn.setAttribute("data-tip", "按 LoRA 多选筛选（支持搜索与 AND/OR 切换）");
+  }else if(LORA_FILTER.length === 1){
+    lbl.textContent = _loraShortName(LORA_FILTER[0]);
+    if(cnt) cnt.textContent = "1";
+    btn.classList.add("on");
+    btn.setAttribute("data-tip", "已选 LoRA：" + LORA_FILTER[0]);
+  }else{
+    lbl.textContent = `LoRA（${LORA_MODE==="or"?"任一":"同时"} ${LORA_FILTER.length} 个）`;
+    if(cnt) cnt.textContent = String(LORA_FILTER.length);
+    btn.classList.add("on");
+    btn.setAttribute("data-tip", "已选 LoRA（" + (LORA_MODE==="or"?"任一满足":"同时包含") + "）：\n" + LORA_FILTER.join("\n"));
+  }
+}
+
 /* ready=false 表示元数据还没到位：此时**放行**而不是排除，否则会瞬间把网格清空；
    applyFilter 末尾会在元数据到位后自动重算，用户看到的是"稍等一下再筛好"，而不是"空了"。 */
 function metaFilter(v, ready){
   const fm=$("#fModel").value, fs=$("#fSampler").value, fd=$("#fDim").value;
-  if(!(fm||fs||fd) || !ready) return v;
+  const fl = LORA_FILTER;
+  if(!(fm||fl.length||fs||fd) || !ready) return v;
   return v.filter(it=>{
     const m=S.metaMap[it.path];
-    if(!m) return false;                      // 无元数据（视频/损坏/非本站生成）直接排除
+    if(!m) return false;                      // 无元数据（损坏/非本站生成）直接排除
     if(fm && (m.model||"")!==fm) return false;
+    if(fl.length){
+      const ls = Array.isArray(m.loras) ? m.loras : [];
+      const hit = LORA_MODE==="or" ? fl.some(x=>ls.includes(x)) : fl.every(x=>ls.includes(x));
+      if(!hit) return false;
+    }
     if(fs && (m.sampler||"")!==fs) return false;
     if(fd && (!m.w || !m.h || m.w+"x"+m.h!==fd)) return false;
     return true;
@@ -221,7 +256,7 @@ function clearAllFilters(){
   if(backToMarks) S.filters.markState="*";
   syncFiltersUI();
   if($("#dateRange")) $("#dateRange").value="all";
-  $("#q").value=""; $("#fModel").value=""; $("#fSampler").value=""; $("#fDim").value="";
+  $("#q").value=""; $("#fModel").value=""; LORA_FILTER=[]; syncLoraBtn(); $("#fSampler").value=""; $("#fDim").value="";
   if(typeof clearFmtWfk==="function") clearFmtWfk();   // P1-8：格式 + 工作流类型一并清
   /* P0-7（审计二批次·第 4 级）：**复位三件套缺一不可**。
      原实现只清 TAG_FILTER/TAG_EXCLUDE 两个数组，漏了 tagFilterActive 与 S.tagView ——
@@ -314,8 +349,16 @@ function renderChips(){
     $("#q").value=((QP&&QP.parts)||[]).map(p=>p.key+":"+(/[\s"]/.test(p.value)?'"'+p.value+'"':p.value)).join(" ");
     applyFilter(); }]);
   for(const p of ((QP&&QP.parts)||[]))             // 语法条件：每条单独可删
-    chips.push([_condLabel(p), ()=>removeCond(p.key, p.value)]);
+    chips.push([_condLabel(p), ()=>removeCond(p.key, p.value, p.neg)]);
   if(fm) chips.push(["模型："+fm, ()=>{ $("#fModel").value=""; applyFilter(); }]);
+  for(const ln of LORA_FILTER){
+    const pre = (LORA_FILTER.length > 1 && LORA_MODE==="or") ? "LoRA(任一)：" : "LoRA：";
+    chips.push([pre + _loraShortName(ln), ()=>{
+      LORA_FILTER = LORA_FILTER.filter(x=>x!==ln);
+      syncLoraBtn();
+      applyFilter();
+    }]);
+  }
   if(fs) chips.push(["采样器："+fs, ()=>{ $("#fSampler").value=""; applyFilter(); }]);
   if(fd) chips.push(["尺寸："+fd, ()=>{ $("#fDim").value=""; applyFilter(); }]);
   /* P1-8：格式与工作流类型以前不在状态条里 —— 它们作用着却看不见，用户找不到
@@ -369,7 +412,7 @@ function renderChips(){
 /* ---------------- 搜索语法（阶段四）：tag: model: sampler: size: fav: type: after: before: name: wf:
    规则：已知前缀才当条件；未知前缀（如 foo:bar）与中文冒号一律按普通文本处理。
    普通文本在「文件名」模式匹配文件名，在「提示词」模式仍交给 /api/search。 */
-const Q_KEYS = {tag:1, tags:1, model:1, sampler:1, size:1, fav:1, type:1,
+const Q_KEYS = {tag:1, tags:1, lora:1, loras:1, model:1, sampler:1, size:1, fav:1, type:1,
                 after:1, before:1, name:1, file:1, wf:1};
 let QP = null;                                   // 最近一次解析结果（渲染 Chips / 删除条件用）
 
@@ -379,100 +422,145 @@ function _parseDay(s, end){
   const d=new Date(+m[1], +m[2]-1, m[3]?+m[3]:1, end?23:0, end?59:0, end?59:0);
   return Math.floor(d.getTime()/1000);
 }
-/* X4（2026-10-28）：把一个结构化条件重建成 token（值含空格 / 引号才补引号）。
-   只给「一个 token 拆出多条」的场合用 —— 那种情况下原始 token 不能复用，
-   必须逐条重建，否则删掉其中一条时其余几条会把整串原样拼回去。 */
-function _condTok(key, value){
+function _condTok(key, value, neg){
   const v=String(value==null?"":value).replace(/"/g,"");
-  return key+":"+(/[\s"]/.test(v)?'"'+v+'"':v);
+  return (neg?"-":"")+key+":"+(/[\s"]/.test(v)?'"'+v+'"':v);
 }
 function _condLabel(p){
-  const k=p.key;
-  if(k==="tag"||k==="tags") return "标签："+p.value;
-  if(k==="model") return "模型："+p.value;
-  if(k==="sampler") return "采样器："+p.value;
-  if(k==="size") return "尺寸："+p.value;
+  const k=p.key, pre=p.neg?"排除":"";
+  if(k==="tag"||k==="tags") return pre+"标签："+p.value;
+  if(k==="lora"||k==="loras") return pre+"LoRA："+p.value;
+  if(k==="model") return pre+"模型："+p.value;
+  if(k==="sampler") return pre+"采样器："+p.value;
+  if(k==="size") return pre+"尺寸："+p.value;
   if(k==="fav") return "收藏："+(p.value||"true");
   if(k==="type") return "类型："+({image:"图片",video:"视频"}[p.value]||p.value);
   if(k==="after") return "晚于："+p.value;
   if(k==="before") return "早于："+p.value;
-  if(k==="name"||k==="file") return "文件名："+p.value;
+  if(k==="name"||k==="file") return pre+"文件名："+p.value;
   if(k==="wf") return "工作流："+({full:"有完整工作流",prompt:"只有提示词",none:"无生成参数"}[p.value]||p.value);
-  return k+":"+p.value;
+  return (p.neg?"-":"")+k+":"+p.value;
 }
 function parseQuery(raw){
-  const q={text:"", tag:[], model:"", sampler:"", size:"", fav:null, type:"",
-           after:0, before:0, name:"", wf:"", parts:[]};
+  const q={text:"", tag:[], notTag:[], lora:[], notLora:[], model:"", notModel:[],
+           sampler:"", notSampler:[], size:"", fav:null, type:"",
+           after:0, before:0, name:"", notName:[], wf:"", parts:[]};
   const src=String(raw||"").trim();
   if(!src) return q;
-  const re=/([A-Za-z_]+):("[^"]*"|[^\s"]*)|("[^"]*"|\S+)/g;   // 支持 "带 空格" 的引号值
+  const re=/(-?)([A-Za-z_]+):("[^"]*"|[^\s"]*)|("[^"]*"|\S+)/g;   // 支持 -key:val 排除与 "带 空格" 引号值
   let m;
+  const replaceSingle=(key, part)=>{
+    for(let i=q.parts.length-1;i>=0;i--) if(!q.parts[i].neg && q.parts[i].key===key) q.parts.splice(i,1);
+    q.parts.push(part);
+  };
   while((m=re.exec(src))){
-    const key=(m[1]||"").toLowerCase();
-    /* F5-P2-7（2026-10-20）：记住**原始 token**（`m[0]`，含引号）。
-       此前 removeCond 只能靠 `key:value` 重新拼，含空格/引号的值会被改写或吞掉引号
-       （`replace(/"/g,"")`）⇒ 删掉一个条件会把别的条件也改了。 */
+    const neg = m[1]==="-";
+    const key=(m[2]||"").toLowerCase();
     const _rawTok = m[0];
     const _pBefore = q.parts.length;
+    let _replacedSingle = false;
     if(key && Q_KEYS[key]){
-      const v=(m[2]||"").replace(/^"|"$/g,"");
-      if(key==="tag"||key==="tags"){                 // 标签可逗号分隔、可重复（AND）
+      const v=(m[3]||"").replace(/^"|"$/g,"").trim();
+      if(!v) continue;                               // 空值操作符（如 "model:"）不生成损坏的空芯片
+      if(key==="tag"||key==="tags"){
         for(const t of v.split(/[,，]/)){
           if(!t.trim()) continue;
-          q.tag.push(t.trim()); q.parts.push({key:"tag", value:t.trim()});
+          (neg?q.notTag:q.tag).push(t.trim()); q.parts.push({key:"tag", value:t.trim(), neg});
         }
-      }else if(key==="model"){ q.model=v; q.parts.push({key, value:v}); }
-      else if(key==="sampler"){ q.sampler=v; q.parts.push({key, value:v}); }
-      else if(key==="size"){ q.size=v.toLowerCase().replace(/\s/g,"").replace("×","x"); q.parts.push({key, value:q.size}); }
-      else if(key==="fav"){ q.fav=/^(1|true|yes|y|是|★)$/i.test(v); q.parts.push({key, value:v}); }
+      }else if(key==="lora"||key==="loras"){
+        for(const t of v.split(/[,，]/)){
+          if(!t.trim()) continue;
+          (neg?q.notLora:q.lora).push(t.trim()); q.parts.push({key:"lora", value:t.trim(), neg});
+        }
+      }else if(key==="model"){
+        if(neg){ q.notModel.push(v); q.parts.push({key, value:v, neg:true}); }
+        else { q.model=v; replaceSingle(key, {key, value:v, neg:false}); _replacedSingle=true; }
+      }else if(key==="sampler"){
+        if(neg){ q.notSampler.push(v); q.parts.push({key, value:v, neg:true}); }
+        else { q.sampler=v; replaceSingle(key, {key, value:v, neg:false}); _replacedSingle=true; }
+      }else if(key==="size"){
+        const sv=v.toLowerCase().replace(/\s/g,"").replace("×","x");
+        q.size=sv; replaceSingle(key, {key, value:sv, neg:false}); _replacedSingle=true;
+      }else if(key==="fav"){ q.fav=/^(1|true|yes|y|是|★)$/i.test(v); replaceSingle(key, {key, value:v, neg:false}); _replacedSingle=true; }
       else if(key==="type"){
         q.type=/^(image|img|图片|图)$/i.test(v)?"image":(/^(video|vid|mp4|视频)$/i.test(v)?"video":"");
-        q.parts.push({key, value:v});
+        replaceSingle(key, {key, value:v, neg:false}); _replacedSingle=true;
       }
-      else if(key==="after"){ q.after=_parseDay(v,false); q.parts.push({key, value:v}); }
-      else if(key==="before"){ q.before=_parseDay(v,true); q.parts.push({key, value:v}); }
-      else if(key==="name"||key==="file"){ q.name=v; q.parts.push({key:"name", value:v}); }
+      else if(key==="after"){ q.after=_parseDay(v,false); replaceSingle(key, {key, value:v, neg:false}); _replacedSingle=true; }
+      else if(key==="before"){ q.before=_parseDay(v,true); replaceSingle(key, {key, value:v, neg:false}); _replacedSingle=true; }
+      else if(key==="name"||key==="file"){
+        if(neg){ q.notName.push(v); q.parts.push({key:"name", value:v, neg:true}); }
+        else { q.name=v; replaceSingle("name", {key:"name", value:v, neg:false}); _replacedSingle=true; }
+      }
       else if(key==="wf"){
         q.wf=/^(full|完整|有完整工作流)$/i.test(v)?"full"
             :/^(prompt|提示词|只有提示词)$/i.test(v)?"prompt"
             :/^(none|无|无生成参数)$/i.test(v)?"none":"";
-        q.parts.push({key, value:v});
+        replaceSingle(key, {key, value:v, neg:false}); _replacedSingle=true;
       }
     }else{
-      const t=(m[3]||m[0]).replace(/^"|"$/g,"");     // 未知前缀/普通文本 → 原样当搜索词
+      const t=(m[4]||m[0]).replace(/^"|"$/g,"");     // 未知前缀/普通文本/普通 -排除词 → 交由搜索处理
       if(t) q.text += (q.text?" ":"")+t;
     }
-    for(let i=_pBefore;i<q.parts.length;i++) q.parts[i].raw = _rawTok;
-    /* X4（2026-10-28）：`tag:a,b` 一条 token 拆成多条 part，此前**每条都顶着整串** ——
-       删掉 a 后剩下的 b 仍按 `tag:a,b` 拼回，a 就复活了（界面看着删了、一刷新又回来）。
-       多条时逐条重建自己的 token；单条仍用原串，保留用户原来的引号写法（F5-P2-7 的初衷）。 */
-    if(q.parts.length - _pBefore > 1)
+    const added = q.parts.length - _pBefore;
+    if(added > 0){
       for(let i=_pBefore;i<q.parts.length;i++)
-        q.parts[i].raw = _condTok(q.parts[i].key, q.parts[i].value);
+        q.parts[i].raw = added > 1 ? _condTok(q.parts[i].key, q.parts[i].value, q.parts[i].neg) : _rawTok;
+    }else if(_replacedSingle && q.parts.length){
+      q.parts[q.parts.length-1].raw = _rawTok;
+    }
   }
   return q;
 }
 /* 把解析出的结构化条件套到结果集上（复杂提示词仍由 /api/search 负责） */
 function queryFilter(v, q, ready){
   if(!q) return v;
-  const needMeta = !!(q.model||q.sampler||q.size||q.wf) && ready!==false;
+  const needMeta = !!(q.model||q.sampler||q.size||q.wf||(q.lora&&q.lora.length)||(q.notLora&&q.notLora.length)
+    ||(q.notModel&&q.notModel.length)||(q.notSampler&&q.notSampler.length)) && ready!==false;
   return v.filter(it=>{
     if(q.type && it.type!==q.type) return false;
     if(q.fav!==null && !!it.fav !== q.fav) return false;
     if(q.name && !it.name.toLowerCase().includes(q.name.toLowerCase())) return false;
+    if(q.notName && q.notName.length){
+      const nl = it.name.toLowerCase();
+      for(const nw of q.notName) if(nl.includes(nw.toLowerCase())) return false;
+    }
     if(q.after && !(it.mtime>=q.after)) return false;
     if(q.before && !(it.mtime<=q.before)) return false;
-    if(q.tag.length){
+    if((q.tag && q.tag.length) || (q.notTag && q.notTag.length)){
       const have=(it.tags||[]).map(t=>t.toLowerCase());
-      for(const t of q.tag){                         // 父标签命中子标签（风格 命中 风格/汉服）
+      for(const t of (q.tag||[])){
         const w=t.toLowerCase();
         if(!have.some(h=>h===w || h.startsWith(w+"/"))) return false;
+      }
+      for(const t of (q.notTag||[])){
+        const w=t.toLowerCase();
+        if(have.some(h=>h===w || h.startsWith(w+"/"))) return false;
       }
     }
     if(needMeta){
       const m=S.metaMap && S.metaMap[it.path];
       if(q.model && !String((m&&m.model)||"").toLowerCase().includes(q.model.toLowerCase())) return false;
+      if(q.notModel && q.notModel.length){
+        const mm=String((m&&m.model)||"").toLowerCase();
+        for(const nm of q.notModel) if(mm.includes(nm.toLowerCase())) return false;
+      }
       if(q.sampler && !String((m&&m.sampler)||"").toLowerCase().includes(q.sampler.toLowerCase())) return false;
+      if(q.notSampler && q.notSampler.length){
+        const ms=String((m&&m.sampler)||"").toLowerCase();
+        for(const ns of q.notSampler) if(ms.includes(ns.toLowerCase())) return false;
+      }
+      if((q.lora && q.lora.length) || (q.notLora && q.notLora.length)){
+        const ls = Array.isArray(m&&m.loras) ? m.loras.map(x=>String(x).toLowerCase()) : [];
+        for(const l of (q.lora||[])){
+          const lw=l.toLowerCase();
+          if(!ls.some(x=>x.includes(lw))) return false;
+        }
+        for(const l of (q.notLora||[])){
+          const lw=l.toLowerCase();
+          if(ls.some(x=>x.includes(lw))) return false;
+        }
+      }
       if(q.size && (!m || !m.w || !m.h || (m.w+"x"+m.h)!==q.size)) return false;
       if(q.wf){
         const cls=(m&&m.wf)||"";
@@ -484,12 +572,10 @@ function queryFilter(v, q, ready){
   });
 }
 /* 删掉某个语法条件（Chips 上的 ✕）→ 重写搜索框再重算 */
-function removeCond(key, value){
+function removeCond(key, value, neg){
   const q=QP; if(!q) return;
-  /* F5-P2-7：删掉匹配的那一条，其余条件**按原始 token 原样拼回**（不再重造引号）。
-     没有 raw 的旧 part（理论上不存在）才退回 `key:value` 的旧写法。 */
-  const rest=(q.parts||[]).filter(p=>!(p.key===key && p.value===value))
-    .map(p=> (p.raw != null && p.raw !== "") ? p.raw : (p.key+":"+p.value));
+  const rest=(q.parts||[]).filter(p=>!(p.key===key && p.value===value && !!p.neg===!!neg))
+    .map(p=> (p.raw != null && p.raw !== "") ? p.raw : _condTok(p.key, p.value, p.neg));
   $("#q").value=[q.text].concat(rest).filter(Boolean).join(" ");
   applyFilter();
 }
@@ -618,22 +704,27 @@ function _gridAnchorBefore(){
   return null;
 }
 
+const _ZH_COLLATOR = (typeof Intl !== "undefined" && Intl.Collator)
+  ? new Intl.Collator("zh", {numeric: false})
+  : {compare: (a, b) => String(a).localeCompare(String(b), "zh")};
+
 function _gridRestoreAnchor(a){
   const gw = document.getElementById("gridwrap");
-  if(!gw || !a) return;
-  let idx = (S.view || []).findIndex(it => it && it.path === a.p);
+  if(!gw || !a || !(S.view && S.view.length)) return;
+  let idx = S.view.findIndex(it => it && it.path === a.p);
+  let targetPath = a.p;
   if(idx < 0){
     /* 原来那张被新条件筛掉了（进「隐藏」档时它本身可能就是 NSFW）：
-       退到同序号的位置，语义上还是「这片区域」，不会甩回顶部。 */
-    idx = Math.max(0, Math.min(a.idx >= 0 ? a.idx : 0, (S.view || []).length - 1));
+       退到同序号的位置，并改按回退条目的 path 定位（而非继续找已消失的 a.p）。 */
+    idx = Math.max(0, Math.min(a.idx >= 0 ? a.idx : 0, S.view.length - 1));
+    targetPath = (S.view[idx] && S.view[idx].path) || "";
   }
-  /* 瀑布流是分批渲染的：目标卡不在 DOM 里就先补渲染到它前面。
-     同步补渲染的开销与「用户本来滚到这里」等价（实测 2500 张整表 ~118 ms）。 */
+  if(!targetPath) return;
   let guard = 0;
   while(S.shown <= idx && S.shown < S.view.length && guard++ < 400) renderMore();
   let el = null;
   for(const d of grid.querySelectorAll(".card[data-p]"))
-    if(d.dataset.p === a.p){ el = d; break; }
+    if(d.dataset.p === targetPath){ el = d; break; }
   if(!el) return;
   gw.scrollTop += (el.getBoundingClientRect().top - gw.getBoundingClientRect().top) - a.off;
   if(typeof mvScrollProg === "function") mvScrollProg();
@@ -683,7 +774,7 @@ function applyFilter(opts){
   }
   v=_applyCommonFilters(v);
   const cmp={mtime_desc:(a,b)=>b.mtime-a.mtime, mtime_asc:(a,b)=>a.mtime-b.mtime,
-    name_asc:(a,b)=>a.name.localeCompare(b.name,"zh"), name_desc:(a,b)=>b.name.localeCompare(a.name,"zh"),
+    name_asc:(a,b)=>_ZH_COLLATOR.compare(a.name,b.name), name_desc:(a,b)=>_ZH_COLLATOR.compare(b.name,a.name),
     size_desc:(a,b)=>b.size-a.size, size_asc:(a,b)=>a.size-b.size};
   v.sort(cmp[s]||cmp.mtime_desc);
   /* ---- 分页：整表排序后只取当前页（参考图口径，替代无限滚动） ---- */
@@ -700,8 +791,10 @@ function applyFilter(opts){
      签名里放 NSFW_MODE 原值，会让「显示 ⇄ 模糊」被当成筛选条件变化 ⇒ PAGE=1、
      posChanged ⇒ scrollTop=0。用派生值后，这两档之间切换对签名完全透明。 */
   const _nsfwSig = (NSFW_MODE === "hide") ? "hide" : "soft";
+  const _loraSig = LORA_FILTER.length ? (LORA_MODE + ":" + LORA_FILTER.slice().sort().join(",")) : "";
   const _sig=[f,s,($("#dateRange")||{}).value||"",raw,[...FMTS].sort().join(","),WFK,cat,
               S.filters.wfClass,S.filters.markState,
+              $("#fModel").value,_loraSig,$("#fSampler").value,$("#fDim").value,
               S.path||"",favMode,libMode,TAG_FILTER.join(","),TAG_EXCLUDE.join(","),
               _nsfwSig,VIEW_MODE,!!S.expandDirs,_collapsed,_shownGroups,PER].join("|");
   /* 审计 F4-P1-2：**筛选语义变了就必须把滚动位置也归零**。
@@ -713,6 +806,7 @@ function applyFilter(opts){
      把它们算进来会让「点一下组头」平白把用户甩回顶部；而它们确实要各自保位。 */
   const _posSig=[f,s,($("#dateRange")||{}).value||"",raw,[...FMTS].sort().join(","),WFK,cat,
                  S.filters.wfClass,S.filters.markState,
+                 $("#fModel").value,_loraSig,$("#fSampler").value,$("#fDim").value,
                  S.path||"",favMode,libMode,TAG_FILTER.join(","),TAG_EXCLUDE.join(","),
                  _nsfwSig,VIEW_MODE,FLOW,PER].join("|");
   const posChanged = (_posSig!==POS_SIG);
@@ -723,7 +817,7 @@ function applyFilter(opts){
      普通文本搜索仍保留命中的文件夹做导航 */
   const dirNav = f!=="fav" && !favMode && libMode!=="recent" && libMode!=="marked";
   const ds = dirNav ? (q.parts.length?[]:S.dirs).filter(d=>!ql || d.name.toLowerCase().includes(ql)) : [];
-  ds.sort((a,b)=>a.name.localeCompare(b.name,"zh"));
+  ds.sort((a,b)=>_ZH_COLLATOR.compare(a.name,b.name));
   const dcards=ds.map(d=>({type:"dir",name:d.name,path:d.path,n:d.n}));
   // 展开文件夹 = 纯导航模式：序列就是「收起卡 + 子文件夹」，隐藏本目录文件
   const dirOnly = dirNav && !ql && S.expandDirs;
@@ -913,7 +1007,9 @@ function keepIdxByPath(keep){
 // 在最后一个 await 之后读取正在展示的路径。请求发出后才打开、翻页或重开都以此刻为准。
 function replaceGridView(view, matches){
   const path=!S.solo && lbSession?.path;
-  S.view=view; S.shown=0; vObs.disconnect(); grid.innerHTML="";
+  S.view=view; S.shown=0; vObs.disconnect();
+  if(typeof mvReleaseVideos==="function") mvReleaseVideos(grid);
+  grid.innerHTML="";
   if(window.jfInvalidate) window.jfInvalidate();
   if(path) keepIdxByPath(path);
   window.mvPublishVisible(matches);
@@ -973,8 +1069,9 @@ window.mvClearPendingFocus=mvClearPendingFocus;
 /* 当前是否挂着依赖元数据的筛选条件（下拉 / 语法 model:·size:·wf: / 工作流类型 / 工作流库） */
 function _filterNeedsMeta(){
   const q=QP;
-  return !!($("#fModel").value||$("#fSampler").value||$("#fDim").value)
-      || !!(q && (q.model||q.sampler||q.size||q.wf))
+  return !!($("#fModel").value||LORA_FILTER.length||$("#fSampler").value||$("#fDim").value)
+      || !!(q && (q.model||q.sampler||q.size||q.wf||(q.lora&&q.lora.length)||(q.notLora&&q.notLora.length)
+          ||(q.notModel&&q.notModel.length)||(q.notSampler&&q.notSampler.length)))
       || !!WFK || libMode==="workflow";
 }
 
@@ -1095,7 +1192,7 @@ async function promptSearch(q, opts){
   const _psig=[raw,scope,f,S.filters.favcat,($("#dateRange")||{}).value||"",
                [...FMTS].sort().join(","),WFK,VIEW_MODE,(NSFW_MODE==="hide"?"hide":"soft"),
                S.filters.wfClass,S.filters.markState,libMode,FLOW,PER,
-               $("#fModel").value,$("#fSampler").value,$("#fDim").value,
+               $("#fModel").value,LORA_FILTER.length?(LORA_MODE+":"+LORA_FILTER.slice().sort().join(",")):"",$("#fSampler").value,$("#fDim").value,
                TAG_FILTER.join(","),TAG_EXCLUDE.join(","),S.path||""].join("|");
   const _posChanged = (_psig!==PS_SIG);
   FILT_SIG=null; POS_SIG=null;  // 清除提示词后回到目录搜索，重新计算页码和滚动位置

@@ -200,7 +200,8 @@ function syncCardTagsInto(cardEl, it){
   let row=cardEl.querySelector(".crdtags .tgs") || cardEl.querySelector(".crdtags");
   if(!row) return;
   const show=tags.slice(0,2);
-  row.innerHTML = show.map(t=>'<span class="ct">'+tagDot(t)+esc(t.split("/").pop())+'</span>').join("")
+  /* 与 gallery.js:782 保持同一套彩色胶囊样式（.ct + tagClass），避免打开大图或更新标签后网格标签变灰变形 */
+  row.innerHTML = show.map(t=>'<span class="ct '+(typeof tagClass==="function"?tagClass(t):"")+'">'+esc(t.split("/").pop())+'</span>').join("")
     + (tags.length>2?'<span class="ct more">+'+(tags.length-2)+'</span>':"");
 }
 /* 卡片构建时若带标签,hover 行预埋 */

@@ -105,7 +105,7 @@
     interval: 1500,                    // 轮询间隔（毫秒）
     maxBackoff: 30000                  // CMV 不在线时的退避上限
   };
-  var PORT = location.port || '80';    // 本页 ComfyUI 端口：只取发给这个端口的件
+  var PORT = location.port || (location.protocol === 'https:' ? '443' : '80');    // 本页 ComfyUI 端口：只取发给这个端口的件
   /* ★ v1.4.0（§6.7 P2-3）：标签页标识。
      PORT 是端口维度 —— 同一端口的两个标签页在服务端看来是一个页面（BRIDGE_SEEN 的 key 是端口）。
      这里给每个标签页一个随机号并随取件上报，服务端另记一份按标签页的账（BRIDGE_TABS），
@@ -140,8 +140,8 @@
       return (raw && typeof raw === 'object') ? raw : {};
     } catch (e) { return {}; }
   })();
-  function markDone(seq) {
-    done[seq] = 1;
+  function markDone(seq, kind) {
+    done[seq] = kind === 'drop' ? 'drop' : 'ack';
     try {
       var ks = Object.keys(done);
       if (ks.length > DONE_KEEP) {
@@ -405,29 +405,24 @@
     //    同一件），回执仍要带上它自己的 claim，但服务端那边这一轮的记录早已换了 —— 无所谓：
     //    claim 对不上会被忽略，件早已销毁，效果与「重复确认」一致。
     var claim = it.claim;
-    if (done[seq]) return report('ack', seq, null, claim);   // 已了结过的重复投递：直接确认掉，不重载
-    /* ★ P1-33：载入已与取件循环解耦（不再是 busy 期间 await），于是「同一件」在
-       上一轮还在等 ComfyUI 前端时就可能被服务端重投一次 —— 必须挡住并发载入，
-       否则会真的载入两遍。loading 在载入结束（成功/失败/放弃）后清除。 */
+    if (done[seq]) {
+      return done[seq] === 'drop'
+        ? report('drop', seq, { reason: 'max-tries', name: it.name || '' }, claim)
+        : report('ack', seq, null, claim);
+    }
     if (loading[seq]) { log('#' + seq + ' 正在载入中，跳过这次重复投递'); return Promise.resolve(); }
     loading[seq] = 1;
     tries[seq] = (tries[seq] || 0) + 1;
     log('取到 #' + seq, it.name || '', '（第 ' + tries[seq] + ' 次尝试）');
     return doLoad(it).then(function (ok) {
       if (ok) {
-        markDone(seq);
+        markDone(seq, 'ack');
         return report('ack', seq, null, claim);
       }
       if (tries[seq] >= MAX_TRIES) {             // 连着失败这么多轮：放弃并明确告知
         notify('error', '已放弃载入（连续失败 ' + tries[seq] + ' 次）：'
                + (it.name || '工作流') + '。可在 ComfyMediaViewer 里重新发送');
-        /* ★ v1.4.0（§6.7 P2-2）：这里原先是 report('ack') —— 而 ack 在服务端是
-           「已成功载入」的语义，于是「放弃」被记成「送达成功」：件销毁、无记录、
-           CMV 侧完全不知道，用户以为工作流已经进画布了。
-           现在发 drop：件同样终结（不再重投），但服务端会留一条账，
-           由 /api/bridge/status 交给 CMV ⇒ 用户下次推送时能看到「有件被放弃了」。 */
-        markDone(seq);                           // 先记住「已了结」：万一 drop 请求没送到，
-                                                 // 服务端 120s 后重投时也不会再试一遍（会被直接 ack）
+        markDone(seq, 'drop');                   // 记住终结结果为 drop：若本次 drop 请求失败，重投后仍发 drop 而非误报 ack
         return report('drop', seq, { reason: 'max-tries', name: it.name || '' }, claim);
       }
       // 放回队列，**带退避**后重投（服务端按 try 给件打 not_before）
@@ -518,7 +513,7 @@
            服务端 BRIDGE_TTL(25s) 判定本页已死 ⇒ CMV 另开窗口，用户拿到两份工作流。
            这里**先把 busy 释放掉**（下面的 .then 收尾会立刻续上下一次 tick），
            apply() 自己在后台跑；用 loading 序号保证同一件不会被并发载入两次。 */
-        apply(it);
+        apply(it).catch(function (e) { log('载入异常:', e && e.message || e); });
       })
       .catch(function (e) {
         /* ⚠️ 超时必须与「网络不通」分开：abort 抛 AbortError，说明 CMV 还活着但不回话，

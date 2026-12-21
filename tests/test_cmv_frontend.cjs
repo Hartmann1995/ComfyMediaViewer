@@ -733,3 +733,166 @@ test("reopening the same path invalidates delete confirmation and delayed tag ev
   assert.deepEqual(context.S.items[0].tags,["old"]);
   assert.equal(context.S.items[1].tags,undefined);
 });
+
+test("parseQuery and queryFilter handle lora, exclusions, empty operators and single-key dedup", () => {
+  const {context, S} = searchGrid();
+  const parsed = context.parseQuery('model:old model:flux lora:soft,detail -lora:bad -tag:wip -name:draft model: tag:, hero');
+  assert.equal(parsed.model, "flux");
+  assert.deepEqual([...parsed.lora], ["soft", "detail"]);
+  assert.deepEqual([...parsed.notLora], ["bad"]);
+  assert.deepEqual([...parsed.notTag], ["wip"]);
+  assert.deepEqual([...parsed.notName], ["draft"]);
+  assert.equal(parsed.text, "hero");
+  const modelParts = parsed.parts.filter(p => p.key === "model" && !p.neg);
+  assert.equal(modelParts.length, 1);
+  assert.equal(modelParts[0].value, "flux");
+  assert.equal(modelParts[0].raw, "model:flux");
+  assert.ok(parsed.parts.every(p => p.value && p.raw !== "tag:,"));
+
+  const items = [
+    {path:"a.png", name:"hero_01.png", type:"image", tags:["keep"]},
+    {path:"b.png", name:"hero_02.png", type:"image", tags:["keep"]},
+    {path:"c.png", name:"draft_03.png", type:"image", tags:["keep"]},
+    {path:"d.png", name:"hero_04.png", type:"image", tags:["wip"]},
+  ];
+  S.metaMap = {
+    "a.png": {model:"flux-dev", loras:["soft_glow.safetensors", "detail_xl.safetensors"]},
+    "b.png": {model:"flux-dev", loras:["soft_glow.safetensors", "detail_xl.safetensors", "bad_lora.safetensors"]},
+    "c.png": {model:"flux-dev", loras:["soft_glow.safetensors", "detail_xl.safetensors"]},
+    "d.png": {model:"flux-dev", loras:["soft_glow.safetensors", "detail_xl.safetensors"]},
+  };
+  const filtered = context.queryFilter(items, parsed);
+  assert.deepEqual(filtered.map(x => x.path), ["a.png"]);
+});
+
+test("syncCardTagsInto preserves tinted .ct pill classes matching gallery cards", () => {
+  const row = {innerHTML:""};
+  const cardEl = {querySelector: sel => sel === ".crdtags .tgs" ? row : null};
+  const ctx = vm.createContext({
+    LIST_VIEW: false,
+    tagClass: t => "tc-" + t.length,
+    esc: s => String(s).replace(/</g, "&lt;"),
+  });
+  vm.runInContext(section(source("frontend/js/tags.js"),
+    "function syncCardTagsInto(cardEl, it)", "/* 卡片构建时若带标签"), ctx);
+  ctx.syncCardTagsInto(cardEl, {tags:["角色/八奈见", "光影", "隐藏溢出"]});
+  assert.match(row.innerHTML, /class="ct tc-6">八奈见<\/span>/);
+  assert.match(row.innerHTML, /class="ct tc-2">光影<\/span>/);
+  assert.match(row.innerHTML, /class="ct more">\+1<\/span>/);
+  assert.doesNotMatch(row.innerHTML, /class="ctd"/);
+});
+
+test("compare prompt diff highlights unique tokens and collapses shared tokens safely", () => {
+  const ctx = vm.createContext({
+    esc: s => String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"),
+  });
+  vm.runInContext(section(source("frontend/js/viewer.js"),
+    "function _cmpPromptDiffHtml(texts, idx)", "async function loadCmpDiff"), ctx);
+  const htmlA = ctx._cmpPromptDiffHtml(["1girl, sunlit pier, <script>", "1girl, snowy window"], 0);
+  const htmlB = ctx._cmpPromptDiffHtml(["1girl, sunlit pier, <script>", "1girl, snowy window"], 1);
+  assert.match(htmlA, /class="cd-tok-add">sunlit pier<\/span>/);
+  assert.match(htmlA, /class="cd-tok-add">&lt;script&gt;<\/span>/);
+  assert.match(htmlA, /另有 1 个相同词条/);
+  assert.match(htmlB, /class="cd-tok-add">snowy window<\/span>/);
+  assert.doesNotMatch(htmlB, /sunlit pier/);
+});
+
+test("bridge records drop separately from ack so failed workflow loads replay drop on redelivery", async () => {
+  const reports = [];
+  let pulls = 0;
+  const client = bridge({
+    manual: "http://127.0.0.1:8765",
+    app: {loadGraphData: async () => { throw new Error("bad graph"); }},
+    fetch: async (url, init) => {
+      const u = new URL(url);
+      if (u.pathname === "/api/pull") {
+        pulls++;
+        return response(pulls <= 4 ? {seq: 7, claim: "c" + pulls, workflow: {nodes: []}} : {seq: 0});
+      }
+      if (u.pathname === "/api/pull/ack" || u.pathname === "/api/pull/nack" || u.pathname === "/api/pull/drop") {
+        reports.push([u.pathname, Number(u.searchParams.get("seq")), u.searchParams.get("claim")]);
+      }
+      return response({ok: true});
+    },
+  });
+  for (let i = 0; i < 4; i++) {
+    client.visible();
+    await flush();
+  }
+  assert.deepEqual(reports.map(r => r[0]), ["/api/pull/nack", "/api/pull/nack", "/api/pull/drop", "/api/pull/drop"]);
+  assert.equal(reports[3][1], 7);
+  assert.equal(reports[3][2], "c4");
+});
+
+test("desktop shell handles shell-ready idempotently, listens to startup event, and allows selecting text in bootErr", async () => {
+  const base = "http://127.0.0.1:8770";
+  const events = {}, bootEvents = {}, tauriListeners = {}, classes = [], calls = [];
+  const frame = {
+    src: "about:blank", contentWindow: {},
+    classList: {add: mark => classes.push(mark)},
+    addEventListener: (name, fn) => { events[name] = fn; },
+  };
+  const elements = {
+    "app-frame": frame,
+    boot: {
+      classList: {add: mark => classes.push(mark)},
+      addEventListener: (name, fn) => { bootEvents[name] = fn; },
+    },
+    winctrls: {querySelectorAll: () => []},
+  };
+  const ctx = vm.createContext({
+    window: {
+      __TAURI__: {
+        window: {getCurrentWindow: () => ({startDragging: () => calls.push("drag")})},
+        core: {invoke: async name => { calls.push(name); return {}; }},
+        event: {listen: (name, fn) => { tauriListeners[name] = fn; return Promise.resolve(); }},
+      },
+      addEventListener: (name, fn) => { events[name] = fn; },
+    },
+    document: {getElementById: id => elements[id]},
+    location: {href: "http://tauri.localhost/"},
+    URL, console: {warn: () => {}},
+    setTimeout: (fn, ms) => { if (ms !== 250) fn(); },
+  });
+  vm.runInContext(source("tauri-app/frontend/app.js"), ctx);
+  await flush();
+  // Clicking inside #bootErr must NOT trigger window drag; outside #bootErr must trigger drag
+  bootEvents.mousedown({button: 0, target: {closest: sel => sel === "#bootErr" ? {} : null}});
+  bootEvents.mousedown({button: 0, target: {closest: () => null}});
+  assert.deepEqual(calls.filter(c => c === "drag"), ["drag"]);
+  // Event-driven startup ready immediately navigates iframe
+  assert.equal(typeof tauriListeners["cmv-startup-ready"], "function");
+  tauriListeners["cmv-startup-ready"]({payload: base});
+  assert.equal(frame.src, base + "/");
+  // Both shell-ready postMessage and iframe load fire -> desktop_frontend_loaded called only once
+  events.message({origin: base, source: frame.contentWindow, data: {mv: "shell-ready"}});
+  events.load();
+  assert.deepEqual(classes, ["ready", "hide", "gone"]);
+  assert.equal(calls.filter(c => c === "desktop_frontend_loaded").length, 1);
+});
+
+test("darkroom skin does not shadow #batchBar.on or #vidBar.on with display:none", () => {
+  const css = source("frontend/css/skin-darkroom.css");
+  const batchBlock = section(css, 'html[data-skin="darkroom"] #batchBar{', "}");
+  const vidBlock = section(css, 'html[data-skin="darkroom"] #vidBar{', "}");
+  assert.doesNotMatch(batchBlock, /display\s*:\s*none/i);
+  assert.doesNotMatch(vidBlock, /display\s*:\s*none/i);
+});
+
+test("sidebar multi-select LORA_FILTER supports AND and OR matching", () => {
+  const {context, S, run} = searchGrid();
+  const items = [
+    {path:"a.png", type:"image"},
+    {path:"b.png", type:"image"},
+    {path:"c.png", type:"image"},
+  ];
+  S.metaMap = {
+    "a.png": {loras:["krea/soft.safetensors", "krea/detail.safetensors"]},
+    "b.png": {loras:["krea/soft.safetensors"]},
+    "c.png": {loras:["other.safetensors"]},
+  };
+  run('LORA_FILTER = ["krea/soft.safetensors", "krea/detail.safetensors"]; LORA_MODE = "and";');
+  assert.deepEqual(context.metaFilter(items, true).map(x => x.path), ["a.png"]);
+  run('LORA_MODE = "or";');
+  assert.deepEqual(context.metaFilter(items, true).map(x => x.path), ["a.png", "b.png"]);
+});

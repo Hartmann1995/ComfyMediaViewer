@@ -35,8 +35,10 @@
    总高会偏（实测 110px 档偏 +77%）。gallery.js 的 mvCvRelayout() 先挂这个类
    逼所有卡片按新列宽真实排一遍，把记忆刷成新值，下一帧再摘掉。 */
 #grid.cv-off > .card{content-visibility:visible !important;contain-intrinsic-size:none !important}
-/* 列表视图：卡片是「左图右文」的横条（48px 档），拿方卡高度占位会差 4 倍 —— 整条关掉。 */
-body.list-view #grid > .card{content-visibility:visible !important;contain-intrinsic-size:none !important}
+/* 列表视图：卡片是「左图右文」的横条（48px 档），单独给匹配行高的 intrinsic size 保留虚拟跳过收益。 */
+body.list-view #grid > .card:not(.dir):not(.tl-head):not(.tl-more){
+  content-visibility:auto !important;
+  contain-intrinsic-size:auto calc(48px*var(--fsx)) !important}
 #sent{height:1px}
 /* 筛选状态条：当前生效的条件 + 一键清除 */
 #filterChips{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2);
