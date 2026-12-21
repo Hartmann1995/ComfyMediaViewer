@@ -6,6 +6,18 @@
 
 ---
 
+## V2.14.0（2026-12-21）
+
+- **对比模式升级**：并排对比新增**同步缩放与平移**（带边界夹紧）、底部**配方 Diff 抽屉**（仅高亮不同的模型/采样器/参数/LoRA 与提示词独有词条）、每格快捷**收藏 / 删图**浮层及 NSFW 模糊/单格揭开；双图滑块对比支持 Pointer Events（鼠标+触屏）与 **A ⇄ B 互换**，自动跳过误选视频并在退出时释放图片请求。
+- **侧栏多选 LoRA 筛选与排除搜索**：将 LoRA 筛选升级为有界宽度的**自定义可搜索多选面板**，支持 `同时(AND) / 任一(OR)` 匹配与模型下拉长名省略；搜索框新增 `lora:` 与 `-词` / `-lora:` / `-model:` / `-tag:` / `-sampler:` / `-name:` 排除语法，过滤空操作符并去重单值 chip；大图右侧 `Alt + 点击` 可一键按模型/采样器/LoRA 筛选。
+- **忽略文件与中间产物规则**：在「设置 → 行为」新增按根目录保存的通配符排除规则（`/api/exclude`）与一键预设（含 **MiniMax H3 占位图与重复缓存** 与常见临时文件），列表、索引、搜索、NSFW、查重与统计全链路跳过且绝不删除磁盘文件。
+- **视频原比例自适应与提示词索引**：纯 Python 快速读取 MP4/MOV/M4V（探头+尾及 90°/270° 旋转矩阵）与 WebM/MKV 宽高，并配合前端 `loadedmetadata` 兜底，让「原比例铺满」布局下的视频卡片按真实比例贴合无黑边；同时将 `.mp4/.webm/.mov/.m4v/.mkv` 纳入提示词索引与 `meta_batch`。
+- **ComfyUI 解析器扩展（`PARSER_VER = 36`）**：新增 `WanVideo*`（模型/LoRA/文本/采样/空潜变量）、`Nunchaku*`（含 `lora_strength`）、`FaceDetailer` / `UltimateSDUpscale`、`CLIPTextEncodeSDXL`（双文本）、`CLIPTextEncodeFlux`（双文本 + `guidance`）、`DualCFGGuider`、`FlipSigmas` 透传与更多保存节点；支持多段双采分别记录并检索各阶段独立提示词。
+- **大图快捷键与暗房皮肤修复**：大图新增 `S` 收藏、`C` 复制提示词、`Z` 100% 缩放切换与 `1–4 / 0` 标记快捷键；修复暗房皮肤下 `#batchBar` 与 `#vidBar` 的 `display:none` 权重覆盖导致批量操作栏与视频播放条隐身的问题；修复网格卡片彩色标签被覆盖成灰点、列表视图 $O(N^2)$ 卡顿、视频流未释放与桥接 `drop` 重投误报 `ack` 等前端缺陷。
+- **后端安全、并发与桌面壳稳定性**：`do_POST` 前置同源/类型/鉴权校验、修复多 Cookie 鉴权与 `/api/trash_thumb` 32 位 hex key 兼容、封堵局域网只读下的破坏性子操作、引入并发信号量限流与缩略图单飞去重、`find_dupes` 启用鸽巢多索引分桶加速；Tauri 桌面壳增加编译期 `.backend.stamp` 指纹跳过热启动 44MB 读盘、`MoveFileExW` 抗杀软锁原子替换、退出优雅调用 `/api/shutdown` 清理 `_MEI*`、事件驱动 `cmv-startup-ready`、便携取消静默退出码 `42` 以及 `#bootErr` 允许划选复制。
+
+---
+
 ## V2.13.11 正式版（2026-12-12）
 
 [下载 Windows 桌面版与使用说明书](https://github.com/Hartmann1995/ComfyMediaViewer/releases/tag/v2.13.11) · [修复与验收记录 #10](https://github.com/Hartmann1995/ComfyMediaViewer/pull/10)

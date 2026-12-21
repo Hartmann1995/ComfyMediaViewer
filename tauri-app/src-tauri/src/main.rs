@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use tauri::{Manager, RunEvent, WebviewWindow};
+use tauri::{Emitter, Manager, RunEvent, WebviewWindow};
 
 #[derive(Clone, Default, serde::Serialize)]
 struct StartupStatus {
@@ -224,7 +224,10 @@ mod win32 {
         pub fn OpenThread(access: u32, inherit: i32, thread: u32) -> Handle;
         pub fn ResumeThread(thread: Handle) -> u32;
         pub fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
+        pub fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
     }
+    pub const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    pub const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
 }
 
 #[link(name = "bcrypt")]
@@ -301,12 +304,66 @@ fn backend_is_current(current: Option<&[u8]>, embedded: &[u8]) -> bool {
     matches!(current, Some(cur) if cur == embedded)
 }
 
+const EMBEDDED_STAMP: &str = env!("CMV_BACKEND_STAMP");
+
+fn file_mtime_key(meta: &std::fs::Metadata) -> Option<(u64, u32)> {
+    let dur = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some((dur.as_secs(), dur.subsec_nanos()))
+}
+
+fn stamp_matches(target: &Path, stamp_path: &Path) -> bool {
+    if EMBEDDED_STAMP.is_empty() {
+        return false;
+    }
+    let Ok(meta) = std::fs::metadata(target) else { return false };
+    if meta.len() as usize != BACKEND_BYTES.len() {
+        return false;
+    }
+    let Some((secs, nanos)) = file_mtime_key(&meta) else { return false };
+    let Ok(saved) = std::fs::read_to_string(stamp_path) else { return false };
+    saved.trim() == format!("{}:{secs}:{nanos}:{EMBEDDED_STAMP}", meta.len())
+}
+
+fn write_stamp(target: &Path, stamp_path: &Path) {
+    if EMBEDDED_STAMP.is_empty() {
+        return;
+    }
+    if let Ok(meta) = std::fs::metadata(target) {
+        if let Some((secs, nanos)) = file_mtime_key(&meta) {
+            let _ = std::fs::write(stamp_path, format!("{}:{secs}:{nanos}:{EMBEDDED_STAMP}", meta.len()));
+        }
+    }
+}
+
+fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let src_w: Vec<u16> = src.as_os_str().to_string_lossy().encode_utf16().chain(Some(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().to_string_lossy().encode_utf16().chain(Some(0)).collect();
+    let flags = win32::MOVEFILE_REPLACE_EXISTING | win32::MOVEFILE_WRITE_THROUGH;
+    let mut last_err = std::io::Error::other("MoveFileExW failed");
+    // Defender 实时扫描刚落盘的未签名 44MB exe 时可能短暂持有共享锁：短退避重试，绝不先删旧版
+    for attempt in 0..6 {
+        let ok = unsafe { win32::MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), flags) };
+        if ok != 0 {
+            return Ok(());
+        }
+        last_err = std::io::Error::last_os_error();
+        let code = last_err.raw_os_error().unwrap_or(0);
+        // 32 = ERROR_SHARING_VIOLATION, 5 = ERROR_ACCESS_DENIED (AV scan lock)
+        if (code == 32 || code == 5) && attempt < 5 {
+            std::thread::sleep(Duration::from_millis(150 * (attempt as u64 + 1)));
+            continue;
+        }
+        break;
+    }
+    Err(last_err)
+}
+
 /// 释放嵌入的后端 exe：%LOCALAPPDATA%\ComfyMediaViewer\backend\ComfyMediaViewer.exe。
-/// 内容与嵌入的不一致（或文件读不到）才重写。
-///
-/// 返回值第二项 = 本次是否真的重写了（true 表示换了新后端）。启动计时靠它区分
-/// 「比一遍」与「写 45 MB」两种成本 —— 后者在有实时防护的机器上能差两个数量级。
+/// 热启动先校 .stamp（零 44MB 读盘/缺页）；不一致才落回全量字节比对并原子替换。
 fn ensure_backend_extracted() -> Result<(PathBuf, bool), String> {
+    if EXITING.load(Ordering::Acquire) {
+        return Err("桌面窗口正在退出".into());
+    }
     let base = std::env::var("LOCALAPPDATA")
         .map_err(|_| "无法定位 LOCALAPPDATA".to_string())?;
     let dir = PathBuf::from(base)
@@ -315,9 +372,13 @@ fn ensure_backend_extracted() -> Result<(PathBuf, bool), String> {
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("创建后端目录失败: {e}"))?;
     let target = dir.join(BACKEND_EXE_NAME);
+    let stamp = dir.join(".backend.stamp");
+    if stamp_matches(&target, &stamp) {
+        trace("ensure_backend: 命中版本指纹缓存（跳过 44MB 读盘比对）");
+        return Ok((target, false));
+    }
     trace("ensure_backend: 开始读已部署后端");
 
-    // 读不到（不存在 / 被占用 / 无权限）一律当作需要重写，交给出错路径去报。
     let current = std::fs::read(&target).ok();
     let redeploy = !backend_is_current(current.as_deref(), BACKEND_BYTES);
     trace(&format!(
@@ -325,49 +386,38 @@ fn ensure_backend_extracted() -> Result<(PathBuf, bool), String> {
         current.as_ref().map(|c| c.len()).unwrap_or(0),
         redeploy
     ));
-    if redeploy {
-        // P2-2：临时文件用**固定名**复用，所以上一轮失败留下的残骸必须先清掉 ——
-        // 否则下一次 write 会覆盖它（还好），但失败分支返回时没人负责删，
-        // 45 MB 的空壳就永久留在用户目录里，而且每次启动都要重写一遍（无收敛）。
-        let tmp = dir.join(".backend.tmp");
-        // 清残骸失败不致命（多半是上一轮的杀软扫描还没放手），紧接着的 write 会如实报错。
-        if tmp.exists() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        if let Err(e) = std::fs::write(&tmp, BACKEND_BYTES) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("写入后端失败: {e}"));
-        }
-        trace("ensure_backend: 临时文件已写完");
-        // Windows 上 rename 不能覆盖已存在文件，先移除旧版。
-        //
-        // P1-37：旧实现是 `let _ = std::fs::remove_file(&target);` —— 错误被吞掉。
-        // 而 Windows 上删除**正在运行的映像**必然失败（Access is denied），于是
-        // 下一步 rename 也必然失败，用户只看到笼统的「部署后端失败」，看不到真因。
-        // 现在：删除失败时把原因**带进错误信息**，并明确提示是旧进程占用。
-        if let Err(e) = std::fs::remove_file(&target) {
-            if target.exists() {
-                // 文件还在 ⇒ 删除确实失败了，后面 rename 必定也失败，直接报真因
-                let _ = std::fs::remove_file(&tmp);
-                return Err(format!(
-                    "部署后端失败：无法替换旧版后端（{e}）。\
-                     通常是有旧的 ComfyMediaViewer 进程仍在运行占用了该文件，\
-                     请在任务管理器中结束它后重试。目标文件：{}",
-                    target.display()
-                ));
-            }
-            // 文件本来就不存在（首次释放）——正常路径，继续
-        }
-        if let Err(e) = std::fs::rename(&tmp, &target) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!(
-                "部署后端失败: {e}（目标 {}）",
-                target.display()
-            ));
-        }
-        trace("ensure_backend: 重命名完成");
+    if !redeploy {
+        write_stamp(&target, &stamp);
+        return Ok((target, false));
     }
-    Ok((target, redeploy))
+    if EXITING.load(Ordering::Acquire) {
+        return Err("桌面窗口正在退出".into());
+    }
+    let tmp = dir.join(".backend.tmp");
+    if tmp.exists() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    if let Err(e) = std::fs::write(&tmp, BACKEND_BYTES) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写入后端失败: {e}"));
+    }
+    trace("ensure_backend: 临时文件已写完");
+    if EXITING.load(Ordering::Acquire) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("桌面窗口正在退出".into());
+    }
+    if let Err(e) = replace_file_atomic(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "部署后端失败：无法原子替换旧版后端（{e}）。\
+             若有旧的 ComfyMediaViewer 进程仍在运行占用该文件，请在任务管理器中结束它后重试。\
+             目标文件：{}",
+            target.display()
+        ));
+    }
+    write_stamp(&target, &stamp);
+    trace("ensure_backend: 原子替换完成");
+    Ok((target, true))
 }
 
 /// 桌面壳自己的 exe 所在目录 —— 也就是用户「放程序的地方」。
@@ -391,7 +441,7 @@ fn spawn_backend(port: u16, children: &Mutex<Option<Child>>) -> Result<(), Strin
     trace(&format!("spawn_backend: 磁盘文件就位（本次重写={redeploy}），准备 CreateProcess"));
     let _ = BACKEND_EXE.set(path.clone());
     let mut cmd = Command::new(&path);
-    cmd.args(["--port", &port.to_string(), "--no-browser"]);
+    cmd.args(["--port", &port.to_string(), "--no-browser", "--strict-port"]);
     cmd.env("CMV_PORTABLE_PROMPT", portable_prompt_name());
     if let Some(dir) = app_dir() {
         cmd.arg("--app-dir").arg(dir);
@@ -495,7 +545,40 @@ fn resume_backend(child: &Child) -> Result<(), String> {
     }
 }
 
+fn request_graceful_shutdown() {
+    let (Some(&port), Some(token)) = (BACKEND_PORT.get(), SHELL_TOKEN.get()) else {
+        return;
+    };
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+        let req = format!(
+            "POST /api/shutdown HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Content-Type: application/json\r\n\
+             X-CMV-Shell-Token: {token}\r\n\
+             Content-Length: 2\r\n\
+             Connection: close\r\n\r\n{{}}"
+        );
+        let _ = stream.write_all(req.as_bytes());
+        let mut buf = [0u8; 128];
+        let _ = stream.read(&mut buf);
+    }
+}
+
 fn stop_backend(child: &mut Child) {
+    // 先通知后端优雅退出（运行 finally 并让 PyInstaller 自清 %TEMP%\_MEI*），最多等 1.5s，超时再强杀
+    if matches!(child.try_wait(), Ok(None)) {
+        request_graceful_shutdown();
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < deadline {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
     let job_stopped = BACKEND_JOB.get().is_some_and(|&job| {
         unsafe { win32::TerminateJobObject(job as win32::Handle, 1) != 0 }
     });
@@ -816,22 +899,25 @@ fn process_image(pid: u32) -> Option<PathBuf> {
 /// 那里任何 I/O 都会失败，不能把「查不到」当成「不是同一个」。
 fn norm_path_text(s: &str) -> String {
     let t = s.replace('/', "\\");
-    // `\\?\UNC\srv\share` → `\\srv\share`；`\\?\C:\x` → `C:\x`
-    let t = if let Some(rest) = t.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{}", rest)
+    // `\\?\UNC\srv\share`（不区分大小写）→ `\\srv\share`；`\\?\C:\x` → `C:\x`
+    let t = if t.len() >= 8 && t.is_char_boundary(8) && t[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+        format!(r"\\{}", &t[8..])
     } else if let Some(rest) = t.strip_prefix(r"\\?\") {
         rest.to_string()
     } else {
         t
     };
-    let abs = t.starts_with('\\');
     let unc = t.starts_with(r"\\");          // UNC 根 `\\srv\share` 要保住两个前导反斜杠
+    let has_drive = t.len() >= 2 && t.as_bytes()[0].is_ascii_alphabetic() && t.as_bytes()[1] == b':';
+    let abs = t.starts_with('\\') || has_drive;
     let mut parts: Vec<&str> = Vec::new();
     for seg in t.split('\\') {
         match seg {
             "" | "." => {}                       // 连续分隔符 / 当前目录
             ".." => {
-                if parts.last().map_or(false, |x| *x != "..") {
+                // 不弹出 Windows 盘符根（如 C:\..\foo → c:\foo）
+                let min_len = if has_drive { 1 } else { 0 };
+                if parts.len() > min_len && parts.last().map_or(false, |x| *x != "..") {
                     parts.pop();
                 } else if !abs {
                     parts.push("..");            // 相对路径的 `..` 要留着
@@ -843,7 +929,7 @@ fn norm_path_text(s: &str) -> String {
     let mut out = String::new();
     if unc {
         out.push_str(r"\\");                     // UNC 根保住两个前导反斜杠
-    } else if abs {
+    } else if !has_drive && abs {
         out.push('\\');
     }
     out.push_str(&parts.join("\\"));
@@ -1039,16 +1125,18 @@ const BOOT_TAIL_MAX: usize = 400;
 
 static BOOT_TAIL: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 static BOOT_DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SHELL_LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SHELL_LOG_PATH_CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 fn shell_log_path() -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")?;
-    let dir = PathBuf::from(base).join("ComfyMediaViewer");
-    let _ = std::fs::create_dir_all(&dir);
-    Some(dir.join("shell.log"))
+    SHELL_LOG_PATH_CACHE.get_or_init(|| {
+        let base = std::env::var_os("LOCALAPPDATA")?;
+        let dir = PathBuf::from(base).join("ComfyMediaViewer");
+        let _ = std::fs::create_dir_all(&dir);
+        Some(dir.join("shell.log"))
+    }).clone()
 }
 
-/// 超过上限就把 shell.log 挪成 shell.log.1（只留一代，旧的直接覆盖）。
-/// 不这么做的话，每双击一次都追几行，一年就是几十 MB，用户还找不到在哪。
 fn rotate_shell_log(path: &std::path::Path) {
     let too_big = std::fs::metadata(path).map(|m| m.len() > SHELL_LOG_MAX).unwrap_or(false);
     if !too_big {
@@ -1067,6 +1155,7 @@ fn append_shell_log(line: &str) {
         tail.push(line.to_string());
     }
     let Some(path) = shell_log_path() else { return };
+    let _guard = SHELL_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     rotate_shell_log(&path);
     let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs()).unwrap_or(0);
@@ -1125,9 +1214,10 @@ fn open_external_url(url: &str) {
         fn ShellExecuteW(hwnd: usize, operation: *const u16, file: *const u16,
                          parameters: *const u16, directory: *const u16, show: i32) -> isize;
     }
+    let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
     let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
     let result = unsafe {
-        ShellExecuteW(0, std::ptr::null(), target.as_ptr(), std::ptr::null(), std::ptr::null(), 1)
+        ShellExecuteW(0, verb.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), 1)
     };
     if result <= 32 {
         append_shell_log(&format!("[navigation] 无法打开系统浏览器（{result}）"));
@@ -1160,6 +1250,9 @@ fn main() {
     // 注意：panic 期间再 spawn taskkill 在 Windows 上可行（纯 CreateProcess）。
     std::panic::set_hook(Box::new(|info| {
         append_shell_log(&format!("[panic] {info}"));
+        if let Some(&job) = BACKEND_JOB.get() {
+            unsafe { let _ = win32::TerminateJobObject(job as win32::Handle, 1); }
+        }
         if let Some(pid) = BACKEND_PID.get() {
             let _ = kill_backend_tree(*pid);
         }
@@ -1245,9 +1338,16 @@ fn main() {
                 match wait_backend(&state.0, port, BACKEND_TIMEOUT) {
                     WaitOutcome::Ready => {
                         trace("后端就绪，开始导航 iframe");
-                        STARTUP_STATUS.lock().unwrap_or_else(|e| e.into_inner()).url =
-                            Some(format!("http://127.0.0.1:{port}"));
-
+                        let url = format!("http://127.0.0.1:{port}");
+                        STARTUP_STATUS.lock().unwrap_or_else(|e| e.into_inner()).url = Some(url.clone());
+                        let _ = win.emit("cmv-startup-ready", url);
+                    }
+                    // 用户取消便携目录选择弹窗（portable_data.CANCELED_EXIT_CODE = 42）：静默退出，不误报崩溃
+                    WaitOutcome::ChildExited(Some(42)) => {
+                        trace("用户取消了便携目录选择，桌面壳正常退出");
+                        EXITING.store(true, Ordering::Release);
+                        handle.exit(0);
+                        return;
                     }
                     // P1-3：后端起来了又立刻死（bind 失败 / 缺运行库 / 被杀软拦）——
                     // 立刻报，并把退出码与日志位置写清楚，不再白等满 60 秒。
@@ -1256,7 +1356,7 @@ fn main() {
                             &win,
                             &format!(
                                 "后端进程启动后立即退出（退出码 {}），端口 {port} 未就绪。\
-                                 详细原因见 %LOCALAPPDATA%\\ComfyMediaViewer\\backend\\cmv-data\\logs\\cmv.log",
+                                 详细原因见 %LOCALAPPDATA%\\ComfyMediaViewer\\logs\\cmv.log（便携模式下见 cmv-data\\logs\\cmv.log）",
                                 code.map(|c| c.to_string()).unwrap_or_else(|| "未知".into())
                             ),
                         );
@@ -1655,5 +1755,44 @@ mod tests {
         // 词法上它们显然不同：证明判据不是靠字符串
         assert_ne!(norm_path_text(&via_link.to_string_lossy()),
                    norm_path_text(&f.to_string_lossy()));
+    }
+
+    #[test]
+    fn norm_path_text_handles_lowercase_unc_and_drive_root_parent() {
+        assert_eq!(norm_path_text(r"\\?\unc\Srv\Share\App.exe"), r"\\srv\share\app.exe");
+        assert_eq!(norm_path_text(r"\\?\Unc\Srv\Share\Dir\..\App.exe"), r"\\srv\share\app.exe");
+        assert_eq!(norm_path_text(r"C:\..\Windows\App.exe"), r"c:\windows\app.exe");
+        assert_eq!(norm_path_text(r"C:\..\..\"), r"c:\");
+    }
+
+    #[test]
+    fn replace_file_atomic_overwrites_existing_target() {
+        let fixture = PathFixture::new("atomic");
+        let root = &fixture.0;
+        let dst = root.join("backend.exe");
+        let src = root.join("backend.exe.tmp");
+        std::fs::write(&dst, b"old-binary").unwrap();
+        std::fs::write(&src, b"new-binary-v2").unwrap();
+        replace_file_atomic(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new-binary-v2");
+        assert!(!src.exists());
+    }
+
+    #[test]
+    fn stamp_matches_tracks_size_and_mtime() {
+        let fixture = PathFixture::new("stamp");
+        let root = &fixture.0;
+        let target = root.join("dummy.exe");
+        let stamp = root.join(".backend.stamp");
+        std::fs::write(&target, BACKEND_BYTES).unwrap();
+        assert!(!stamp_matches(&target, &stamp));
+        write_stamp(&target, &stamp);
+        if EMBEDDED_STAMP.is_empty() {
+            assert!(!stamp_matches(&target, &stamp));
+        } else {
+            assert!(stamp_matches(&target, &stamp));
+            std::fs::write(&target, b"different-len").unwrap();
+            assert!(!stamp_matches(&target, &stamp));
+        }
     }
 }

@@ -31,9 +31,32 @@
     //   - 启动遮罩（后端未就绪时也能拖动窗口）
     //   - 应用顶栏的空白区：app.js 发 mv:drag 过来，下方 message 监听里执行
     // 三个按钮只负责点击，不参与拖动。
+    var bootDone = false;
+    var finishBoot = function () {
+      if (bootDone) return;
+      bootDone = true;
+      var b = document.getElementById('boot');
+      if (frame) frame.classList.add('ready');
+      if (b) {
+        b.classList.add('hide');
+        setTimeout(function () { b.classList.add('gone'); }, 300);
+      }
+      if (T && T.core && T.core.invoke) {
+        T.core.invoke('desktop_frontend_loaded').catch(function () {});
+      }
+    };
+    window.__cmvFinishBoot = finishBoot;
+
     if (boot) {
-      boot.addEventListener('mousedown', function (e) { if (e.button === 0) drag(); });
-      boot.addEventListener('dblclick', function () { toggleMax(); });
+      boot.addEventListener('mousedown', function (e) {
+        // 允许在启动错误框内拖拽选字复制，不被窗口拖动劫持
+        if (e.target && e.target.closest && e.target.closest('#bootErr')) return;
+        if (e.button === 0) drag();
+      });
+      boot.addEventListener('dblclick', function (e) {
+        if (e.target && e.target.closest && e.target.closest('#bootErr')) return;
+        toggleMax();
+      });
     }
 
     // 三个窗口按钮
@@ -72,6 +95,7 @@
       var d = ev.data || {};
       if (d.mv === 'drag') drag();
       else if (d.mv === 'max') toggleMax();
+      else if (d.mv === 'shell-ready') finishBoot();
       else if (d.mv === 'bar-h') {
         // E8-2（2026-09-23，审计 §6.7-7-10）：三验 —— typeof / isFinite / 上限。
         //    原写法 `d.mv === 'bar-h' && d.h > 0` 只做**隐式转换**：`"500"` 能用、
@@ -174,6 +198,7 @@
   if (fr) fr.addEventListener('load', function () {
     // about:blank 的初始 load 不代表应用已加载。
     if (!cmvOrigin || fr.src !== cmvOrigin + '/') return;
+    if (window.__cmvFinishBoot) { window.__cmvFinishBoot(); return; }
     var b = document.getElementById('boot'); if (!b) return;
     fr.classList.add('ready');
     b.classList.add('hide');
@@ -181,15 +206,28 @@
     window.__TAURI__.core.invoke('desktop_frontend_loaded').catch(function () {});
   });
 
-  // 后端启动结果保留在 Rust 中：无论页面和后端谁先就绪都能接上。
+  // 后端启动结果保留在 Rust 中：同时监听即时事件（消除平均 125ms 轮询延迟）与状态查询兜底。
+  var navStarted = false;
+  var goUrl = function (u) {
+    if (navStarted || !u || !fr) return;
+    navStarted = true;
+    cmvOrigin = u;
+    fr.src = u + '/';
+  };
+  if (window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen) {
+    Promise.resolve(window.__TAURI__.event.listen('cmv-startup-ready', function (ev) {
+      if (ev && typeof ev.payload === 'string') goUrl(ev.payload);
+    })).catch(function () {});
+  }
   (function connectBackend() {
+    if (navStarted) return;
     var core = window.__TAURI__ && window.__TAURI__.core;
     if (!core) { window.__bootError('桌面接口未加载，请重新启动程序。'); return; }
     core.invoke('desktop_startup_state').then(function (state) {
+      if (navStarted) return;
       if (state.error) { window.__bootError(state.error); return; }
       if (state.url && fr) {
-        cmvOrigin = state.url;
-        fr.src = state.url + '/';
+        goUrl(state.url);
         return;
       }
       setTimeout(connectBackend, 250);
